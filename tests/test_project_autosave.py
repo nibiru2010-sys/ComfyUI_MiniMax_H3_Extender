@@ -163,7 +163,7 @@ class Autosave(unittest.TestCase):
         self.assertEqual(first['project_snapshot']['project']['extender']['settings']['width'], 896)
         self.assertEqual(json.loads(first['project_snapshot']['project']['extender']['clips_json'])['clips'][0]['seed'], 10)
 
-    def test_option_default_false_appended_and_export_hooks_after_video(self):
+    def test_option_preserves_legacy_position_and_export_hooks_after_video(self):
         source = (ROOT/'motion_context_disk.py').read_text()
         tree = ast.parse(source)
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MiniMaxH3MotionContextDiskFinalDecode')
@@ -173,16 +173,49 @@ class Autosave(unittest.TestCase):
         ns = {'CACHE_TYPE': 'CACHE'}
         exec(compile(ast.Module(body=[method], type_ignores=[]), 'schema', 'exec'), ns)
         required = ns['INPUT_TYPES'](None)['required']
-        self.assertEqual(list(required)[-1], 'auto_save_project')
+        # Positional workflow values must still land in the same legacy widgets.
+        # New controls may be appended after this prefix without shifting them.
+        legacy_slots = [
+            'cache', 'vae', 'audio_vae', 'fps', 'filename_prefix', 'output_directory',
+            'codec', 'crf', 'preset', 'audio_bitrate', 'autoplay', 'auto_save_project',
+        ]
+        self.assertEqual(list(required)[:len(legacy_slots)], legacy_slots)
         self.assertIs(required['auto_save_project'][1]['default'], False)
-        for filename, function in [('motion_context_disk.py', 'export'), ('fl2va_engine.py', 'export_fl2va_final')]:
-            module = ast.parse((ROOT/filename).read_text())
-            node = next(n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == function)
-            arg_names = [arg.arg for arg in node.args.args]
-            self.assertIn("auto_save_project" if function == "export" else "project_autosave_settings", arg_names)
-            text = ast.unparse(node)
-            self.assertLess(text.index('_embed_final_metadata_in_place(output_path'), text.index('_maybe_auto_save_project('))
-            self.assertLess(text.index('_maybe_auto_save_project('), text.index('**project_autosave_info'))
+        export = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'export')
+        self.assertIn('auto_save_project', [arg.arg for arg in export.args.args])
+
+        def calls_to(node, name):
+            return sorted((call for call in ast.walk(node) if isinstance(call, ast.Call) and (
+                getattr(call.func, 'id', None) == name or getattr(call.func, 'attr', None) == name
+            )), key=lambda call: call.lineno)
+
+        # Ref2VA with motion completes the original video before the shared finisher.
+        metadata = calls_to(export, '_embed_final_metadata_in_place')[-1]
+        finishes = calls_to(export, '_finish_final_decode_and_autosave')
+        self.assertLess(metadata.lineno, finishes[-1].lineno)
+        for render in ('export_ref2va_independent_final', 'export_fl2va_final'):
+            # Separate export paths hand their finished original to the same finisher.
+            render_call, = calls_to(export, render)
+            finish = next(call for call in finishes if call.lineno > render_call.lineno)
+            self.assertEqual(finish.args[0].id, 'finished')
+            self.assertEqual(next(k.value.id for k in finish.keywords if k.arg == 'autosave_settings'),
+                             'project_autosave_settings')
+
+        # Exercise the centralized autosave and its returned UI metadata.
+        self.gate_ns['_finish_with_optional_relay'] = lambda result, **kwargs: result
+        load_functions('motion_context_disk.py', {'_finish_final_decode_and_autosave'}, self.gate_ns)
+        video = self.root / 'finished.mp4'
+        video.write_bytes(b'completed original')
+        result = self.gate_ns['_finish_final_decode_and_autosave'](
+            {'ui': {'h3_preview_info': [{'relay_source_path': str(video)}]}},
+            cache=self.capture(), data_path=self.root, unique_id='8', fps=24,
+            workflow=None, prompt=None, relay_enabled=False, relay_requested=False,
+            autosave_settings={'auto_save_project': True}, clip_count=1, frame_count=241,
+        )
+        self.assertEqual(Path(result['ui']['h3_preview_info'][0]['project_autosave_path']),
+                         video.with_suffix('.ext'))
+        self.assertTrue(video.with_suffix('.ext').is_file())
+        self.assertEqual(video.read_bytes(), b'completed original')
 
 if __name__ == '__main__':
     unittest.main()
