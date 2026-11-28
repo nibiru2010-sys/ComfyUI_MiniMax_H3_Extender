@@ -32,15 +32,103 @@ Simply enable **RelayVSR ×2** in Final Decode. No additional nodes required!
 
 ---
 
+### 🆕 Prompt regeneration — immediate per-clip review
+
+Prompt enhancement now has an explicit, immediate action family. In **Review first** you no longer Queue and wait to see what the model proposed: **Prepare prompts**, **Regenerate** and **Approve and generate** are direct buttons, and the generated text is reviewed on the clip cards themselves, next to the prompt that will actually be rendered.
+
+#### The actions in Review first
+
+- **Prepare prompts** — fills in what is missing: nothing at all when the proposal is current, one supplemental request for the clips that became eligible since, or one request for the whole eligible set when there is no current proposal or it is out of date. It renders nothing.
+- **Regenerate** — **Regenerate all** asks for a fresh proposal for every eligible clip; **Regenerate this clip** on a card asks for a fresh prompt for that clip only and leaves its peers alone. Neither renders anything.
+- **Approve and generate** — one render that uses exactly the prompts you reviewed, with no further enhancement request.
+
+A **Prepare** or **Regenerate** click is a real submission, but a partial one: it requests none of the render-only inputs, so no H3 checkpoint is resolved or loaded, nothing is sampled and nothing is exported. Pressing **Prepare prompts** again while the proposal is still current reuses it — no request and no cost. A regeneration that fails reports the failure and keeps the prompts you already had.
+
+#### What a click spends
+
+| Action | Enhancement request | Render |
+|---|---|---|
+| **Prepare prompts** (no current proposal, out of date, or new eligible clips) | one request for the clips that need it | none |
+| **Prepare prompts** (proposal still current) | none | none |
+| **Regenerate all** / **Regenerate this clip** | one request | none |
+| **Approve and generate** | none | one render of the approved prompts |
+
+#### Automatic never reuses
+
+In **Automatic** every deliberate Queue — any Queue you start yourself, because it serialises the node's own inputs — requests a fresh proposal for the eligible clips and then renders the sequence in the same run. A stored proposal is never substituted for it, even when nothing else changed. A submission that never passed through that path (a job posted straight to ComfyUI's API, for example) carries no Automatic token, so it is refused with a readable error instead of quietly reusing the stored prompts: *Automatic runs must be started from the Extender's Run button: this submission carried no Automatic token.*
+
+#### Review where you edit
+
+Each clip card carries the review surface:
+
+- the **full** proposed prompt, selectable and scrollable, never shortened for display;
+- a label: **Proposed**, **Applied** (this clip was rendered with it) or **Out of date**;
+- **Regenerate this clip** and **Copy to clip prompt**.
+
+Your authored prompt is never overwritten. **Copy to clip prompt** is the only way generated text reaches the editable card, and copying it is an ordinary edit: the proposal is then marked out of date, exactly like typing.
+
+#### Where the controls are
+
+- In the general area above the timeline: the **scene brief** and **Randomize clip seeds**.
+- Inside the **✦ PROMPT ENHANCEMENT** strip: the mode, the **System prompt**, a read-only **Model** indicator that follows the `LLMModelPicker` link, the online disclosure, the action buttons and the status line.
+- `enhancement_model` and `enhancement_system_prompt` stay native node inputs, so a workflow keeps wiring the picker and the Prompt Library. `enhancement_refresh` stays a hidden native input: no control increments it any more.
+
+#### Seeds
+
+Per-clip seeds work exactly as before. A workflow-scoped **Randomize clip seeds** switch (the node's `bulk_randomize_seeds` input) adds a bulk override: while it is on, every unvalidated clip of the active timeline gets a fresh seed at its next real render, whatever its own seed policy says, and the switch is saved with the workflow. Turning it off restores each clip's own policy (`Randomize`, `Fixed`, `Increment`, `Decrement`) and keeps the seed currently on screen.
+
+A seed is spent only by a clip that actually sampled. A prompt-only action, an approval, a resumed run and a rejected, interrupted or failed submission all leave the seeds their checkpoints recorded.
+
+`Randomize clip seeds` is disabled, with a short explanation, on **MODE: FL2VA** and **MOTION: ON**, where the seed-aware reuse gate does not apply. Its stored value is kept.
+
+#### Supported path and refusals
+
+Unchanged and still narrow: **MODE: REF2VA**, **MOTION: OFF**, `run_mode = full_batch`, and **no Prompt Pack wired**. Every other combination is refused *before* any credential is read, any request is built or anything is sampled, with a message naming the offending setting: **MODE: FL2VA**, **MOTION: ON**, `run_mode = clip_by_clip`, or a connected Prompt Pack. A one-shot action value the node does not recognise is refused too, instead of being honoured.
+
+#### What is sent, and the credential
+
+The request is the same one described in the section below: the scene brief, the system prompt, the model name, a per-clip manifest, the label of the attached image each picture slot conditions on, and the reference images that are actually attached. Reference **video** frames, reference **audio**, audio content identifiers, generated media and file paths never leave the machine. Picture slots are named on the wire only by opaque labels (`image_1`, `image_2`, …), so two clips that use different local images in the same logical slot stay unambiguous. The request is built from the same resolved slots and the same stored reference images the renderer conditions on, so what is described and what is rendered cannot drift apart.
+
+The credential is still the server-side `OPENAI_API_KEY`, read only when a request is really sent, and the destination is still fixed to `https://router.requesty.ai/v1` in server code — no workflow can supply an endpoint. Only the `LLMModelPicker`'s `model` string is consumed; its `base_url` output is ignored.
+
+#### Example graphs
+
+Two ready-to-open graphs ship under `Workflow/`:
+
+- `Workflow/H3 PE test 1 - review first.json`
+- `Workflow/H3 PE test 2 - automatic.json`
+
+Both carry the linked `LLMModelPicker` (its `model` output already wired to `enhancement_model`), the native per-clip LoRA stack with one placeholder row, one clip with an empty prompt, no references, no audio, and a `Note` node with the steps. To use one:
+
+1. point the loaders at your own model files and set the picker to a model you can call;
+2. fill the scene brief and the clip card prompts, and add references if you want them;
+3. in the review-first graph use **Prepare prompts**, review, then **Regenerate** and/or **Approve and generate**; in the automatic graph just Queue.
+
+They ship blank on purpose: the model files are placeholders (`example_*.safetensors`), the LoRA row is not one of yours, and there are no prompts, no media, no paths and no credentials in either file.
+
+#### Testing offline
+
+The prompt-only action, the prompt-only pass, the tokenizer tail check and both graph files are exercised by synthetic and offline fixtures. None of them needs a provider, a GPU, H3 weights or user media.
+
+#### Known costs and limits, stated
+
+- **The cache cost of a prompt-only pass.** A prompt-only pass is a submission, so the Extender's stored cache entry for the ordinary Queue can be replaced. Depending on ComfyUI's cache mode the next identical Queue may then re-execute the Extender and what it had computed downstream (with the classic cache), or be served from the retained entry (with the default RAM-pressure cache) — recorded as **D-1** in this iteration's host-composition record. It needs no action from you and spends no enhancement request, because the proposal is still current.
+- **One re-render after the upgrade.** A clip's cached render is now keyed by the applied sampler seed as well as its prompt and references. A previously enhanced clip whose checkpoint predates this version is therefore re-rendered once; after that it is reused normally.
+- **What a new generation re-renders.** A deliberate new generation re-renders the unvalidated clips whose seed policy advances them — that is the seed policy, not an upgrade cost. An approval or a resumed run re-renders only the clips whose own prompt, references or seed actually changed.
+- **Motion Context ON keeps its own rules.** The seed-aware reuse gate governs the independent Ref2VA renderer (MOTION: OFF). The Motion-Context-on chain keeps its existing cache behaviour.
+- **The prompt sink is internal.** A prompt-only pass appends a pack-private `MiniMaxH3PromptSink` node to the submitted prompt copy only, so the host has an output node to admit as the sole execution target. It never appears in a saved workflow, has no widget and is hidden from the add-node menu.
+
+---
+
 ### 🆕 Prompt enhancement — Automatic and Review first
 
 An optional prompt-enhancement pass. When it is enabled, the Extender asks an online model for one prompt per clip instead of rendering the card text verbatim. The generated prompts are used for that render only — they are never written back into the clip cards.
 
 Prompt enhancement is **off by default** and changes nothing until you switch it on.
 
-The new **✦ PROMPT ENHANCEMENT** strip inside the node timeline owns the mode control, the scene brief, the read-only prompt preview, the Refresh button and the Approve button. The `enhancement_system_prompt` and `enhancement_model` inputs stay on the node itself so their links and workflow serialization keep working.
+The new **✦ PROMPT ENHANCEMENT** strip inside the node timeline owns the mode control, the system prompt, the read-only model indicator and the action buttons; the review text itself lives on the clip cards. The `enhancement_system_prompt` and `enhancement_model` inputs stay on the node itself so their links and workflow serialization keep working.
 
-The strip is always mounted, collapsed to its title and the current status. In **Off** the card row keeps its existing behaviour, controls and badges; the only visible change is the collapsed strip. The layout reserves the strip's collapsed height (33 px): the node's minimum height grows by that amount, and a node kept at its old height shows a card row that is 33 px shorter.
+The strip is always mounted, collapsed to its title and the current status, and the general area above it (the scene brief and **Randomize clip seeds**) is always visible as well. In **Off** the card row keeps its existing behaviour, controls and badges; what is added is the collapsed strip, that general area, and one read-only review block per card, which stays empty and inert while nothing is proposed. The layout reserves the strip's collapsed height (33 px) and the general area, so a node kept at its old height shows a shorter card row.
 
 #### Modes — what one Queue does
 
@@ -48,7 +136,7 @@ The strip is always mounted, collapsed to its title and the current status. In *
 - **Automatic** — prepares one prompt per unvalidated clip and renders the sequence in the same run with those prompts.
 - **Review first** — the first Queue only prepares and shows the proposed prompts. Nothing is sampled and no video is exported. **Approve and generate** is an explicit second action that renders exactly the reviewed prompts.
 
-Re-queuing an unchanged scene reuses the cached proposal, so no second request is paid for. **↻ Refresh** asks for a fresh full proposal on the next Queue; the button only bumps a revision counter, it never calls anything itself.
+Re-queuing an unchanged scene reuses the cached proposal, so no second request is paid for. A fresh proposal is requested by an explicit action — **Prepare prompts**, **Regenerate all** or **Regenerate this clip** — never by an ordinary Queue; see the prompt-regeneration section above for what each action spends.
 
 #### Supported path
 
@@ -81,7 +169,7 @@ There is **no base-URL input**, and the picker's `base_url` output is deliberate
 #### Cost, caching and limits
 
 - **One request per new proposal.** If clips become eligible later (for example a clip you un-validate), a single supplemental request covers only the newly eligible clips and keeps the existing entries.
-- **No automatic retry.** A failed request is reported and nothing is re-sent; fix the cause and Queue again.
+- **No automatic retry.** A failed request is reported and nothing is re-sent; fix the cause and use the action again.
 - **Cached locally** in a bounded record under `cache/prompt_enhancement/`. Reuse, approval matching and stale rejection all resolve from that record and never contact the model.
 - **What the record holds:** the proposal fingerprint, the covered clips and one validated prompt per covered clip. It stores no image bytes, no credential and no raw provider response, and it does not store your brief or system prompt — only digests of them.
 - **Limits:** nine picture slots per generation, up to three reference videos and up to three standalone reference audio slots, plus the existing limit of **12** mixed-media items per clip. Every non-Validated clip is checked before anything is sent or sampled; an overflow reports the existing `Clip N has M mixed references` message.
@@ -93,14 +181,14 @@ Standalone audio selection and its pinned offsets are always derived from the cl
 
 #### Approval lifecycle (Review first)
 
-1. **Queue** → the proposal is prepared (or reused from the local record when nothing relevant changed) and shown in the read-only preview. The node stops silently: nothing is sampled, nothing is exported, and the run is not reported as an error.
+1. **Queue** (or **Prepare prompts**) → the proposal is prepared (or reused from the local record when nothing relevant changed) and shown on the clip cards. The node stops silently: nothing is sampled, nothing is exported, and the run is not reported as an error.
 2. **Approve and generate** → the proposal identity is attached to exactly one queued submission and cleared immediately afterwards. An approval is **one-shot**: an ordinary Queue never carries one and a saved graph never stores one.
-3. If something the proposal depends on changes between prepare and approval — the brief, the system prompt, the model, a proposal-affecting reference, the clip set, or the Refresh revision — the next Queue reports *stale* together with the changed categories and renders nothing. Queue once to prepare an updated proposal, then approve again.
+3. If something the proposal depends on changes between prepare and approval — the brief, the system prompt, the model, a proposal-affecting reference or the clip set — the next Queue reports *stale* together with the changed categories and renders nothing. Prepare an updated proposal, then approve again.
 4. If a queued pass stops before it returns a status — a configuration or preflight error (for example a missing key or an unsupported combination) or a Kill/Interrupt — the strip never stays on *Preparing…* or *Generating…*. An error is reported as one bounded status line, with credential-like text removed. An interrupt returns Review first to its prepared prompts when a proposal exists; otherwise the strip returns to *Queue to prepare prompts* and the notice names where the pass actually stopped: before the prompts were ready (Review first, before a proposal existed) or before the render finished (Automatic, or an approved render, where the prompts had already been applied).
 
 #### Switching back to Off
 
-Off never uses the network and never reads the key. Existing cached clips are reused exactly as before. A computed checkpoint that carries the enhancement marker is reused only while its recorded provenance still matches the current card text and references; otherwise that clip alone is re-rendered from its card text and the status line says so. Clips you marked **Validated** stay locked.
+Off never uses the network and never reads the key. Existing cached clips are reused exactly as before. A computed checkpoint that carries the enhancement marker is reused only while its recorded provenance still matches the current card text, references and applied seed; otherwise that clip alone is re-rendered from its card text and the status line says so. Clips you marked **Validated** stay locked.
 
 Prompt quality is not measured here: treat the proposed prompts as a starting draft to review, not as a guaranteed improvement.
 
@@ -521,6 +609,7 @@ Repeating these definitions at the beginning of each clip prompt helps MiniMax H
 - Full batch generation mode
 - Per-clip prompt
 - Optional online prompt enhancement (Automatic or Review first)
+- Immediate prompt regeneration (Prepare, Regenerate, Approve) with per-clip review
 - Per-clip seed
 - Seed modes:
   - Randomize
