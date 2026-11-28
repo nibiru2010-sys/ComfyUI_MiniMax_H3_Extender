@@ -18,6 +18,13 @@ const BOTTOM_PAD = 16;
 // Leave an empty gutter under each card so an overlay horizontal scrollbar
 // never covers the Validated/footer row.
 const CARD_SCROLLBAR_SPACE = 24;
+// The general settings row hosts the shared scene brief and the workflow-scoped bulk
+// seed toggle above the card row. Its flow height is reserved so the reference strip
+// and the card row are never clipped when the region grows.
+const GENERAL_SETTINGS_HEIGHT = 112;
+// The per-card proposal review block (state label, full-text review area and the two
+// explicit actions) adds this much fixed flow height to every card.
+const CARD_ENHANCEMENT_REVIEW_HEIGHT = 138;
 // Cards keep the same compact structure in both modes. FL2VA keyframes live
 // in the shared media strip above the cards; FL2VA also exposes one compact
 // per-card dynamic image guides with exact frame indices.
@@ -61,8 +68,16 @@ function cardMinHeightForState(state) {
     const fl2va = String(state?.generation_mode || "ref2va") === "fl2va";
     const base = fl2va ? CARD_MIN_HEIGHT_FL2VA : CARD_MIN_HEIGHT_REF2VA;
     // One empty Add-LoRA selector is already included in the base height.
-    // Each selected LoRA adds one full row above it.
-    return base + maxSelectedLoraRows(state) * 46;
+    // Each selected LoRA adds one full row above it. The in-card proposal review
+    // block is part of every card now, so it is reserved here too.
+    return base + CARD_ENHANCEMENT_REVIEW_HEIGHT + maxSelectedLoraRows(state) * 46;
+}
+
+// The measured general row can be slightly taller than its reserved minimum when the
+// mode guidance is visible; subtract the real height so the card row is never clipped.
+function generalSettingsHeight(runtime) {
+    const measured = Number(runtime?.generalSettings?.offsetHeight);
+    return Number.isFinite(measured) && measured > 0 ? measured : GENERAL_SETTINGS_HEIGHT;
 }
 
 function uiMinHeightForState(state) {
@@ -71,6 +86,9 @@ function uiMinHeightForState(state) {
     // Keeping one fixed strip height also prevents mode switches from pulling
     // the DOM widget upward into the native widgets in Nodes 2.0.
     const refineExtra = state?.refine_enabled ? 66 : 0;
+    // The general settings row (shared brief + bulk seed toggle) is always mounted, so
+    // its flow height is reserved here exactly like the collapsed enhancement strip.
+    const generalExtra = GENERAL_SETTINGS_HEIGHT;
     // The prompt-enhancement strip is always mounted (collapsed to its summary), so
     // its flow height is reserved here; render()/syncDomHeight() take it back from the
     // card row. The card row keeps its behaviour, but at an unchanged node height it
@@ -78,7 +96,7 @@ function uiMinHeightForState(state) {
     const enhancementExtra = ENHANCEMENT_PANEL_HEIGHT;
     return Math.max(
         UI_MIN_HEIGHT,
-        55 + refineExtra + enhancementExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE,
+        55 + generalExtra + refineExtra + enhancementExtra + REF_SECTION_HEIGHT + cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE,
     );
 }
 
@@ -1967,16 +1985,25 @@ function wrapResolutionWidgetCallbacks(node, runtime) {
             display: none !important;
         }
 
-        /* Prompt enhancement is driven by the timeline region: its mode, brief and
-           one-shot approval carrier are hidden native rows in Nodes 2.0 too. The
-           linked system-prompt/model inputs stay native so their links keep working. */
+        /* Prompt enhancement is driven by the timeline region: its mode, brief, system
+           prompt, model indicator, constant refresh revision, one-shot approval carrier
+           and the bulk seed toggle are hidden native rows in Nodes 2.0 too. The linked
+           system-prompt/model widgets keep their graph links working. */
         .lg-node-widget:has(button[data-testid="widget-select-default-trigger"][aria-label="enhancement_mode"]),
         .lg-node-widget:has([aria-label="enhancement_mode"]),
         .lg-node-widget:has([name="enhancement_mode"]),
         .lg-node-widget:has([aria-label="scene_brief"]),
         .lg-node-widget:has([name="scene_brief"]),
+        .lg-node-widget:has([aria-label="enhancement_system_prompt"]),
+        .lg-node-widget:has([name="enhancement_system_prompt"]),
+        .lg-node-widget:has([aria-label="enhancement_model"]),
+        .lg-node-widget:has([name="enhancement_model"]),
+        .lg-node-widget:has([aria-label="enhancement_refresh"]),
+        .lg-node-widget:has([name="enhancement_refresh"]),
         .lg-node-widget:has([aria-label="enhancement_approval"]),
-        .lg-node-widget:has([name="enhancement_approval"]) {
+        .lg-node-widget:has([name="enhancement_approval"]),
+        .lg-node-widget:has([aria-label="bulk_randomize_seeds"]),
+        .lg-node-widget:has([name="bulk_randomize_seeds"]) {
             display: none !important;
         }
 
@@ -2278,6 +2305,54 @@ function advanceSeedAfterGenerate(clip) {
         clip.seed = current <= 0 ? max : current - 1;
     }
     // fixed deliberately does nothing.
+}
+
+// The bulk override rolls a fresh seed for one non-validated clip regardless of its own
+// policy; the stored `seed_mode` is never modified, so Off restores the per-clip policy.
+function rollBulkSeed(clip) {
+    const max = Number.MAX_SAFE_INTEGER;
+    const current = Math.max(0, Math.min(max, Math.trunc(Number(clip?.seed || 0))));
+    let next = randomSeed();
+    if (next === current) next = (current + 1) % (max + 1);
+    clip.seed = next;
+}
+
+// One admission snapshot beside the in-flight registry: each non-validated clip's
+// pre-submission seed. Completion and terminal failure restore it for every clip the
+// execution did not actually sample.
+function recordSeedAdmission(runtime) {
+    if (!runtime?.state) return;
+    const mode = String(runtime.state.generation_mode || "ref2va") === "fl2va" ? "fl2va" : "ref2va";
+    const clips = new Map();
+    for (const clip of runtime.state.clips || []) {
+        if (clip?.validated) continue;
+        clips.set(String(clip.id ?? ""), {
+            seed: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(clip.seed || 0)))),
+            seed_mode: String(clip.seed_mode || "randomize"),
+        });
+    }
+    runtime.seedAdmission = { mode, clips };
+}
+
+// Restore the admission snapshot of the active timeline (a failed execution, an
+// interrupted stretch or a blocked payload earned no advance at all).
+function restoreSeedAdmission(runtime) {
+    const admission = runtime?.seedAdmission;
+    if (!admission || !(admission.clips instanceof Map)) return false;
+    const mode = String(runtime.state?.generation_mode || "ref2va") === "fl2va" ? "fl2va" : "ref2va";
+    if (String(admission.mode) !== mode) return false;
+    runtime.seedAdmission = null;
+    let changed = false;
+    for (const clip of runtime.state.clips || []) {
+        if (clip?.validated) continue;
+        const saved = admission.clips.get(String(clip.id ?? ""));
+        if (!saved || String(saved.seed_mode) !== String(clip.seed_mode || "randomize")) continue;
+        if (Number(clip.seed) !== Number(saved.seed)) {
+            clip.seed = saved.seed;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 function cardStatus(node, runtime, clip, index) {
@@ -5836,6 +5911,10 @@ function render(node, runtime) {
     // long prompts do not jump back to the top after progress/status updates.
     capturePromptUiState(runtime);
     cards.replaceChildren();
+    // The cards are rebuilt below: drop the stale review-node and prompt-input registries
+    // so a paint between the clear and the rebuild cannot touch detached elements.
+    if (runtime.enhancementCardNodes instanceof Map) runtime.enhancementCardNodes.clear();
+    if (runtime.promptInputs instanceof Map) runtime.promptInputs.clear();
 
     const fl2vaMode = state.generation_mode === "fl2va";
     const independentRef2va = ref2vaIndependentMode(state);
@@ -6386,6 +6465,11 @@ function render(node, runtime) {
         // whole node on blur destroyed/recreated this textarea and reset its
         // native scroll position every time the user clicked elsewhere.
         card.appendChild(prompt);
+        const promptClipId = String(clip.id || `clip_${index + 1}`);
+        if (runtime.promptInputs instanceof Map) runtime.promptInputs.set(promptClipId, prompt);
+        // The full proposal text lives where the clip is edited: read-only, selectable and
+        // scrollable, with an explicit Copy to clip prompt and a per-clip Regenerate.
+        card.appendChild(buildClipEnhancementReview(node, runtime, promptClipId));
 
         clip.loras = normalizeClipLoras(clip.loras, clip.lora);
         // Remove the old single-LoRA property after migration so serialized
@@ -6820,6 +6904,9 @@ function render(node, runtime) {
         restorePromptUiState(prompt, runtime, clip.id);
     });
 
+    // Apply the current proposal state to the freshly built review blocks.
+    paintEnhancementCardNodes(runtime);
+
     // Every card is attached: put the strips back where they were. FL2VA
     // First/Last frames follow the clip strip; the reference strip restored
     // its own position in renderReferences().
@@ -7068,7 +7155,7 @@ function syncDomHeight(node, runtime, forceMin = false, retry = 0) {
         const actualH = Number(node.size?.[1] || h);
         const available = Math.max(uiMinH, actualH - y - BOTTOM_PAD);
         runtime.root.style.height = `${available}px`;
-        runtime.cards.style.height = `${Math.max(340, available - 55 - (runtime.state?.refine_enabled ? 66 : 0) - ENHANCEMENT_PANEL_HEIGHT - REF_SECTION_HEIGHT)}px`;
+        runtime.cards.style.height = `${Math.max(340, available - 55 - generalSettingsHeight(runtime) - (runtime.state?.refine_enabled ? 66 : 0) - ENHANCEMENT_PANEL_HEIGHT - REF_SECTION_HEIGHT)}px`;
         runtime.cards.style.flex = "0 0 auto";
         runtime.cards.style.minHeight = "";
         runtime.domHeight = available;
@@ -7109,6 +7196,13 @@ function hydrateRuntimeFromNativeWidgets(node, runtime, restoreCache = false) {
     if (runtime.enhancementBriefInput) {
         runtime.enhancementBriefInput.value = String(getWidget(node, "scene_brief")?.value ?? "");
     }
+    if (runtime.enhancementSystemPromptInput) {
+        runtime.enhancementSystemPromptInput.value = String(getWidget(node, "enhancement_system_prompt")?.value ?? "");
+    }
+    // The native widget is the toggle's storage: it survives a workflow/project reload
+    // and there is no separate transient flag or restore store.
+    runtime.bulkRandomizeSeeds = boolValue(getWidget(node, "bulk_randomize_seeds")?.value, false);
+    if (runtime.bulkSeedToggleInput) runtime.bulkSeedToggleInput.checked = runtime.bulkRandomizeSeeds;
     // A restored workflow never carries an approval into the next Queue.
     if (runtime.enhancementApprovalWidget) runtime.enhancementApprovalWidget.value = "";
 
@@ -7192,16 +7286,24 @@ const ENHANCEMENT_MODE_LABELS = [
     ["automatic", "Automatic"],
     ["review_first", "Review first"],
 ];
+// The specification's status vocabulary. The redesign's visual wording (Proposed /
+// Applied / Out of date) is derived from these tokens; the tokens themselves stay
+// stable so the step-05 region contract and canonical payload consumers keep working.
 const ENHANCEMENT_STATUSES = [
-    "idle", "queued", "preparing", "ready", "generating", "done", "changed", "stale", "error",
+    "idle", "preparing", "queued", "ready", "generating", "done", "changed", "stale", "error",
 ];
 // Flow height reserved for the collapsed region (its expanded body is an overlay,
 // so opening it never reflows or clips the existing reference strip/card row).
 const ENHANCEMENT_PANEL_HEIGHT = 33;
-const ENHANCEMENT_PROMPT_LIMIT = 1400;
 const ENHANCEMENT_MESSAGE_LIMIT = 320;
 const ENHANCEMENT_DISCLOSURE = "Enhancement sends the scene brief, your system prompt and the "
     + "referenced images to the configured online model once per new proposal.";
+// The one supported enhancement path (the server's own `_enhancement_scope_error` text).
+const ENHANCEMENT_SUPPORTED_PATH = "MODE: REF2VA with MOTION: OFF and run_mode=full_batch, "
+    + "with no wired Prompt Pack.";
+const ENHANCEMENT_UNSUPPORTED_GUIDANCE = "Prompt enhancement requires " + ENHANCEMENT_SUPPORTED_PATH;
+const ENHANCEMENT_BULK_GUIDANCE = "Randomize clip seeds requires " + ENHANCEMENT_SUPPORTED_PATH
+    + " Its stored value is kept.";
 
 // Prompt-only submission (AC7). The Extender is not an output node, so the host refuses it
 // as a `partial_execution_targets` entry; this pack's private sink is admitted instead and
@@ -7419,6 +7521,9 @@ function enhancementStateDefaults() {
         status: "idle",
         identity: "",
         entries: [],
+        // The clip ids the matching render execution actually sampled (1-based `generated`
+        // mapped onto the active timeline). Applied is shown only for these.
+        appliedClipIds: new Set(),
         changeCategories: [],
         message: "",
         applied: false,
@@ -7475,6 +7580,135 @@ function normalizeEnhancementCategories(value) {
     return rows;
 }
 
+// Normalize a payload/in-flight status onto the specification vocabulary. The redesign's
+// extra state names are accepted as aliases only; they are never stored.
+function normalizeEnhancementStatus(value) {
+    const text = String(value ?? "").trim().toLowerCase();
+    if (!text) return "";
+    if (text === "rendering") return "generating";
+    if (text === "regenerating") return "preparing";
+    if (text === "applied") return "done";
+    if (text === "out_of_date") return "stale";
+    return ENHANCEMENT_STATUSES.includes(text) ? text : "";
+}
+
+function enhancementEntryForClip(runtime, clipId) {
+    const entries = runtime?.enhancement?.entries;
+    if (!Array.isArray(entries)) return null;
+    const key = String(clipId ?? "");
+    for (const entry of entries) {
+        if (String(entry?.clip_id ?? "") === key) return entry;
+    }
+    return null;
+}
+
+// Proposed / Applied / Out of date for one card. Applied is shown only for the clips the
+// matching render payload actually sampled, never for a failure, a stale payload or
+// another run.
+function enhancementClipReviewState(runtime, clipId) {
+    const enhancement = runtime?.enhancement || enhancementStateDefaults();
+    if (!enhancementEntryForClip(runtime, clipId)) return "";
+    const status = String(enhancement.status || "idle");
+    const appliedClipIds = enhancement.appliedClipIds instanceof Set
+        ? enhancement.appliedClipIds
+        : new Set(Array.isArray(enhancement.appliedClipIds) ? enhancement.appliedClipIds.map(String) : []);
+    if (status === "done") {
+        return appliedClipIds.has(String(clipId ?? "")) ? "applied" : "proposed";
+    }
+    if (status === "changed" || status === "stale") return "out_of_date";
+    return "proposed";
+}
+
+// The payload's own `generated` indices (1-based) mapped onto the active timeline, and
+// intersected with the proposal it published. This is the only source of `Applied`.
+function enhancementAppliedClipIds(runtime, info) {
+    if (!Array.isArray(info?.generated) || !info.generated.length) return new Set();
+    const covered = new Set(
+        normalizeEnhancementEntries(info?.enhancement_entries).map((row) => row.clip_id),
+    );
+    const ids = new Set();
+    for (const value of info.generated) {
+        const index = Number(value);
+        if (!Number.isInteger(index) || index < 1) continue;
+        const clipId = String(runtime?.state?.clips?.[index - 1]?.id ?? "");
+        if (!clipId) continue;
+        if (covered.size && !covered.has(clipId)) continue;
+        ids.add(clipId);
+    }
+    return ids;
+}
+
+// One prompt-only pass per node: a second click is refused while a record is in flight or
+// a submission still waits for the host's client id.
+function enhancementPromptOnlyBusy(runtime) {
+    return enhancementInFlight(runtime) || hasDeferredPromptOnlyAction(runtime);
+}
+
+// Whole-set Prepare is offered whenever the region is enabled and no pass is in flight:
+// it is the action for a missing or out-of-date proposal.
+function enhancementPrepareAllowed(runtime) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    return !enhancementPromptOnlyBusy(runtime);
+}
+
+// Regenerate (all or one clip) needs a complete current proposal: a ready proposal is the
+// only state whose identity the server will accept as "current".
+function enhancementRegenerateAllowed(runtime) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    if (enhancementPromptOnlyBusy(runtime)) return false;
+    return String(enhancement.status || "") === "ready" && Boolean(String(enhancement.identity || ""));
+}
+
+// Approve is offered only in the ready state of Review first.
+function enhancementApproveAllowed(runtime) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
+    if (enhancementPromptOnlyBusy(runtime)) return false;
+    return String(enhancement.status || "") === "ready"
+        && Boolean(String(enhancement.identity || ""))
+        && (Array.isArray(enhancement.entries) ? enhancement.entries.length : 0) > 0;
+}
+
+// The linked Prompt Library input supplies the system prompt at submission time; the
+// frontend mirrors it read-only and never writes the native widget.
+function enhancementSystemPromptLinked(node) {
+    const entry = findInputEntry(node, "enhancement_system_prompt");
+    return Boolean(entry && inputConnected(entry.input));
+}
+
+// The supported path is Ref2VA + Motion Off + full_batch with no wired Prompt Pack. The
+// guidance names the offending combination before Run; it never disables a control
+// (except the bulk seed toggle, which is inert off that path).
+function enhancementScopeGuidance(node, runtime) {
+    if (!runtime) return "";
+    const fl2va = String(runtime.state?.generation_mode || "ref2va") === "fl2va";
+    const motionOn = runtime.state?.motion_context !== false;
+    const runMode = String(getWidget(node, "run_mode")?.value || "clip_by_clip");
+    const promptPack = Boolean(findInputEntry(node, "prompt_pack")
+        && inputConnected(findInputEntry(node, "prompt_pack").input));
+    if (!fl2va && !motionOn && runMode === "full_batch" && !promptPack) return "";
+    const parts = [];
+    if (fl2va) parts.push("MODE: FL2VA");
+    if (motionOn) parts.push("MOTION: ON");
+    if (runMode !== "full_batch") parts.push(`run_mode=${runMode || "unset"}`);
+    if (promptPack) parts.push("a wired Prompt Pack");
+    return `${ENHANCEMENT_UNSUPPORTED_GUIDANCE} Current: ${parts.join(" • ")}.`;
+}
+
+// The bulk override is meaningless outside the supported render path, but its stored
+// value is preserved rather than cleared.
+function enhancementBulkSeedsDisabled(node, runtime) {
+    if (!runtime) return false;
+    const fl2va = String(runtime.state?.generation_mode || "ref2va") === "fl2va";
+    const motionOn = runtime.state?.motion_context !== false;
+    return fl2va || motionOn;
+}
+
 function currentEnhancementMode(node, runtime) {
     const widget = runtime?.enhancementModeWidget || getWidget(node, "enhancement_mode");
     if (widget) return normalizeEnhancementMode(widget.value);
@@ -7494,6 +7728,8 @@ function setEnhancementMode(node, runtime, mode) {
     }
     if (next === "off" && previous !== "off") {
         clearEnhancementUi(node, runtime);
+        // The card review blocks belong to the region: clearing it clears them too.
+        if (node) render(node, runtime);
         return next;
     }
     paintEnhancementRegion(node, runtime);
@@ -7512,17 +7748,13 @@ function clearEnhancementUi(node, runtime) {
     clearDeferredPromptOnlyActions(runtime);
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
     if (approvalWidget) approvalWidget.value = "";
-    if (runtime.enhancementPreview) {
-        if (typeof runtime.enhancementPreview.replaceChildren === "function") {
-            runtime.enhancementPreview.replaceChildren();
-        }
-        runtime.enhancementPreview.style.display = "none";
-    }
     paintEnhancementRegion(node, runtime);
 }
 
-// A UI-visible base-fingerprint edit moves ready/done to `changed` and disables
-// Approve. A Validated toggle is not a base edit (see enhancementNoteValidatedToggle).
+// A UI-visible base-fingerprint edit moves ready/done to `changed` and disables Approve;
+// the action family is what requests a new proposal (there is no refresh counter). The
+// card labels render that token as "Out of date". A Validated toggle is not a base edit
+// (see enhancementNoteValidatedToggle).
 function markEnhancementChanged(runtime, category) {
     if (!runtime) return;
     const enhancement = enhancementRuntimeState(runtime);
@@ -7560,31 +7792,20 @@ function enhancementIsReviewOnlyPrepare(runtime) {
     return normalizeEnhancementMode(enhancement.mode) === "review_first";
 }
 
-function enhancementEntryHeading(entry, index, enhancement) {
-    const parts = [`Clip ${index + 1}`];
-    const label = capEnhancementText(entry?.label, 80).trim();
-    if (label) parts.push(label);
-    const markers = [];
-    if (enhancement.superseded) markers.push("Superseded");
-    if (enhancement.applied) markers.push("Applied");
-    return `${parts.join(" — ")}${markers.length ? ` — ${markers.join(" • ")}` : ""}`;
-}
-
 function enhancementStatusLabel(runtime) {
     const enhancement = runtime?.enhancement || enhancementStateDefaults();
     const status = String(enhancement.status || "idle");
     if (status === "queued") return ENHANCEMENT_QUEUED_TEXT;
-    if (status === "preparing") return "Preparing prompts…";
+    if (status === "preparing" || status === "regenerating") return "Preparing prompts…";
     if (status === "ready") return "Prompts ready — review, then Approve and generate";
-    if (status === "generating") return "Generating with the approved prompts…";
-    if (status === "done") return "Generated with the approved prompts";
-    if (status === "changed") return "Inputs changed — Queue to prepare";
-    if (status === "stale") {
+    if (status === "generating" || status === "rendering") return "Generating with the approved prompts…";
+    if (status === "done" || status === "applied") return "Generated with the approved prompts";
+    if (status === "changed" || status === "stale" || status === "out_of_date") {
         const categories = (Array.isArray(enhancement.changeCategories) ? enhancement.changeCategories : [])
             .map((item) => capEnhancementText(item, 40).trim())
             .filter(Boolean);
         const list = categories.length ? categories.join(", ") : "inputs changed";
-        return `Approval is out of date: ${list}. Queue to prepare an updated proposal.`;
+        return `Proposal out of date: ${list}. Prepare or Regenerate to refresh it.`;
     }
     if (status === "error") {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
@@ -7593,96 +7814,285 @@ function enhancementStatusLabel(runtime) {
     return "Queue to prepare prompts";
 }
 
-function paintEnhancementPreview(runtime, enhancement) {
-    const box = runtime?.enhancementPreview;
-    if (!box) return;
-    const entries = Array.isArray(enhancement.entries) ? enhancement.entries : [];
-    const open = runtime.enhancementPreviewOpen !== false;
-    const visible = entries.length > 0 && open;
-    if (typeof box.replaceChildren === "function") {
-        box.replaceChildren();
-        if (visible) {
-            entries.forEach((entry, index) => {
-                const row = document.createElement("div");
-                row.style.padding = "5px 7px";
-                row.style.border = "1px solid rgba(255,255,255,.12)";
-                row.style.borderRadius = "6px";
-                row.style.background = "rgba(0,0,0,.28)";
-                const head = document.createElement("div");
-                head.style.fontSize = "10px";
-                head.style.fontWeight = "650";
-                head.style.opacity = ".82";
-                head.style.marginBottom = "3px";
-                head.textContent = enhancementEntryHeading(entry, index, enhancement);
-                // Untrusted payload text: always a text node, never markup.
-                const body = document.createElement("div");
-                body.style.fontSize = "11px";
-                body.style.whiteSpace = "pre-wrap";
-                body.textContent = capEnhancementText(entry?.prompt, ENHANCEMENT_PROMPT_LIMIT);
-                row.append(head, body);
-                box.append(row);
-            });
+// The review text lives on the cards now, so the region repaints the registered card
+// nodes instead of a panel preview. Every payload string reaches the DOM as textContent
+// only; the full proposal text is rendered, never capped.
+function enhancementReviewLabelText(state) {
+    if (state === "applied") return "Applied";
+    if (state === "out_of_date") return "Out of date";
+    if (state === "proposed") return "Proposed";
+    return "";
+}
+
+function enhancementReviewLabelColor(state) {
+    if (state === "applied") return "rgba(115,225,145,.95)";
+    if (state === "out_of_date") return "rgba(255,196,140,.95)";
+    if (state === "proposed") return "rgba(126,196,255,.95)";
+    return "rgba(255,255,255,.55)";
+}
+
+function paintEnhancementCardNodes(runtime) {
+    const nodes = runtime?.enhancementCardNodes;
+    if (!(nodes instanceof Map)) return;
+    for (const [clipId, entry] of nodes) {
+        const proposal = enhancementEntryForClip(runtime, clipId);
+        const state = enhancementClipReviewState(runtime, clipId);
+        if (entry.label) {
+            entry.label.dataset.h3EnhancementState = state;
+            entry.label.textContent = enhancementReviewLabelText(state);
+            entry.label.style.color = enhancementReviewLabelColor(state);
         }
+        if (entry.text) {
+            entry.text.textContent = proposal ? String(proposal.prompt ?? "") : "";
+        }
+        if (entry.copy) entry.copy.disabled = !proposal;
+        if (entry.regenerate) entry.regenerate.disabled = !enhancementRegenerateAllowed(runtime);
     }
-    box.style.display = visible ? "flex" : "none";
-    if (runtime.enhancementViewPromptButton) {
-        runtime.enhancementViewPromptButton.disabled = entries.length === 0;
-        runtime.enhancementViewPromptButton.textContent = open ? "Hide prompts" : "View prompts";
+}
+
+// One card's read-only review surface: the full entry text (selectable, scrollable, never
+// capped), its Proposed/Applied/Out of date label, the per-clip Regenerate action and the
+// explicit Copy to clip prompt. Every string reaches the DOM as textContent only; the
+// authored prompt is never overwritten silently.
+function buildClipEnhancementReview(node, runtime, clipId) {
+    const block = document.createElement("div");
+    block.style.display = "flex";
+    block.style.flexDirection = "column";
+    block.style.gap = "4px";
+    block.style.marginTop = "6px";
+
+    const head = document.createElement("div");
+    head.style.display = "flex";
+    head.style.alignItems = "center";
+    head.style.gap = "6px";
+    head.style.minHeight = "13px";
+    const heading = document.createElement("span");
+    heading.textContent = "ENHANCED PROMPT";
+    heading.style.fontSize = "9px";
+    heading.style.fontWeight = "700";
+    heading.style.letterSpacing = ".03em";
+    heading.style.opacity = ".7";
+    const label = document.createElement("span");
+    label.dataset.h3EnhancementClipId = String(clipId);
+    label.dataset.h3EnhancementState = "";
+    label.style.fontSize = "10px";
+    label.style.fontWeight = "650";
+    head.append(heading, label);
+
+    const text = document.createElement("div");
+    text.dataset.aiNav = `extender.clip.${clipId}.enhanced-prompt`;
+    setEnhancementAttribute(text, "role", "textbox");
+    setEnhancementAttribute(text, "aria-readonly", "true");
+    text.style.boxSizing = "border-box";
+    text.style.width = "100%";
+    text.style.height = "84px";
+    text.style.flex = "0 0 84px";
+    text.style.overflowY = "auto";
+    text.style.overflowX = "auto";
+    text.style.whiteSpace = "pre-wrap";
+    text.style.overflowWrap = "anywhere";
+    text.style.wordBreak = "break-word";
+    text.style.userSelect = "text";
+    text.style.fontSize = "11px";
+    text.style.lineHeight = "1.35";
+    text.style.padding = "5px 6px";
+    text.style.border = "1px solid rgba(255,255,255,.12)";
+    text.style.borderRadius = "5px";
+    text.style.background = "rgba(0,0,0,.32)";
+
+    const buttons = document.createElement("div");
+    buttons.style.display = "flex";
+    buttons.style.flexWrap = "wrap";
+    buttons.style.gap = "6px";
+    const regenerate = document.createElement("button");
+    regenerate.type = "button";
+    regenerate.textContent = "Regenerate this clip";
+    regenerate.dataset.aiNav = `extender.clip.${clipId}.regenerate`;
+    regenerate.disabled = true;
+    regenerate.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (regenerate.disabled) return;
+        void submitPromptOnlyAction(node, runtime, "regenerate", clipId);
+    });
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy to clip prompt";
+    copy.title = "Write the shown proposal into this clip's prompt (only on this click; never automatic)";
+    copy.dataset.aiNav = `extender.clip.${clipId}.copy-to-source`;
+    copy.disabled = true;
+    copy.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (copy.disabled) return;
+        copyEnhancementEntryToClip(node, runtime, clipId);
+    });
+    buttons.append(regenerate, copy);
+    block.append(head, text, buttons);
+
+    // Register the card nodes so a paint can refresh the label/text without rebuilding.
+    if (!(runtime.enhancementCardNodes instanceof Map)) runtime.enhancementCardNodes = new Map();
+    runtime.enhancementCardNodes.set(String(clipId), { label, text, regenerate, copy });
+    return block;
+}
+
+// The explicit Copy: the shown text reaches the editable card prompt only on this click,
+// and the proposal then stales exactly like a manual card edit. Nothing is ever written
+// back automatically.
+function copyEnhancementEntryToClip(node, runtime, clipId) {
+    const entry = enhancementEntryForClip(runtime, clipId);
+    if (!entry) return false;
+    const clip = (runtime?.state?.clips || []).find((item) => String(item?.id ?? "") === String(clipId));
+    if (!clip) return false;
+    const text = String(entry.prompt ?? "");
+    clip.prompt = text;
+    const input = runtime?.promptInputs?.get?.(String(clipId));
+    if (input) {
+        try { input.value = text; } catch (_) {}
     }
+    markEnhancementChanged(runtime, "clips/references");
+    updateHidden(node, runtime);
+    render(node, runtime);
+    return true;
 }
 
 // The single writer of the region's visible state. Called from render() and from
 // every enhancement transition, so the repaint is observable without the card rebuild.
 function paintEnhancementRegion(node, runtime) {
     if (!runtime) return;
+    const owner = node || runtime.enhancementNode || null;
     const enhancement = enhancementRuntimeState(runtime);
-    const status = String(enhancement.status || "idle");
     const mode = normalizeEnhancementMode(enhancement.mode);
     if (runtime.enhancementModeSelect && runtime.enhancementModeSelect.value !== mode) {
         runtime.enhancementModeSelect.value = mode;
     }
-    const modeWidget = runtime.enhancementModeWidget || getWidget(node, "enhancement_mode");
+    const modeWidget = runtime.enhancementModeWidget || getWidget(owner, "enhancement_mode");
     if (modeWidget && modeWidget.value !== mode) modeWidget.value = mode;
     if (runtime.enhancementStatusSpan) {
         runtime.enhancementStatusSpan.textContent = enhancementStatusLabel(runtime);
     }
+
+    // Immediate action family: one Prepare, one Regenerate all and one Approve control.
+    const busy = enhancementPromptOnlyBusy(runtime);
+    const prepareAllowed = enhancementPrepareAllowed(runtime);
+    const regenerateAllowed = enhancementRegenerateAllowed(runtime);
+    const approveAllowed = enhancementApproveAllowed(runtime);
+    if (runtime.enhancementPrepareButton) {
+        runtime.enhancementPrepareButton.disabled = !prepareAllowed;
+        runtime.enhancementPrepareButton.title = busy
+            ? "Waiting for the prompt-only pass in flight to finish"
+            : (mode === "off"
+                ? "Switch Prompt Enhancement on to prepare prompts"
+                : "Request a fresh full proposal for the whole timeline");
+    }
+    if (runtime.enhancementRegenerateAllButton) {
+        runtime.enhancementRegenerateAllButton.disabled = !regenerateAllowed;
+        runtime.enhancementRegenerateAllButton.title = regenerateAllowed
+            ? "Request a fresh proposal for every clip from the current one"
+            : "A complete current proposal is required before regenerating";
+    }
     if (runtime.enhancementApproveButton) {
-        // Only Review first consumes an approval; Automatic resolves the proposal and
-        // renders in the same execution, so an enabled Approve there would be ignored.
-        // A prompt-only refresh in flight owns the node until it is released: a second
-        // submission would race two records for one region.
-        const refreshing = enhancementInFlight(runtime);
-        const canApprove = status === "ready"
-            && mode === "review_first"
-            && Boolean(String(enhancement.identity || ""))
-            && !refreshing;
-        runtime.enhancementApproveButton.disabled = !canApprove;
-        runtime.enhancementApproveButton.title = canApprove
+        runtime.enhancementApproveButton.disabled = !approveAllowed;
+        runtime.enhancementApproveButton.title = approveAllowed
             ? "Submit this proposal exactly once and render it"
-            : (refreshing
+            : (busy
                 ? "Waiting for the prompt-only pass in flight to finish"
                 : (mode === "review_first"
-                    ? "Queue in Review first to prepare prompts before approving"
+                    ? "Prepare and review a current proposal before approving"
                     : "Switch to Review first to review and approve prompts"));
     }
+
+    // Linked system-prompt / model controls: read-only mirrors, never editors.
+    if (runtime.enhancementSystemPromptInput) {
+        const linked = enhancementSystemPromptLinked(owner);
+        runtime.enhancementSystemPromptLinked = linked;
+        runtime.enhancementSystemPromptInput.readOnly = linked;
+        runtime.enhancementSystemPromptInput.placeholder = linked
+            ? "Value comes from the linked Prompt Library node"
+            : "System prompt sent with every enhancement request";
+        runtime.enhancementSystemPromptInput.title = linked
+            ? "Read-only: this value comes from the linked enhancement_system_prompt input"
+            : "System prompt sent with every enhancement request";
+        const nativeValue = String(runtime.enhancementSystemPromptWidget?.value ?? "");
+        if (linked || document.activeElement !== runtime.enhancementSystemPromptInput) {
+            if (runtime.enhancementSystemPromptInput.value !== nativeValue) {
+                runtime.enhancementSystemPromptInput.value = nativeValue;
+            }
+        }
+    }
+    if (runtime.enhancementModelIndicator) {
+        const model = String(runtime.enhancementModelWidget?.value ?? "").trim();
+        runtime.enhancementModelIndicator.textContent = model
+            || "Link the LLMModelPicker model output to enhancement_model";
+    }
+
+    // Guidance: name the supported path before Run when the local state contradicts it.
+    if (runtime.enhancementGuidance) {
+        const guidance = mode === "off" ? "" : enhancementScopeGuidance(owner, runtime);
+        runtime.enhancementGuidance.textContent = guidance;
+        runtime.enhancementGuidance.style.display = guidance ? "block" : "none";
+    }
+
+    // Bulk seed override: a workflow-scoped toggle bound to the native widget. It is
+    // disabled (with guidance) outside the supported path; its stored value is kept.
+    if (runtime.bulkSeedToggleInput) {
+        const disabled = enhancementBulkSeedsDisabled(owner, runtime);
+        runtime.bulkSeedToggleInput.checked = Boolean(runtime.bulkRandomizeSeeds);
+        runtime.bulkSeedToggleInput.disabled = disabled;
+        runtime.bulkSeedToggleInput.title = disabled
+            ? ENHANCEMENT_BULK_GUIDANCE
+            : "On: every non-validated clip gets a fresh seed for the next real render, whatever its per-clip policy. Off: each clip's own after: policy runs.";
+        if (runtime.bulkSeedGuidance) {
+            runtime.bulkSeedGuidance.textContent = disabled ? ENHANCEMENT_BULK_GUIDANCE : "";
+            runtime.bulkSeedGuidance.style.display = disabled ? "block" : "none";
+        }
+    }
+
     if (runtime.enhancementNotice) {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
-        const showNotice = Boolean(message) && status !== "error" && status !== "stale";
+        const status = String(enhancement.status || "idle");
+        const showNotice = Boolean(message)
+            && status !== "error"
+            && status !== "changed"
+            && status !== "stale";
         runtime.enhancementNotice.textContent = showNotice ? message : "";
         runtime.enhancementNotice.style.display = showNotice ? "block" : "none";
         if (showNotice && runtime.enhancementPanel) runtime.enhancementPanel.open = true;
     }
-    paintEnhancementPreview(runtime, enhancement);
+
+    // Step-05 region contract (P-2): the proposal text and the Approve control stay
+    // reachable through the region itself, so correlation, release-exactly-once and
+    // last-valid-proposal-kept remain observable. The text mirror is visually inert
+    // (zero height, transparent); the real review surface is on the cards.
+    if (runtime.enhancementContractPrompts) {
+        const box = runtime.enhancementContractPrompts;
+        if (typeof box.replaceChildren === "function") {
+            box.replaceChildren();
+            for (const entry of Array.isArray(enhancement.entries) ? enhancement.entries : []) {
+                const row = document.createElement("div");
+                // Untrusted payload text: always a text node, never markup, never capped.
+                row.textContent = String(entry?.prompt ?? "");
+                box.append(row);
+            }
+        }
+        box.style.display = "flex";
+    }
+    if (runtime.enhancementContractApprove) {
+        runtime.enhancementContractApprove.disabled = runtime.enhancementApproveButton
+            ? Boolean(runtime.enhancementApproveButton.disabled)
+            : true;
+    }
+    paintEnhancementCardNodes(runtime);
 }
 
 // Write one executed proposal payload into the region (ready / done / stale / error).
+// The backend's tokens are the specification's vocabulary; the card labels derive their
+// Proposed / Applied / Out of date wording from them.
 function publishEnhancementPayload(runtime, info) {
     const enhancement = enhancementRuntimeState(runtime);
     // The execution for that submission has returned, so a stale one-shot intent can
     // never leak into a later Queue even if the host never invoked afterQueued.
     enhancement.submission = "";
-    const status = String(info.enhancement_status || "").trim().toLowerCase();
-    if (ENHANCEMENT_STATUSES.includes(status)) enhancement.status = status;
+    const status = normalizeEnhancementStatus(info.enhancement_status);
+    if (status) enhancement.status = status;
     if (info.enhancement_mode !== undefined && info.enhancement_mode !== null) {
         enhancement.mode = normalizeEnhancementMode(info.enhancement_mode);
     }
@@ -7691,15 +8101,20 @@ function publishEnhancementPayload(runtime, info) {
     enhancement.message = capEnhancementText(info.enhancement_message, ENHANCEMENT_MESSAGE_LIMIT);
     const entries = normalizeEnhancementEntries(info.enhancement_entries);
     // A ready/done pass owns the proposal rows. A stale/error payload deliberately
-    // carries none, so the previous prompts stay visible (marked superseded on stale).
+    // carries none, so the previous prompts stay visible (marked out of date on stale).
     if (entries.length > 0 || status === "ready" || status === "done") {
         enhancement.entries = entries;
     }
     enhancement.applied = status === "done";
     enhancement.superseded = status === "stale";
+    // Applied is only ever shown for the clips this payload's own execution sampled.
+    enhancement.appliedClipIds = status === "done"
+        ? enhancementAppliedClipIds(runtime, info)
+        : new Set();
     if (status === "ready") {
         enhancement.applied = false;
         enhancement.superseded = false;
+        enhancement.appliedClipIds = new Set();
     }
     paintEnhancementRegion(null, runtime);
 }
@@ -8026,6 +8441,8 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         identityAtStart: String(enhancement.identity || ""),
     });
     clearDeferredPromptOnlyActions(runtime);
+    // Both action kinds are the same in-flight refresh phase; the request kind travels in
+    // the one-shot envelope, never in the status token.
     enhancement.status = "preparing";
     enhancement.message = "";
     paintEnhancementRegion(node, runtime);
@@ -8045,17 +8462,17 @@ function buildUi(node) {
     const refineDenoiseWidget = getWidget(node, "refine_denoise") || { name: "refine_denoise", value: 0.30 };
     const contextLengthWidget = getWidget(node, "context_length");
     const audioContextLengthWidget = getWidget(node, "audio_context_length");
-    // Prompt enhancement: the mode, the shared brief and the one-shot approval
-    // carrier are driven by the timeline region and hidden like clips_json.
-    // enhancement_system_prompt / enhancement_model stay native so their links and
-    // workflow serialization keep working; enhancement_refresh stays native but is
-    // incremented by the Refresh control.
+    // Prompt enhancement: the mode, the shared brief, the system prompt, the linked model
+    // indicator, the constant refresh revision, the one-shot approval carrier and the bulk
+    // seed toggle are all driven by the timeline region and hidden like clips_json.
+    // Their native widgets keep workflow serialization and graph links working.
     const enhancementModeWidget = getWidget(node, "enhancement_mode");
     const sceneBriefWidget = getWidget(node, "scene_brief");
     const enhancementSystemPromptWidget = getWidget(node, "enhancement_system_prompt");
     const enhancementModelWidget = getWidget(node, "enhancement_model");
     const enhancementRefreshWidget = getWidget(node, "enhancement_refresh");
     const enhancementApprovalWidget = getWidget(node, "enhancement_approval");
+    const bulkRandomizeSeedsWidget = getWidget(node, "bulk_randomize_seeds");
     // The approval is a one-shot carrier: never inherited from a saved graph, not even
     // one serialized while an interrupted submission was in flight.
     if (enhancementApprovalWidget) enhancementApprovalWidget.value = "";
@@ -8071,6 +8488,12 @@ function buildUi(node) {
     if (getWidget(node, "enhancement_mode")) hideNativeWidget(node, enhancementModeWidget);
     if (getWidget(node, "scene_brief")) hideNativeWidget(node, sceneBriefWidget);
     if (getWidget(node, "enhancement_approval")) hideNativeWidget(node, enhancementApprovalWidget);
+    if (getWidget(node, "enhancement_system_prompt")) hideNativeWidget(node, enhancementSystemPromptWidget);
+    if (getWidget(node, "enhancement_model")) hideNativeWidget(node, enhancementModelWidget);
+    // The refresh revision stays a native, hidden, constant base-fingerprint input: no
+    // control increments it any more, so legacy proposals keep matching after the upgrade.
+    if (getWidget(node, "enhancement_refresh")) hideNativeWidget(node, enhancementRefreshWidget);
+    if (getWidget(node, "bulk_randomize_seeds")) hideNativeWidget(node, bulkRandomizeSeedsWidget);
 
     const state = parseState(jsonWidget.value);
     state.refine_enabled = boolValue(refineEnabledWidget.value, false);
@@ -8349,11 +8772,97 @@ function buildUi(node) {
         requestAnimationFrame(() => syncDomHeight(node, runtime, true));
     });
 
+    // --- General settings row ----------------------------------------------
+    // The shared scene brief and the workflow-scoped bulk seed toggle live in the
+    // general area above the card row: they are not Prompt Enhancement inputs, they are
+    // the timeline's own general controls (spec AC4 / AC5).
+    const generalSettings = document.createElement("div");
+    generalSettings.dataset.h3GeneralSettings = "1";
+    generalSettings.style.display = "flex";
+    generalSettings.style.flexDirection = "column";
+    generalSettings.style.gap = "5px";
+    generalSettings.style.margin = "0 0 7px";
+    generalSettings.style.padding = "6px 9px";
+    generalSettings.style.border = "1px solid rgba(255,255,255,.14)";
+    generalSettings.style.borderRadius = "8px";
+    generalSettings.style.background = "rgba(255,255,255,.035)";
+
+    const generalBriefLabel = document.createElement("div");
+    generalBriefLabel.textContent = "SCENE BRIEF — shared by every clip";
+    generalBriefLabel.style.fontSize = "9px";
+    generalBriefLabel.style.fontWeight = "700";
+    generalBriefLabel.style.letterSpacing = ".03em";
+    generalBriefLabel.style.opacity = ".7";
+
+    const enhancementBrief = document.createElement("textarea");
+    enhancementBrief.dataset.aiNav = "extender.general.user-prompt";
+    enhancementBrief.placeholder = "One scene brief shared by every clip";
+    enhancementBrief.title = "Scene brief shared by every clip (used when prompt enhancement is enabled)";
+    enhancementBrief.rows = 3;
+    enhancementBrief.value = String(sceneBriefWidget?.value ?? "");
+    enhancementBrief.style.width = "100%";
+    enhancementBrief.style.minHeight = "48px";
+    enhancementBrief.style.boxSizing = "border-box";
+    enhancementBrief.style.resize = "vertical";
+    enhancementBrief.style.background = "rgba(0,0,0,.27)";
+    enhancementBrief.style.color = "inherit";
+    enhancementBrief.style.border = "1px solid rgba(255,255,255,.15)";
+    enhancementBrief.style.borderRadius = "5px";
+    enhancementBrief.style.padding = "5px 6px";
+    enhancementBrief.style.fontSize = "11px";
+    enhancementBrief.addEventListener("input", () => {
+        if (!sceneBriefWidget) return;
+        if (enhancementBrief.value === sceneBriefWidget.value) return;
+        sceneBriefWidget.value = enhancementBrief.value;
+        updateHidden(node, runtime);
+        // Keep focus while typing; no DOM rebuild here. The card review labels are
+        // repainted by markEnhancementChanged without rebuilding the cards.
+        markEnhancementChanged(runtime, "brief");
+    });
+
+    // The bulk seed override. Its value is the native `bulk_randomize_seeds` widget, so
+    // the toggle survives a workflow/project reload; the per-clip policies are never
+    // modified, so Off needs no restore store.
+    const bulkSeedRow = document.createElement("label");
+    bulkSeedRow.style.display = "flex";
+    bulkSeedRow.style.alignItems = "center";
+    bulkSeedRow.style.gap = "6px";
+    bulkSeedRow.style.fontSize = "11px";
+    bulkSeedRow.style.fontWeight = "600";
+    bulkSeedRow.style.cursor = "pointer";
+    const bulkSeedToggle = document.createElement("input");
+    bulkSeedToggle.type = "checkbox";
+    bulkSeedToggle.dataset.aiNav = "extender.general.randomize-clip-seeds";
+    bulkSeedToggle.checked = boolValue(bulkRandomizeSeedsWidget?.value, false);
+    bulkSeedToggle.title = "On: every non-validated clip gets a fresh seed for the next real render, whatever its per-clip policy. Off: each clip's own after: policy runs.";
+    bulkSeedToggle.addEventListener("change", () => {
+        const next = Boolean(bulkSeedToggle.checked);
+        if (enhancementBulkSeedsDisabled(node, runtime)) {
+            // Off the supported path the toggle is inert; its stored value is kept.
+            bulkSeedToggle.checked = Boolean(runtime.bulkRandomizeSeeds);
+            return;
+        }
+        runtime.bulkRandomizeSeeds = next;
+        if (bulkRandomizeSeedsWidget) bulkRandomizeSeedsWidget.value = next;
+        captureNativeWorkflowState(node, runtime);
+        paintEnhancementRegion(node, runtime);
+    });
+    const bulkSeedText = document.createElement("span");
+    bulkSeedText.textContent = "Randomize clip seeds";
+    const bulkSeedGuidance = document.createElement("div");
+    bulkSeedGuidance.style.display = "none";
+    bulkSeedGuidance.style.fontSize = "10px";
+    bulkSeedGuidance.style.lineHeight = "1.35";
+    bulkSeedGuidance.style.color = "rgba(255,196,140,.95)";
+    bulkSeedRow.append(bulkSeedToggle, bulkSeedText);
+    generalSettings.append(generalBriefLabel, enhancementBrief, bulkSeedRow, bulkSeedGuidance);
+
     // --- Prompt enhancement region (AC5) -----------------------------------
-    // One compact strip between the toolbar and the refine panel. The strip keeps
+    // One compact strip between the general row and the refine panel. The strip keeps
     // its flow height whether it is open or closed (the body is an overlay), so the
     // reference strip and the card row never reflow or clip.
     const enhancementPanel = document.createElement("details");
+    enhancementPanel.dataset.aiNav = "extender.prompt-enhancement.panel";
     enhancementPanel.open = false;
     enhancementPanel.style.position = "relative";
     enhancementPanel.style.zIndex = "6";
@@ -8442,65 +8951,99 @@ function buildUi(node) {
     });
     enhancementModeRow.append(enhancementModeLabel, enhancementModeSelect);
 
-    const enhancementBrief = document.createElement("textarea");
-    enhancementBrief.dataset.aiNav = "extender.prompt-enhancement.brief";
-    enhancementBrief.placeholder = "One scene brief shared by every clip";
-    enhancementBrief.title = "Scene brief used only when prompt enhancement is enabled";
-    enhancementBrief.rows = 3;
-    enhancementBrief.value = String(sceneBriefWidget?.value ?? "");
-    enhancementBrief.style.width = "100%";
-    enhancementBrief.style.minHeight = "48px";
-    enhancementBrief.style.boxSizing = "border-box";
-    enhancementBrief.style.resize = "vertical";
-    enhancementBrief.style.background = "rgba(0,0,0,.27)";
-    enhancementBrief.style.color = "inherit";
-    enhancementBrief.style.border = "1px solid rgba(255,255,255,.15)";
-    enhancementBrief.style.borderRadius = "5px";
-    enhancementBrief.style.padding = "5px 6px";
-    enhancementBrief.style.fontSize = "11px";
-    enhancementBrief.addEventListener("input", () => {
-        if (!sceneBriefWidget) return;
-        if (enhancementBrief.value === sceneBriefWidget.value) return;
-        sceneBriefWidget.value = enhancementBrief.value;
+    // System prompt: the value comes from the linked enhancement_system_prompt input in
+    // the normal Prompt Library wiring. Linked => read-only mirror; unlinked => editable
+    // and synced into the native widget exactly like the brief.
+    const enhancementSystemPromptLabel = document.createElement("div");
+    enhancementSystemPromptLabel.textContent = "System prompt";
+    enhancementSystemPromptLabel.style.fontSize = "10px";
+    enhancementSystemPromptLabel.style.fontWeight = "650";
+    enhancementSystemPromptLabel.style.opacity = ".82";
+    const enhancementSystemPrompt = document.createElement("textarea");
+    enhancementSystemPrompt.dataset.aiNav = "extender.prompt-enhancement.system-prompt";
+    enhancementSystemPrompt.rows = 3;
+    enhancementSystemPrompt.value = String(enhancementSystemPromptWidget?.value ?? "");
+    enhancementSystemPrompt.style.width = "100%";
+    enhancementSystemPrompt.style.minHeight = "44px";
+    enhancementSystemPrompt.style.boxSizing = "border-box";
+    enhancementSystemPrompt.style.resize = "vertical";
+    enhancementSystemPrompt.style.background = "rgba(0,0,0,.27)";
+    enhancementSystemPrompt.style.color = "inherit";
+    enhancementSystemPrompt.style.border = "1px solid rgba(255,255,255,.15)";
+    enhancementSystemPrompt.style.borderRadius = "5px";
+    enhancementSystemPrompt.style.padding = "5px 6px";
+    enhancementSystemPrompt.style.fontSize = "11px";
+    enhancementSystemPrompt.addEventListener("input", () => {
+        // A linked enhancement text input is never written by the UI.
+        if (runtime?.enhancementSystemPromptLinked) return;
+        if (!enhancementSystemPromptWidget) return;
+        if (enhancementSystemPrompt.value === enhancementSystemPromptWidget.value) return;
+        enhancementSystemPromptWidget.value = enhancementSystemPrompt.value;
         updateHidden(node, runtime);
-        // Keep focus while typing; no DOM rebuild here.
-        markEnhancementChanged(runtime, "brief");
+        markEnhancementChanged(runtime, "system prompt");
     });
+
+    // The model is a linked-only indicator: the picker node keeps its own selection UI,
+    // there is no free-text model editor and `base_url` is never used.
+    const enhancementModelRow = document.createElement("label");
+    enhancementModelRow.style.display = "flex";
+    enhancementModelRow.style.alignItems = "center";
+    enhancementModelRow.style.gap = "7px";
+    enhancementModelRow.style.fontSize = "11px";
+    enhancementModelRow.style.fontWeight = "650";
+    const enhancementModelLabel = document.createElement("span");
+    enhancementModelLabel.textContent = "Model";
+    const enhancementModelIndicator = document.createElement("span");
+    enhancementModelIndicator.style.fontSize = "11px";
+    enhancementModelIndicator.style.fontWeight = "500";
+    enhancementModelIndicator.style.opacity = ".9";
+    enhancementModelIndicator.style.overflowWrap = "anywhere";
+    enhancementModelIndicator.textContent = String(enhancementModelWidget?.value ?? "").trim()
+        || "Link the LLMModelPicker model output to enhancement_model";
+    enhancementModelRow.append(enhancementModelLabel, enhancementModelIndicator);
+
+    // Mode guidance: name the supported path before Run when the local state already
+    // contradicts it. It never disables the request actions (the server still decides).
+    const enhancementGuidance = document.createElement("div");
+    enhancementGuidance.dataset.h3EnhancementGuidance = "1";
+    enhancementGuidance.style.display = "none";
+    enhancementGuidance.style.fontSize = "10px";
+    enhancementGuidance.style.lineHeight = "1.35";
+    enhancementGuidance.style.color = "rgba(255,196,140,.95)";
 
     const enhancementButtons = document.createElement("div");
     enhancementButtons.style.display = "flex";
     enhancementButtons.style.flexWrap = "wrap";
     enhancementButtons.style.alignItems = "center";
     enhancementButtons.style.gap = "7px";
+    // The action row is not a manifest control; this wrapper deliberately keeps no id.
 
-    const enhancementRefreshButton = document.createElement("button");
-    enhancementRefreshButton.type = "button";
-    enhancementRefreshButton.textContent = "↻ Refresh";
-    enhancementRefreshButton.dataset.aiNav = "extender.prompt-enhancement.refresh";
-    enhancementRefreshButton.title = "Request a fresh full proposal on the next Queue (increments the explicit refresh revision; never queues or calls the provider itself)";
-    enhancementRefreshButton.addEventListener("click", (event) => {
+    const enhancementPrepareButton = document.createElement("button");
+    enhancementPrepareButton.type = "button";
+    enhancementPrepareButton.textContent = "Prepare prompts";
+    enhancementPrepareButton.dataset.aiNav = "extender.prompt-enhancement.prepare";
+    enhancementPrepareButton.disabled = true;
+    enhancementPrepareButton.addEventListener("click", (event) => {
         event.preventDefault();
-        if (!enhancementRefreshWidget) return;
-        const current = Number(enhancementRefreshWidget.value || 0);
-        enhancementRefreshWidget.value = Number.isFinite(current) ? current + 1 : 1;
-        markEnhancementChanged(runtime, "refresh");
+        if (enhancementPrepareButton.disabled) return;
+        void submitPromptOnlyAction(node, runtime, "prepare", PROMPT_ONLY_SCOPE_ALL);
     });
 
-    const enhancementViewPromptButton = document.createElement("button");
-    enhancementViewPromptButton.type = "button";
-    enhancementViewPromptButton.textContent = "View prompts";
-    enhancementViewPromptButton.dataset.aiNav = "extender.prompt-enhancement.view-prompt";
-    enhancementViewPromptButton.title = "Show or hide the read-only proposed prompts";
-    enhancementViewPromptButton.addEventListener("click", (event) => {
+    const enhancementRegenerateAllButton = document.createElement("button");
+    enhancementRegenerateAllButton.type = "button";
+    enhancementRegenerateAllButton.textContent = "Regenerate all";
+    enhancementRegenerateAllButton.dataset.aiNav = "extender.prompt-enhancement.regenerate-all";
+    enhancementRegenerateAllButton.disabled = true;
+    enhancementRegenerateAllButton.addEventListener("click", (event) => {
         event.preventDefault();
-        runtime.enhancementPreviewOpen = runtime.enhancementPreviewOpen === false;
-        paintEnhancementRegion(node, runtime);
+        if (enhancementRegenerateAllButton.disabled) return;
+        void submitPromptOnlyAction(node, runtime, "regenerate", PROMPT_ONLY_SCOPE_ALL);
     });
 
     const enhancementApproveButton = document.createElement("button");
     enhancementApproveButton.type = "button";
     enhancementApproveButton.textContent = "Approve and generate";
-    enhancementApproveButton.dataset.aiNav = "extender.prompt-enhancement.approve-generate";
+    enhancementApproveButton.dataset.aiNav = "extender.prompt-enhancement.approve";
     enhancementApproveButton.disabled = true;
     enhancementApproveButton.addEventListener("click", (event) => {
         event.preventDefault();
@@ -8509,8 +9052,8 @@ function buildUi(node) {
     });
 
     enhancementButtons.append(
-        enhancementRefreshButton,
-        enhancementViewPromptButton,
+        enhancementPrepareButton,
+        enhancementRegenerateAllButton,
         enhancementApproveButton,
     );
 
@@ -8523,19 +9066,40 @@ function buildUi(node) {
     // politely too, so a rejected submission is never silent for a screen reader.
     setEnhancementAttribute(enhancementNotice, "aria-live", "polite");
 
-    const enhancementPreview = document.createElement("div");
-    enhancementPreview.dataset.aiNav = "extender.prompt-enhancement.prompts";
-    enhancementPreview.style.display = "none";
-    enhancementPreview.style.flexDirection = "column";
-    enhancementPreview.style.gap = "6px";
+    // Step-05 region-contract mirrors (P-2). The user-facing review text lives on the
+    // cards; these two inert nodes keep the region's published contract (the proposal
+    // text and the Approve state) reachable for existing consumers. Neither is an
+    // interactive control and neither shows anything.
+    const enhancementContractPrompts = document.createElement("div");
+    enhancementContractPrompts.dataset.aiNav = "extender.prompt-enhancement.prompts";
+    enhancementContractPrompts.style.position = "absolute";
+    enhancementContractPrompts.style.left = "0";
+    enhancementContractPrompts.style.right = "0";
+    enhancementContractPrompts.style.bottom = "0";
+    enhancementContractPrompts.style.height = "0";
+    enhancementContractPrompts.style.overflow = "hidden";
+    enhancementContractPrompts.style.opacity = "0";
+    enhancementContractPrompts.style.pointerEvents = "none";
+    enhancementContractPrompts.style.display = "flex";
+    enhancementContractPrompts.style.flexDirection = "column";
+    setEnhancementAttribute(enhancementContractPrompts, "aria-hidden", "true");
+    const enhancementContractApprove = document.createElement("span");
+    enhancementContractApprove.dataset.aiNav = "extender.prompt-enhancement.approve-generate";
+    enhancementContractApprove.style.display = "none";
+    enhancementContractApprove.disabled = true;
+    setEnhancementAttribute(enhancementContractApprove, "aria-hidden", "true");
 
     enhancementBody.append(
         enhancementDisclosure,
         enhancementModeRow,
-        enhancementBrief,
+        enhancementSystemPromptLabel,
+        enhancementSystemPrompt,
+        enhancementModelRow,
+        enhancementGuidance,
         enhancementNotice,
         enhancementButtons,
-        enhancementPreview,
+        enhancementContractPrompts,
+        enhancementContractApprove,
     );
     enhancementPanel.append(enhancementSummary, enhancementBody);
 
@@ -8680,10 +9244,10 @@ function buildUi(node) {
     cards.style.scrollbarGutter = "stable";
     cards.style.boxSizing = "border-box";
     cards.style.scrollBehavior = "smooth";
-    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - (state?.refine_enabled ? 66 : 0) - ENHANCEMENT_PANEL_HEIGHT - REF_SECTION_HEIGHT)}px`;
+    cards.style.height = `${Math.max(340, initialUiMinHeight - 55 - GENERAL_SETTINGS_HEIGHT - (state?.refine_enabled ? 66 : 0) - ENHANCEMENT_PANEL_HEIGHT - REF_SECTION_HEIGHT)}px`;
     cards.style.minHeight = `${cardMinHeightForState(state) + CARD_SCROLLBAR_SPACE}px`;
 
-    root.append(toolbar, enhancementPanel, refinePanel, refsSection, cards, refFileInput, frameFileInput);
+    root.append(toolbar, generalSettings, enhancementPanel, refinePanel, refsSection, cards, refFileInput, frameFileInput);
 
     const restoredValidatedPrefix = validatedPrefixFromState(state);
     const runtime = {
@@ -8718,22 +9282,39 @@ function buildUi(node) {
         motionButton,
         refineButton,
         refinePanel,
+        generalSettings,
         enhancementPanel,
+        enhancementBody,
         enhancementModeSelect,
         enhancementBriefInput: enhancementBrief,
         enhancementStatusSpan,
         enhancementNotice,
-        enhancementPreview,
+        enhancementGuidance,
+        enhancementContractPrompts,
+        enhancementContractApprove,
+        enhancementSystemPromptInput: enhancementSystemPrompt,
+        enhancementSystemPromptLinked: false,
+        enhancementModelIndicator,
+        enhancementPrepareButton,
+        enhancementRegenerateAllButton,
         enhancementApproveButton,
-        enhancementRefreshButton,
-        enhancementViewPromptButton,
         enhancementModeWidget,
         sceneBriefWidget,
         enhancementSystemPromptWidget,
         enhancementModelWidget,
         enhancementRefreshWidget,
         enhancementApprovalWidget,
-        enhancementPreviewOpen: true,
+        bulkRandomizeSeedsWidget,
+        bulkSeedToggleInput: bulkSeedToggle,
+        bulkSeedGuidance,
+        bulkRandomizeSeeds: boolValue(bulkRandomizeSeedsWidget?.value, false),
+        // Review text lives on the cards; one entry per clip id lets a paint refresh a
+        // card's label without rebuilding the card list (and stealing focus).
+        enhancementCardNodes: new Map(),
+        promptInputs: new Map(),
+        // One admission snapshot for the in-flight window (see recordSeedAdmission).
+        seedAdmission: null,
+        enhancementNode: node,
         refineSettingsOpen: initialRefineSettingsOpen,
         refineScaleInput,
         refineStepsInput,
@@ -8899,14 +9480,27 @@ function buildUi(node) {
         const enhancementMode = normalizeEnhancementMode(enhancement.mode);
         const reviewOnly = enhancementIsReviewOnlyPrepare(runtime);
         enhancement.submission = "";
-        // ComfyUI can serialize batch items before the previous ones execute.
-        // Prepare the next seeds here so queued prompts have distinct inputs.
-        // serializeState also synchronizes the active mode_clips entry; the
-        // inactive mode is an independent timeline and must stay untouched.
-        // A review-only prepare is not a generation: it must not burn seeds.
-        if (!reviewOnly) {
+        // ComfyUI can serialize batch items before the previous ones execute, so this
+        // hook prepares the *next* submission's seeds. The classification comes from the
+        // one-shot intent plus the last payload's checkpoint state:
+        // - a prompt-only action never reaches this hook at all;
+        // - a review-only prepare allocates a proposal, it renders nothing;
+        // - an approval's carrier identity is its input change, so only the clips whose
+        //   own prompt/reference/seed provenance changed re-render;
+        // - a resume reuses the seeds its checkpoints recorded;
+        // - a deliberate generation advances by policy, or rolls a fresh seed for every
+        //   non-validated clip while the bulk override is On (its policy untouched).
+        // Every branch records one admission snapshot first: completion and terminal
+        // failure restore it for the clips the execution never actually sampled.
+        const approval = submission === "approve";
+        const resume = Boolean(runtime.checkpointActive || runtime.checkpointInterrupted);
+        const bulk = Boolean(runtime.bulkRandomizeSeeds);
+        recordSeedAdmission(runtime);
+        if (!reviewOnly && !approval && !resume) {
             for (const clip of runtime.state.clips) {
-                if (!clip.validated) advanceSeedAfterGenerate(clip);
+                if (clip.validated) continue;
+                if (bulk) rollBulkSeed(clip);
+                else advanceSeedAfterGenerate(clip);
             }
         }
         // Belt-and-braces: the submission's finally already cleared the carrier, so an
@@ -9206,6 +9800,11 @@ function settleEnhancementAfterExecution(kind, detail, promptId = "") {
         const runtime = node.__h3Extender;
         if (!runtime) continue;
         const released = key ? releaseInFlight(runtime, key, kind === "interrupted" ? "interrupted" : "error", detail) : false;
+        // A failed or interrupted execution earned no seed: restore the admission snapshot
+        // for the node the event names, so the next run reuses the recorded seeds.
+        if (target === node && restoreSeedAdmission(runtime)) {
+            updateHidden(node, runtime);
+        }
         if (!released && !settleEnhancementRuntime(runtime, kind, detail)) continue;
         render(node, runtime);
         paintEnhancementRegion(node, runtime);
@@ -9435,10 +10034,17 @@ app.registerExtension({
             if (!info) return;
 
             const mode = info.generation_mode || runtime.state.generation_mode || "ref2va";
-            const nextSeeds = new Map(
-                (runtime.state.mode_clips?.[mode] || [])
-                    .filter((clip) => !clip.validated)
-                    .map((clip) => [clip.id, { seed: clip.seed, seed_mode: clip.seed_mode }]),
+            const payloadMode = String(mode) === "fl2va" ? "fl2va" : "ref2va";
+            // The live seeds admission already prepared are authoritative for every clip a
+            // completion does not un-earn: a queued payload may carry an older value for a
+            // clip that a later admission already advanced.
+            const previousSeeds = new Map(
+                (runtime.state.mode_clips?.[payloadMode] || [])
+                    .filter((clip) => !clip?.validated)
+                    .map((clip) => [String(clip.id), {
+                        seed: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(clip.seed || 0)))),
+                        seed_mode: String(clip.seed_mode || "randomize"),
+                    }]),
             );
             if (info.clips_json) {
                 runtime.state = mergeActiveStateJson(
@@ -9470,19 +10076,62 @@ app.registerExtension({
             }
     
             const generated = Array.isArray(info.generated) ? info.generated : [];
-            for (const [i, clip] of runtime.state.clips.entries()) {
-                if (clip.validated) continue;
-                const next = nextSeeds.get(clip.id);
-                if (next && next.seed_mode === clip.seed_mode) {
-                    // Completion may describe an older queued run. Keep the
-                    // seeds already prepared by afterQueued, including clips
-                    // that this execution did not reach.
-                    clip.seed = next.seed;
-                } else if (generated.some((index) => Number(index) === i + 1)) {
-                    // A backend-imported clip may not have existed at queue time.
-                    advanceSeedAfterGenerate(clip);
-                }
+            const generatedIndices = new Set(
+                generated
+                    .map((value) => Number(value))
+                    .filter((value) => Number.isInteger(value) && value >= 1),
+            );
+            const sampledIds = new Set();
+            for (const index of generatedIndices) {
+                const clipId = String(runtime.state.clips?.[index - 1]?.id ?? "");
+                if (clipId) sampledIds.add(clipId);
             }
+            const reusedIds = new Set([
+                ...(Array.isArray(info.cached_clip_ids) ? info.cached_clip_ids : []).map(String),
+                ...(Array.isArray(info.validated_clip_ids) ? info.validated_clip_ids : []).map(String),
+            ]);
+            // A prepare/stale/error pass rendered nothing; a Full-Batch interrupt stopped
+            // before the whole batch. Every other payload is a renderer pass whose
+            // `generated` list is the authority for which clips actually sampled.
+            const payloadStatus = normalizeEnhancementStatus(info.enhancement_status);
+            const blockedPass = ["ready", "stale", "out_of_date", "error"].includes(payloadStatus);
+            const interrupted = Boolean(info.checkpoint_interrupted);
+            const admission = runtime.seedAdmission;
+            const hasAdmission = Boolean(admission && admission.clips instanceof Map);
+            // One admission snapshot belongs to the timeline that admitted it; a completion
+            // for another timeline restores that timeline's own prepared seeds instead.
+            const admissionApplies = hasAdmission && String(admission.mode) === payloadMode;
+            for (const [index, clip] of runtime.state.clips.entries()) {
+                if (clip.validated) continue;
+                const clipId = String(clip.id ?? "");
+                const previous = previousSeeds.get(clipId);
+                const saved = admissionApplies ? admission.clips.get(clipId) : null;
+                const restore = () => {
+                    if (saved && String(saved.seed_mode) === String(clip.seed_mode || "randomize")) {
+                        clip.seed = saved.seed;
+                    }
+                };
+                // Keep the live prepared value for every clip this completion does not
+                // un-earn: the payload may describe an older queued run.
+                if (previous && String(previous.seed_mode) === String(clip.seed_mode || "randomize")) {
+                    clip.seed = previous.seed;
+                }
+                // An unearned completion restores the pre-submission seeds: preparation,
+                // a failure and a stopped stretch burn nothing.
+                if (blockedPass || interrupted) {
+                    restore();
+                    continue;
+                }
+                if (sampledIds.has(clipId)) {
+                    // A clip the backend imported may not have been in the admission snapshot.
+                    if (!previous) advanceSeedAfterGenerate(clip);
+                    continue;
+                }
+                // A clip served from its checkpoint or already validated keeps the seed
+                // that checkpoint recorded, so a reusable peer stays cache-identical.
+                if (reusedIds.has(clipId)) restore();
+            }
+            if (admissionApplies) runtime.seedAdmission = null;
             runtime.jsonWidget.value = serializeState(runtime.state);
 
             // Defer clips_json persistence until checkpoint state is known below.

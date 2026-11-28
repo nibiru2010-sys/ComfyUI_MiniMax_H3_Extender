@@ -109,18 +109,34 @@ for (const [mode, motionContext] of [["ref2va", true], ["ref2va", false], ["fl2v
     });
 }
 
-test("completion between submissions cannot rewind or double-advance seeds", async () => {
-    const f = await fixture([clip("a"), clip("b")]);
-    const first = f.queue();
-    f.queue();
-    // Also retain the next seed for a clip that execution did not reach.
-    f.complete(first, { generated: [1], checkpoint_interrupted: true });
-    assert.deepEqual(f.queue().clips.map(c => c.seed), [12, 12]);
-    assert.ok(f.state().resume_nonce);
-    const last = f.queue();
-    f.complete(last);
-    assert.deepEqual(f.queue().clips.map(c => c.seed), [14, 14]);
-    assert.equal(f.state().resume_nonce, undefined);
+test("completion confirms an advance only for the clips the execution sampled", async () => {
+    // The backend's report is the authority: only a clip the payload lists in `generated`
+    // keeps the seed admission prepared; a reused or validated clip keeps the seed its
+    // checkpoint recorded.
+    const f = await fixture([clip("a"), clip("b"), clip("c", "increment", 40, true)]);
+    const submitted = f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 11, 40]);
+    f.complete(submitted, {
+        generated: [1],
+        cached_clip_ids: ["b"],
+        validated_clip_ids: ["c"],
+    });
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 10, 40]);
+
+    // A blocked (prepare/stale/error) payload restores every clip: preparation burns nothing.
+    const blocked = await fixture([clip("a"), clip("b")]);
+    const blockedSubmitted = blocked.queue();
+    blocked.complete(blockedSubmitted, { enhancement_status: "ready" });
+    assert.deepEqual(blocked.state().clips.map((entry) => entry.seed), [10, 10]);
+
+    // A Full-Batch interrupt restores every clip to the value it was rendered with, so the
+    // resume submission reuses the seeds the checkpoints recorded.
+    const interrupted = await fixture([clip("a"), clip("b")]);
+    const first = interrupted.queue();
+    interrupted.complete(first, { generated: [1], checkpoint_interrupted: true });
+    assert.deepEqual(interrupted.state().clips.map((entry) => entry.seed), [10, 10]);
+    assert.ok(interrupted.state().resume_nonce, "the resume transaction is armed");
+    assert.deepEqual(interrupted.queue().clips.map((entry) => entry.seed), [10, 10]);
 });
 
 test("randomize changes every payload, including a random seed collision", async () => {

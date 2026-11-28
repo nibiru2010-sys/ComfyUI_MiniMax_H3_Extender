@@ -3,20 +3,27 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-// The prompt-enhancement region is exercised through the real module inside a
-// stubbed DOM: no browser, no ComfyUI frontend, no provider and no network.
+// The prompt-enhancement region and the per-card review surface are exercised through the
+// real module inside a stubbed DOM and a stubbed host: no browser, no ComfyUI frontend, no
+// provider, no GPU and no network. Every HTTP/API interaction is a local stub.
 const source = readFileSync(
     process.env.H3_EXTENDER_SOURCE || new URL("../web/extender.js", import.meta.url),
     "utf8",
 ).replace(/^import .*;\r?\n/gm, "");
 
 const MODE = "extender.prompt-enhancement.mode";
-const BRIEF = "extender.prompt-enhancement.brief";
-const VIEW_PROMPT = "extender.prompt-enhancement.view-prompt";
-const REFRESH = "extender.prompt-enhancement.refresh";
-const APPROVE = "extender.prompt-enhancement.approve-generate";
-const PROMPTS = "extender.prompt-enhancement.prompts";
+const PANEL = "extender.prompt-enhancement.panel";
+const SYSTEM_PROMPT = "extender.prompt-enhancement.system-prompt";
+const PREPARE = "extender.prompt-enhancement.prepare";
+const REGENERATE_ALL = "extender.prompt-enhancement.regenerate-all";
+const APPROVE = "extender.prompt-enhancement.approve";
 const STATUS = "extender.prompt-enhancement.status";
+const USER_PROMPT = "extender.general.user-prompt";
+const BULK_SEEDS = "extender.general.randomize-clip-seeds";
+
+const clipRegenerate = (id) => `extender.clip.${id}.regenerate`;
+const clipEnhancedPrompt = (id) => `extender.clip.${id}.enhanced-prompt`;
+const clipCopyToSource = (id) => `extender.clip.${id}.copy-to-source`;
 
 const IDENTITY = "sha256:5d41402abc4b2a76b9719d911017c592";
 const ENTRIES = [
@@ -25,7 +32,8 @@ const ENTRIES = [
 ];
 
 const READY_TEXT = "Prompts ready — review, then Approve and generate";
-const STALE_TEXT = "Approval is out of date: brief. Queue to prepare an updated proposal.";
+const OUT_OF_DATE_TEXT = "Proposal out of date: brief. Prepare or Regenerate to refresh it.";
+const SUPPORTED_PATH = "MODE: REF2VA with MOTION: OFF and run_mode=full_batch";
 
 // ---------------------------------------------------------------- DOM stubs
 
@@ -41,6 +49,8 @@ function makeElement(tag = "div") {
         textContent: "",
         checked: false,
         disabled: false,
+        readOnly: false,
+        rows: 0,
         files: [],
         scrollTop: 0,
         scrollLeft: 0,
@@ -71,7 +81,7 @@ function makeElement(tag = "div") {
         dispatch(type, event = {}) {
             const results = [];
             for (const handler of element.listeners[type] || []) {
-                results.push(handler({ preventDefault() {}, stopPropagation() {}, ...event }));
+                results.push(handler({ preventDefault() {}, stopPropagation() {}, target: element, ...event }));
             }
             return results;
         },
@@ -154,13 +164,18 @@ async function fixture(options = {}) {
     const clips = options.clips || [clip("clip_1"), clip("clip_2")];
     const enhancementMode = options.enhancementMode || "off";
     const initialApproval = options.approval || "";
-    // Ref2VA Motion OFF is the random-access path whose card badges and Validated
-    // guard read the explicit per-clip id sets.
+    // Ref2VA Motion OFF is the random-access path whose card badges and Validated guard read
+    // the explicit per-clip id sets, and the supported enhancement path.
     const motionContext = options.motionContext ?? true;
+    const runMode = options.runMode || "full_batch";
+    const bulkSeeds = Boolean(options.bulkSeeds);
     // The cache the server reads. `computed` mirrors the server's derivation: computed and
     // not validated, which is exactly what `computed_clip_ids` carries on the wire.
     const cache = options.cache || {};
     const listeners = {};
+    const submissions = [];
+    let promptSequence = 0;
+    let currentNode = null;
     let extension;
 
     const app = {
@@ -168,22 +183,46 @@ async function fixture(options = {}) {
             extension = value;
         },
         graph: null,
+        graphToPrompt() {
+            // The host's own serializer: a fresh API copy every call.
+            return {
+                workflow: { nodes: [], links: [] },
+                output: {
+                    7: {
+                        class_type: "MiniMaxH3Extender",
+                        inputs: {
+                            clips_json: String(currentNode?.widgets?.[0]?.value || "{}"),
+                            enhancement_approval: "",
+                        },
+                    },
+                },
+            };
+        },
     };
+    const api = {
+        clientId: options.clientId === undefined ? "client-abc" : options.clientId,
+        apiURL(value) {
+            return value;
+        },
+        addEventListener(type, handler) {
+            (listeners[type] ||= []).push(handler);
+        },
+        async fetchApi() {
+            return { ok: false, json: async () => ({}) };
+        },
+        async queuePrompt(number, payload, submissionOptions) {
+            submissions.push({ number, payload, options: submissionOptions });
+            promptSequence += 1;
+            return { prompt_id: `prompt-${promptSequence}`, number: promptSequence, node_errors: {} };
+        },
+    };
+    app.api = api;
+
     const context = vm.createContext({
         app,
+        api,
         // ComfyUI delivers its terminal execution events through api.addEventListener,
         // and the page-hide capture installed by setup() touches window.
-        api: {
-            apiURL(value) {
-                return value;
-            },
-            addEventListener(type, handler) {
-                (listeners[type] ||= []).push(handler);
-            },
-            async fetchApi() {
-                return { ok: false, json: async () => ({}) };
-            },
-        },
         window: { addEventListener() {} },
         document: makeDocument(),
         requestAnimationFrame() {},
@@ -194,6 +233,7 @@ async function fixture(options = {}) {
         console,
         Set,
         Map,
+        JSON,
         fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
     });
     vm.runInContext(source, context);
@@ -209,8 +249,12 @@ async function fixture(options = {}) {
 
     class Node {
         constructor() {
+            this.id = 7;
+            this.type = "MiniMaxH3Extender";
+            this.comfyClass = "MiniMaxH3Extender";
             this.properties = {};
             this.size = [1400, 900];
+            this.inputs = Array.isArray(options.inputs) ? options.inputs : [];
             this.widgets = [
                 {
                     name: "clips_json",
@@ -225,12 +269,14 @@ async function fixture(options = {}) {
                 { name: "refs_json", value: "{}" },
                 { name: "generation_mode", value: "ref2va" },
                 { name: "motion_context", value: motionContext },
+                { name: "run_mode", value: runMode },
                 { name: "enhancement_mode", value: enhancementMode },
                 { name: "scene_brief", value: "" },
-                { name: "enhancement_system_prompt", value: "" },
-                { name: "enhancement_model", value: "" },
+                { name: "enhancement_system_prompt", value: options.systemPrompt || "" },
+                { name: "enhancement_model", value: options.model || "" },
                 { name: "enhancement_refresh", value: 0 },
                 { name: "enhancement_approval", value: initialApproval },
+                { name: "bulk_randomize_seeds", value: bulkSeeds },
             ];
             this.graph = { change() {}, setDirtyCanvas() {} };
         }
@@ -242,8 +288,11 @@ async function fixture(options = {}) {
 
     await extension.beforeRegisterNodeDef(Node, { name: "MiniMaxH3Extender" });
     const node = new Node();
+    currentNode = node;
     context.node = node;
     vm.runInContext("buildUi(node); updateHidden(node, node.__h3Extender)", context, { filename: "fixture" });
+    // The node is a member of the live graph, exactly as ComfyUI keeps it.
+    app.graph = { _nodes: [node], setDirtyCanvas() {} };
     // The terminal execution listeners live in the extension's setup() hook, exactly
     // as they do in ComfyUI. Registering them does nothing until an event arrives.
     extension.setup();
@@ -267,6 +316,14 @@ async function fixture(options = {}) {
         return found;
     }
 
+    function findIn(element, visit) {
+        let found = null;
+        walk(element, (entry) => {
+            if (!found && visit(entry)) found = entry;
+        });
+        return found;
+    }
+
     function allNavIds() {
         const ids = [];
         walk(runtime().root, (element) => {
@@ -282,17 +339,35 @@ async function fixture(options = {}) {
         return elements;
     }
 
+    function cardReview(clipId) {
+        // The read-only review text for one card, by its manifest id.
+        return byNav(clipEnhancedPrompt(clipId));
+    }
+
+    function cardReviewState(clipId) {
+        const label = findIn(runtime().cards, (element) => (
+            element.dataset
+            && element.dataset.h3EnhancementClipId === String(clipId)
+            && Object.prototype.hasOwnProperty.call(element.dataset, "h3EnhancementState")
+        ));
+        return label ? String(label.dataset.h3EnhancementState || "") : null;
+    }
+
     return {
         node,
         context,
         app,
+        api,
         runtime,
         enhancement,
         widget,
         jsonWidget,
         byNav,
+        findIn,
         allNavIds,
         allElementsWithin,
+        cardReview,
+        cardReviewState,
         state() {
             return JSON.parse(jsonWidget.value);
         },
@@ -314,6 +389,16 @@ async function fixture(options = {}) {
         approve() {
             return vm.runInContext("submitEnhancementApproval(node, node.__h3Extender)", context);
         },
+        submit(kind = "prepare", scope = "all") {
+            return vm.runInContext(
+                `submitPromptOnlyAction(node, node.__h3Extender, ${JSON.stringify(kind)}, ${JSON.stringify(scope)})`,
+                context,
+                { filename: "driver" },
+            );
+        },
+        idle() {
+            return vm.runInContext("enhancementInFlightIdle()", context, { filename: "driver" });
+        },
         setEnhancement(patch) {
             Object.assign(enhancement(), patch);
         },
@@ -322,6 +407,7 @@ async function fixture(options = {}) {
         attachGraph(id = 7) {
             node.id = id;
             node.comfyClass = "MiniMaxH3Extender";
+            node.type = "MiniMaxH3Extender";
             app.graph = { _nodes: [node], setDirtyCanvas() {} };
             return id;
         },
@@ -329,11 +415,13 @@ async function fixture(options = {}) {
         emit(type, detail) {
             for (const handler of listeners[type] || []) handler({ type, detail });
         },
-        // ComfyUI's own Queue: records the approval carrier value at queue time.
+        // ComfyUI's own Queue: records the approval carrier value and the serialized
+        // payload before afterQueued prepares the next submission.
         queue() {
             const approval = widget("enhancement_approval").value;
+            const submitted = JSON.parse(jsonWidget.value);
             jsonWidget.afterQueued({ isPartialExecution: false });
-            return { approval };
+            return { approval, clips: submitted.clips, payload: submitted };
         },
         complete(extra = {}) {
             node.onExecuted({
@@ -368,6 +456,47 @@ async function fixture(options = {}) {
                 ...extra,
             });
         },
+        appliedPayload(extra = {}) {
+            this.complete({
+                ...this.cacheFields(),
+                enhancement_mode: enhancementMode === "off" ? "automatic" : enhancementMode,
+                enhancement_status: "done",
+                enhancement_identity: IDENTITY,
+                enhancement_entries: ENTRIES,
+                enhancement_message: "",
+                generated: [1],
+                ...extra,
+            });
+        },
+        stalePayload(extra = {}) {
+            this.complete({
+                enhancement_status: "stale",
+                enhancement_identity: "",
+                enhancement_entries: [],
+                enhancement_change_categories: ["brief"],
+                ...extra,
+            });
+        },
+        // Deliver one host `executed` frame for this node, correlated by prompt id.
+        executed(promptId, extra = {}) {
+            const record = runtime().enhancementInFlight instanceof Map
+                ? runtime().enhancementInFlight.get(String(promptId))
+                : null;
+            this.emit("executed", {
+                node: node.id,
+                prompt_id: String(promptId),
+                output: {
+                    h3_extender_state: [{
+                        enhancement_status: "ready",
+                        enhancement_identity: IDENTITY,
+                        enhancement_entries: ENTRIES,
+                        enhancement_request_id: record ? record.nonce : "",
+                        ...extra,
+                    }],
+                },
+            });
+        },
+        submissions,
         // The per-clip ↻ discard control that only a COMPUTED card carries.
         findReroll() {
             let found = null;
@@ -402,61 +531,182 @@ async function fixture(options = {}) {
     };
 }
 
+async function flush() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function isDescendant(parent, child) {
+    let found = false;
+    walk(parent, (element) => {
+        if (element === child) found = true;
+    });
+    return found;
+}
+
 // ---------------------------------------------------------------- inventory
 
-test("the region exposes every sketch-manifest control plus a polite status region", async () => {
+test("the region follows the manifest hierarchy and exposes no refresh counter", async () => {
     const f = await fixture();
 
-    assert.ok(f.runtime().enhancementPanel, "the prompt enhancement region exists");
+    // The panel is a foldout with the manifest id, and it owns the system-prompt field and
+    // the three request actions.
+    const panel = f.byNav(PANEL);
+    assert.ok(panel, "the prompt enhancement panel carries its manifest id");
+    assert.equal(panel.tagName, "DETAILS");
     const mode = f.byNav(MODE);
     assert.equal(mode.tagName, "SELECT");
     assert.deepEqual(mode.children.map((option) => option.value), ["off", "automatic", "review_first"]);
     assert.deepEqual(mode.children.map((option) => option.textContent), ["Off", "Automatic", "Review first"]);
     assert.equal(mode.value, "off");
 
-    assert.equal(f.byNav(BRIEF).tagName, "TEXTAREA");
-    assert.equal(f.byNav(VIEW_PROMPT).tagName, "BUTTON");
-    assert.equal(f.byNav(REFRESH).tagName, "BUTTON");
-    assert.equal(f.byNav(APPROVE).tagName, "BUTTON");
-    assert.equal(f.byNav(PROMPTS).tagName, "DIV");
+    const systemPrompt = f.byNav(SYSTEM_PROMPT);
+    assert.equal(systemPrompt.tagName, "TEXTAREA");
+    assert.ok(isDescendant(panel, systemPrompt), "the system prompt lives inside Prompt Enhancement");
+
+    for (const id of [PREPARE, REGENERATE_ALL, APPROVE]) {
+        const control = f.byNav(id);
+        assert.equal(control.tagName, "BUTTON", `${id} is a button`);
+        assert.ok(isDescendant(panel, control), `${id} lives inside Prompt Enhancement`);
+    }
+    assert.equal(f.byNav(PREPARE).textContent, "Prepare prompts");
+    assert.equal(f.byNav(REGENERATE_ALL).textContent, "Regenerate all");
+    assert.equal(f.byNav(APPROVE).textContent, "Approve and generate");
+
+    // The user brief moved to the general area, together with the bulk seed toggle.
+    const brief = f.byNav(USER_PROMPT);
+    const bulk = f.byNav(BULK_SEEDS);
+    assert.equal(brief.tagName, "TEXTAREA");
+    assert.equal(bulk.tagName, "INPUT");
+    assert.equal(bulk.type, "checkbox");
+    assert.equal(isDescendant(panel, brief), false, "the user brief is not inside Prompt Enhancement");
+    assert.equal(isDescendant(panel, bulk), false, "the bulk seed control is not inside Prompt Enhancement");
+    const general = f.runtime().generalSettings;
+    assert.ok(general, "the general settings row exists");
+    assert.ok(isDescendant(general, brief));
+    assert.ok(isDescendant(general, bulk));
+    const rootChildren = f.runtime().root.children;
+    assert.ok(rootChildren.indexOf(general) >= 0);
+    assert.ok(rootChildren.indexOf(general) < rootChildren.indexOf(f.runtime().cards),
+        "the general row sits above the card row");
 
     const status = f.byNav(STATUS);
     assert.equal(status.getAttribute("role"), "status");
     assert.equal(status.getAttribute("aria-live"), "polite");
     assert.equal(status.textContent, "Queue to prepare prompts");
 
-    // Approve is the only control that starts disabled: it is enabled only in ready.
-    assert.equal(f.byNav(APPROVE).disabled, true);
+    // Every card exposes its review surface and the per-clip action.
+    for (const clipId of ["clip_1", "clip_2"]) {
+        assert.equal(f.byNav(clipEnhancedPrompt(clipId)).tagName, "DIV");
+        assert.equal(f.byNav(clipRegenerate(clipId)).tagName, "BUTTON");
+        assert.equal(f.byNav(clipCopyToSource(clipId)).tagName, "BUTTON");
+    }
 
     // The pre-existing reference editor and card row are untouched members of the root.
-    const root = f.runtime().root;
-    assert.ok(root.children.includes(f.runtime().refsSection));
-    assert.ok(root.children.includes(f.runtime().cards));
-    assert.ok(textOf(f.runtime().enhancementPanel).includes(
+    assert.ok(rootChildren.includes(f.runtime().refsSection));
+    assert.ok(rootChildren.includes(f.runtime().cards));
+    assert.ok(textOf(panel).includes(
         "Enhancement sends the scene brief, your system prompt and the referenced images"
         + " to the configured online model once per new proposal.",
     ));
 
-    // Stable, unique ai-nav ids anywhere in the region.
+    // Stable, unique ai-nav ids anywhere in the region; the superseded interactive ids
+    // are gone. The step-05 region contract (proposal text + Approve state) is kept as
+    // inert mirrors for existing consumers (P-2); neither is a user-facing control.
     const ids = f.allNavIds();
-    assert.deepEqual(Array.from(new Set(ids)).sort(), [APPROVE, BRIEF, MODE, PROMPTS, REFRESH, STATUS, VIEW_PROMPT].sort());
-    assert.equal(new Set(ids).size, ids.length);
+    assert.equal(new Set(ids).size, ids.length, "every ai-nav id is unique");
+    for (const dead of [
+        "extender.prompt-enhancement.brief",
+        "extender.prompt-enhancement.refresh",
+        "extender.prompt-enhancement.view-prompt",
+    ]) {
+        assert.equal(ids.includes(dead), false, `${dead} is retired`);
+    }
+    assert.ok(ids.includes("extender.prompt-enhancement.prompts"), "the region keeps its proposal-text contract");
+    assert.ok(ids.includes("extender.prompt-enhancement.approve-generate"),
+        "the region keeps its Approve-state contract");
+    assert.equal(f.byNav("extender.prompt-enhancement.prompts").getAttribute("aria-hidden"), "true");
+    assert.equal(f.byNav("extender.prompt-enhancement.approve-generate").getAttribute("aria-hidden"), "true");
+
+    // No visible refresh counter exists and no control increments the constant widget.
+    assert.equal(/\brefresh\b/i.test(textOf(panel)), false, "the panel text has no refresh counter");
+    assert.equal(/\brefresh\b/i.test(textOf(general)), false, "the general area has no refresh counter");
+    const refreshWidget = f.widget("enhancement_refresh");
+    assert.equal(refreshWidget.value, 0);
+    for (const element of f.allElementsWithin(f.runtime().root)) {
+        if (element.tagName !== "BUTTON") continue;
+        // Only the region's and the cards' manifest controls; unrelated card controls
+        // (references, color, discard) are not part of this inventory.
+        if (!String(element.dataset?.aiNav || "").startsWith("extender.")) continue;
+        element.dispatch("click");
+    }
+    await flush();
+    assert.equal(refreshWidget.value, 0, "nothing increments enhancement_refresh");
 });
+
+// ---------------------------------------------------------------- linked inputs
+
+test("linked enhancement inputs are read-only and are never written by the UI", async () => {
+    const linked = await fixture({
+        enhancementMode: "review_first",
+        inputs: [
+            { name: "enhancement_system_prompt", type: "STRING", link: 11, widget: { name: "enhancement_system_prompt" } },
+            { name: "enhancement_model", type: "STRING", link: 12 },
+        ],
+        systemPrompt: "You are a cinematic prompt writer.",
+        model: "MiniMax-Text-01",
+    });
+
+    const systemPrompt = linked.byNav(SYSTEM_PROMPT);
+    assert.equal(systemPrompt.readOnly, true, "a linked system prompt is read-only");
+    assert.ok(String(systemPrompt.title || "").toLowerCase().includes("linked"),
+        "the control states that the value comes from the linked node");
+    assert.equal(systemPrompt.value, "You are a cinematic prompt writer.", "the linked value is mirrored");
+
+    systemPrompt.value = "a rewrite the UI must not send";
+    systemPrompt.dispatch("input");
+    assert.equal(linked.widget("enhancement_system_prompt").value, "You are a cinematic prompt writer.",
+        "typing in a linked control never writes the native widget");
+
+    // The model is a read-only indicator: no editor exists and the resolved value is shown.
+    const indicator = linked.runtime().enhancementModelIndicator;
+    assert.ok(indicator, "the model indicator exists");
+    assert.equal(indicator.tagName, "SPAN");
+    assert.ok(String(indicator.textContent).includes("MiniMax-Text-01"));
+    const modelEditors = linked.allElementsWithin(linked.byNav(PANEL)).filter((element) => (
+        ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)
+        && String(element.value || "").includes("MiniMax-Text-01")
+    ));
+    assert.deepEqual(modelEditors, [], "there is no free-text model editor");
+
+    // An empty resolved model names the expected LLMModelPicker `model` link.
+    const emptyModel = await fixture({ enhancementMode: "review_first" });
+    assert.ok(String(emptyModel.runtime().enhancementModelIndicator.textContent).includes("LLMModelPicker"));
+    assert.ok(String(emptyModel.runtime().enhancementModelIndicator.textContent).includes("model"));
+
+    // An unlinked system prompt is editable and syncs the native widget.
+    const unlinked = await fixture({ enhancementMode: "review_first" });
+    const editable = unlinked.byNav(SYSTEM_PROMPT);
+    assert.equal(editable.readOnly, false);
+    editable.value = "A local system prompt";
+    editable.dispatch("input");
+    assert.equal(unlinked.widget("enhancement_system_prompt").value, "A local system prompt",
+        "an unlinked control writes the native widget");
+});
+
+// ---------------------------------------------------------------- paint
 
 test("render repaints the region, so the lifecycle is never dependent on the cards", async () => {
     const f = await fixture();
     assert.equal(f.statusText(), "Queue to prepare prompts");
 
-    f.setEnhancement({ status: "changed", mode: "automatic" });
+    f.setEnhancement({ status: "changed", mode: "automatic", changeCategories: ["brief"] });
     f.run("render(node, node.__h3Extender)");
-    assert.equal(f.statusText(), "Inputs changed — Queue to prepare");
+    assert.equal(f.statusText(), OUT_OF_DATE_TEXT);
 
     f.setEnhancement({ status: "generating" });
     f.run("render(node, node.__h3Extender)");
     assert.equal(f.statusText(), "Generating with the approved prompts…");
 });
-
-// ---------------------------------------------------------------- lifecycle paint
 
 test("paintEnhancementRegion alone renders every lifecycle state with render stubbed", async () => {
     const f = await fixture({ enhancementMode: "review_first" });
@@ -465,17 +715,18 @@ test("paintEnhancementRegion alone renders every lifecycle state with render stu
     const cases = [
         ["idle", "Queue to prepare prompts"],
         ["preparing", "Preparing prompts…"],
+        ["queued", "Queued — waiting behind other work…"],
         ["ready", READY_TEXT],
         ["generating", "Generating with the approved prompts…"],
         ["done", "Generated with the approved prompts"],
-        ["changed", "Inputs changed — Queue to prepare"],
         ["error", "Provider rejected the request (400)."],
     ];
     for (const [status, expected] of cases) {
         f.setEnhancement({
             status,
             identity: status === "ready" ? IDENTITY : "",
-            entries: [],
+            entries: status === "ready" ? ENTRIES : [],
+            appliedClipIds: new Set(),
             changeCategories: [],
             message: status === "error" ? "Provider rejected the request (400)." : "",
             applied: status === "done",
@@ -484,28 +735,25 @@ test("paintEnhancementRegion alone renders every lifecycle state with render stu
         f.paint();
         assert.equal(f.statusText(), expected, `status text for ${status}`);
         assert.equal(f.byNav(APPROVE).disabled, status !== "ready", `Approve enablement for ${status}`);
-        assert.equal(f.byNav(PROMPTS).style.display, "none", `preview hidden without entries (${status})`);
     }
 
-    // The stale sentence is built from the sanitized change categories.
+    // The out-of-date sentence is built from the sanitized change categories.
     f.setEnhancement({
         status: "stale",
         identity: "",
         entries: ENTRIES,
+        appliedClipIds: new Set(),
         changeCategories: ["brief"],
         applied: false,
         superseded: true,
     });
     f.paint();
-    assert.equal(f.statusText(), STALE_TEXT);
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.notEqual(f.byNav(PROMPTS).style.display, "none");
-
-    // Ready shows the read-only preview and enables Approve.
+    assert.equal(f.statusText(), OUT_OF_DATE_TEXT);
     f.setEnhancement({
         status: "ready",
         identity: IDENTITY,
         entries: ENTRIES,
+        appliedClipIds: new Set(),
         changeCategories: [],
         applied: false,
         superseded: false,
@@ -514,14 +762,12 @@ test("paintEnhancementRegion alone renders every lifecycle state with render stu
     f.paint();
     assert.equal(f.statusText(), READY_TEXT);
     assert.equal(f.byNav(APPROVE).disabled, false);
-    assert.notEqual(f.byNav(PROMPTS).style.display, "none");
-    assert.ok(textOf(f.byNav(PROMPTS)).includes(ENTRIES[0].prompt));
 });
 
 // ---------------------------------------------------------------- AC5 mode transitions
 
 test("mode transitions follow the native widget and any switch to Off clears the proposal UI", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
     f.stubRender();
     const modeWidget = f.widget("enhancement_mode");
     const select = f.byNav(MODE);
@@ -538,13 +784,13 @@ test("mode transitions follow the native widget and any switch to Off clears the
         assert.equal(select.value, next);
     }
 
-    // Off clears identity, entries, categories, preview and the approval carrier.
+    // Off clears identity, entries, categories and the approval carrier.
     assert.equal(f.enhancement().identity, "");
     assert.deepEqual(Array.from(f.enhancement().entries), []);
     assert.deepEqual(Array.from(f.enhancement().changeCategories), []);
     assert.equal(f.widget("enhancement_approval").value, "");
     assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.equal(f.byNav(PROMPTS).style.display, "none");
+    assert.deepEqual(Array.from(f.enhancement().appliedClipIds || []), []);
     assert.equal(f.statusText(), "Queue to prepare prompts");
 });
 
@@ -581,37 +827,664 @@ test("an Off Queue keeps the existing seed advance and never touches the approva
     assert.equal(f.byNav(APPROVE).disabled, true);
 });
 
-// ---------------------------------------------------------------- ready payload
+// ---------------------------------------------------------------- action enablement
 
-test("a ready payload shows the proposed prompts read-only and enables Approve", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.stubRender();
+test("the action family is enable-gated by proposal completeness, mode and in-flight state", async () => {
+    const f = await fixture({
+        clips: [clip("clip_1", 10, "fixed"), clip("clip_2", 20, "fixed")],
+        enhancementMode: "review_first",
+        motionContext: false,
+    });
+    const perClip = () => f.byNav(clipRegenerate("clip_1"));
+
+    // No proposal: Prepare is offered, regeneration and Approve are not.
+    assert.equal(f.byNav(PREPARE).disabled, false);
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, true);
+    assert.equal(perClip().disabled, true);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.byNav(clipCopyToSource("clip_1")).disabled, true);
+
+    // A complete current proposal enables both regeneration scopes and Approve.
+    f.readyPayload();
+    assert.equal(f.byNav(PREPARE).disabled, false);
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, false);
+    assert.equal(perClip().disabled, false);
+    assert.equal(f.byNav(APPROVE).disabled, false);
+
+    // Approve is Review-first only, but Prepare and Regenerate stay useful in Automatic.
+    const select = f.byNav(MODE);
+    select.value = "automatic";
+    select.dispatch("change");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.byNav(PREPARE).disabled, false);
+
+    // A refresh in flight owns the node: every control of that node is disabled.
+    select.value = "review_first";
+    select.dispatch("change");
+    f.run("pendingInFlight(node.__h3Extender).set('prompt-9', { nonce: 'n', kind: 'prepare', scope: 'all' })");
+    f.paint();
+    assert.equal(f.byNav(PREPARE).disabled, true, "Prepare is disabled while in flight");
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, true, "Regenerate all is disabled while in flight");
+    assert.equal(perClip().disabled, true, "the per-clip Regenerate is disabled while in flight");
+    assert.equal(f.byNav(APPROVE).disabled, true, "Approve is disabled while in flight");
+
+    // Off makes the region inert.
+    f.run("pendingInFlight(node.__h3Extender).clear()");
+    select.value = "off";
+    select.dispatch("change");
+    assert.equal(f.byNav(PREPARE).disabled, true);
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, true);
+    assert.equal(perClip().disabled, true);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+});
+
+// ---------------------------------------------------------------- immediate actions
+
+test("Prepare, Regenerate all and per-clip Regenerate submit one prompt-only envelope each", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const submissionCarrier = (index) => JSON.parse(
+        f.submissions[index].payload.output["7"].inputs.enhancement_approval,
+    );
+
+    // Prepare is the first-use action.
+    f.byNav(PREPARE).dispatch("click");
+    await flush();
+    assert.equal(f.submissions.length, 1, "Prepare submits exactly one prompt-only pass");
+    assert.deepEqual(JSON.parse(JSON.stringify(f.submissions[0].options)),
+        { partialExecutionTargets: ["h3_prompt_only_sink"] });
+    assert.equal(submissionCarrier(0).kind, "prepare");
+    assert.equal(submissionCarrier(0).scope, "all");
+    assert.equal(f.app.queuePrompt, undefined, "the ordinary Queue is never called");
+    assert.equal(f.enhancement().status, "preparing");
+
+    // While the record is in flight a second click does not submit.
+    f.byNav(REGENERATE_ALL).dispatch("click");
+    await flush();
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, true, "the second action is not offered");
+    // The action itself refuses as well, not only the disabled control.
+    assert.equal(await f.submit("regenerate", "all"), false);
+    assert.ok(f.noticeText().length > 0, "the refusal is visible");
+
+    // Release it with the correlated payload, then Regenerate all.
+    f.executed("prompt-1");
+    assert.equal(f.enhancement().status, "ready");
+    f.byNav(REGENERATE_ALL).dispatch("click");
+    await flush();
+    assert.equal(f.submissions.length, 2);
+    assert.equal(submissionCarrier(1).kind, "regenerate");
+    assert.equal(submissionCarrier(1).scope, "all");
+    assert.equal(f.enhancement().status, "preparing");
+
+    f.executed("prompt-2");
+    f.byNav(clipRegenerate("clip_2")).dispatch("click");
+    await flush();
+    assert.equal(f.submissions.length, 3);
+    assert.equal(submissionCarrier(2).kind, "regenerate");
+    assert.equal(submissionCarrier(2).scope, "clip_2");
+
+    // No carrier value is ever reused, and none leaks into a native widget.
+    assert.notEqual(submissionCarrier(0).nonce, submissionCarrier(1).nonce);
+    assert.equal(f.widget("enhancement_approval").value, "");
+});
+
+// ---------------------------------------------------------------- full text
+
+test("the full 8,000-character proposal is shown exactly, selectable and scrollable", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const markup = "<b>bold</b><img src=x onerror=alert(1)><script>alert(2)</script>";
+    const unicode = "中文场景 🎬 émoji — ünïcode — عربى";
+    const tags = "<lora:cinematic:0.8> <shift:2> <camera:dolly-in>";
+    const tail = "TAIL-MARKER-END";
+    const head = `${markup}\n${unicode}\n${tags}\n`;
+    const filler = "a long synthetic line with <angle> & ampersand and a newline\n";
+    let body = head;
+    while (body.length + filler.length + tail.length <= 8000) body += filler;
+    const longPrompt = body + "x".repeat(Math.max(0, 8000 - body.length - tail.length)) + tail;
+    assert.equal(longPrompt.length, 8000);
 
     f.complete({
         enhancement_status: "ready",
         enhancement_identity: IDENTITY,
-        enhancement_entries: ENTRIES,
+        enhancement_entries: [{ clip_id: "clip_1", label: "Long", prompt: longPrompt }],
     });
 
-    assert.equal(f.statusText(), READY_TEXT);
-    assert.equal(f.byNav(APPROVE).disabled, false);
-    assert.equal(f.enhancement().identity, IDENTITY);
-    assert.deepEqual(Array.from(f.enhancement().entries).map((entry) => entry.clip_id), ["clip_1", "clip_2"]);
-    assert.equal(f.byNav(PROMPTS).style.display, "flex");
-    const preview = textOf(f.byNav(PROMPTS));
-    assert.ok(preview.includes(ENTRIES[0].prompt));
-    assert.ok(preview.includes(ENTRIES[1].prompt));
-    assert.ok(preview.includes("Opening"));
-    // Read-only preview: no editable field exists inside it.
+    const review = f.cardReview("clip_1");
+    assert.ok(review, "the review block exists for the covered clip");
+    assert.equal(review.textContent, longPrompt, "the exact bytes are rendered in full");
+    assert.equal(review.textContent.length, 8000);
+    assert.ok(review.textContent.endsWith(tail), "the tail marker is present");
+    assert.equal(review.textContent.includes("…"), false, "no ellipsis truncation is applied by the region");
+    assert.equal(review.style.whiteSpace, "pre-wrap", "whitespace is preserved");
+    assert.equal(review.style.overflowY, "auto", "the review text has its own scroll area");
+    assert.equal(review.style.overflowWrap, "anywhere", "a long token cannot overflow the card");
+    assert.equal(review.style.userSelect, "text", "the text is selectable");
+
+    // Markup-like payload text is a text node, never an element.
     assert.equal(
-        f.allElementsWithin(f.byNav(PROMPTS)).some((element) => ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)),
+        f.allElementsWithin(review).some((element) => ["B", "IMG", "SCRIPT"].includes(element.tagName)),
         false,
+        "no element is created from payload text",
     );
-    // The user's own card prompts are never rewritten by a prepare.
+    // Nothing is written into the editable card text without a click.
+    assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
+    assert.equal(f.state().clips[0].prompt, "clip_1 card prompt");
+
+    // The display cap is gone; only the status/notice messages keep their own bound.
+    assert.equal(source.includes("ENHANCEMENT_PROMPT_LIMIT"), false, "the display cap constant is deleted");
+    assert.equal(source.includes("capEnhancementText(entry?.prompt"), false, "no prompt is capped for display");
+
+    // No HTML sink exists anywhere in the module.
+    assert.equal(source.includes("innerHTML"), false);
+    assert.equal(/insertAdjacentHTML/.test(source), false);
+    assert.equal(/outerHTML\s*=/.test(source), false);
+});
+
+// ---------------------------------------------------------------- state labels + Copy
+
+test("Proposed, Applied and Out of date land on exactly the clips they describe", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+
+    // A ready payload covers clip_1 only.
+    f.complete({
+        enhancement_status: "ready",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: [{ clip_id: "clip_1", label: "Opening", prompt: ENTRIES[0].prompt }],
+    });
+    assert.equal(f.cardReviewState("clip_1"), "proposed");
+    assert.equal(f.cardReviewState("clip_2"), "", "an uncovered clip shows no proposal label");
+    assert.equal(f.cardReview("clip_1").textContent, ENTRIES[0].prompt);
+    assert.equal(f.cardReview("clip_2").textContent, "", "an uncovered clip shows no proposal text");
+    assert.equal(f.byNav(clipCopyToSource("clip_2")).disabled, true);
+    assert.equal(f.byNav(APPROVE).disabled, false);
+
+    // Nothing is written without the click.
+    assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
+
+    // Copy writes the shown text into that clip's editable prompt only.
+    f.byNav(clipCopyToSource("clip_1")).dispatch("click");
+    await flush();
+    assert.equal(f.state().clips[0].prompt, ENTRIES[0].prompt, "the copy reaches the clip prompt");
+    assert.equal(f.findPrompt("clip_1").value, ENTRIES[0].prompt);
+    assert.equal(f.state().clips[1].prompt, "clip_2 card prompt", "the other clip is untouched");
+    assert.equal(f.findPrompt("clip_2").value, "clip_2 card prompt");
+    assert.equal(f.enhancement().status, "changed", "Copy stales the proposal as a source edit");
+    assert.equal(f.cardReviewState("clip_1"), "out_of_date");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+
+    // A done payload marks Applied only for the clips the render actually sampled.
+    f.complete({
+        enhancement_status: "done",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: ENTRIES,
+        generated: [2],
+    });
+    assert.equal(f.enhancement().status, "done");
+    assert.equal(f.cardReviewState("clip_2"), "applied");
+    assert.equal(f.cardReviewState("clip_1"), "proposed", "an unsampled clip is never marked Applied");
+    assert.equal(f.cardReview("clip_1").textContent, ENTRIES[0].prompt);
+    assert.equal(f.cardReview("clip_2").textContent, ENTRIES[1].prompt);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+
+    // A failure is never Applied.
+    f.complete({ enhancement_status: "error", enhancement_message: "Provider rejected the request (400)." });
+    assert.equal(f.enhancement().status, "error");
+    assert.notEqual(f.cardReviewState("clip_2"), "applied");
+});
+
+test("a source edit or a stale payload moves a ready proposal to out of date", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    f.readyPayload();
+    assert.equal(f.enhancement().status, "ready");
+
+    // The user brief is a source edit.
+    const brief = f.byNav(USER_PROMPT);
+    brief.value = "A different scene brief";
+    brief.dispatch("input");
+    assert.equal(f.widget("scene_brief").value, "A different scene brief");
+    assert.equal(f.enhancement().status, "changed");
+    assert.equal(f.statusText(), OUT_OF_DATE_TEXT);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.byNav(PREPARE).disabled, false, "Prepare is what requests a new proposal");
+
+    // A stale payload supersedes the previous prompts and disables Approve.
+    f.readyPayload();
+    f.stalePayload();
+    assert.equal(f.statusText(), OUT_OF_DATE_TEXT);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.enhancement().superseded, true);
+    assert.equal(f.enhancement().identity, "");
+    assert.equal(f.cardReviewState("clip_1"), "out_of_date");
+    assert.equal(f.cardReview("clip_1").textContent, ENTRIES[0].prompt,
+        "the superseded prompts stay visible for comparison");
+});
+
+test("a Validated toggle only marks out of date when the clip left the covered set", async () => {
+    // Un-validating a covered clip keeps the current proposal and identity.
+    const coveredFixture = await fixture({
+        clips: [clip("clip_1", 10, "increment", true), clip("clip_2", 20, "increment", true)],
+        enhancementMode: "review_first",
+        motionContext: false,
+    });
+    coveredFixture.readyPayload(); // covers clip_1 and clip_2
+    const covered = coveredFixture.findCheckboxes()[0];
+    covered.checked = false;
+    await Promise.all(covered.dispatch("change"));
+    assert.equal(coveredFixture.state().clips[0].validated, false);
+    assert.equal(coveredFixture.enhancement().status, "ready");
+    assert.equal(coveredFixture.enhancement().identity, IDENTITY);
+    assert.equal(coveredFixture.byNav(APPROVE).disabled, false);
+
+    // Un-validating a clip the payload does not cover makes it newly eligible.
+    const uncoveredFixture = await fixture({
+        clips: [
+            clip("clip_1", 10, "increment", true),
+            clip("clip_2", 20, "increment", true),
+            clip("clip_3", 30, "increment", true),
+        ],
+        enhancementMode: "review_first",
+        motionContext: false,
+    });
+    uncoveredFixture.readyPayload(); // does not cover clip_3
+    const uncovered = uncoveredFixture.findCheckboxes()[2];
+    uncovered.checked = false;
+    await Promise.all(uncovered.dispatch("change"));
+    assert.equal(uncoveredFixture.state().clips[2].validated, false);
+    assert.equal(uncoveredFixture.enhancement().status, "changed");
+    assert.deepEqual(Array.from(uncoveredFixture.enhancement().changeCategories), ["newly eligible clip"]);
+    assert.equal(uncoveredFixture.byNav(APPROVE).disabled, true);
+});
+
+// ---------------------------------------------------------------- mode guidance
+
+test("unsupported local state shows guidance naming the supported enhancement path", async () => {
+    // Motion ON contradicts the supported path; the bulk toggle is disabled with guidance.
+    const motionOn = await fixture({ enhancementMode: "review_first", motionContext: true, bulkSeeds: true });
+    assert.ok(String(motionOn.runtime().enhancementGuidance.textContent).includes(SUPPORTED_PATH));
+    assert.ok(String(motionOn.runtime().enhancementGuidance.textContent).includes("MOTION: OFF"));
+    assert.equal(motionOn.byNav(BULK_SEEDS).disabled, true);
+    assert.ok(String(motionOn.runtime().bulkSeedGuidance.textContent).includes("REF2VA"));
+    assert.equal(motionOn.widget("bulk_randomize_seeds").value, true, "the stored value is preserved");
+
+    // A non-full-batch run mode is named as well.
+    const clipByClip = await fixture({
+        enhancementMode: "review_first", motionContext: false, runMode: "clip_by_clip",
+    });
+    assert.ok(String(clipByClip.runtime().enhancementGuidance.textContent).includes("full_batch"));
+
+    // A wired Prompt Pack is named as well.
+    const pack = await fixture({
+        enhancementMode: "review_first",
+        motionContext: false,
+        inputs: [{ name: "prompt_pack", type: "PROMPT_PACK", link: 21 }],
+    });
+    assert.ok(String(pack.runtime().enhancementGuidance.textContent).includes("Prompt Pack"));
+
+    // The supported path shows no guidance and keeps the toggle usable.
+    const supported = await fixture({ enhancementMode: "review_first", motionContext: false });
+    assert.equal(String(supported.runtime().enhancementGuidance.textContent || ""), "");
+    assert.equal(supported.byNav(BULK_SEEDS).disabled, false);
+    assert.equal(String(supported.runtime().bulkSeedGuidance.textContent || ""), "");
+
+    // FL2VA disables the toggle with its guidance and preserves the stored value.
+    const fl2va = await fixture({ enhancementMode: "review_first", motionContext: false, bulkSeeds: true });
+    fl2va.run("node.widgets.find(w => w.name === 'generation_mode').value = 'fl2va'");
+    fl2va.run("node.__h3Extender.state.generation_mode = 'fl2va'; render(node, node.__h3Extender)");
+    assert.equal(fl2va.byNav(BULK_SEEDS).disabled, true);
+    assert.ok(String(fl2va.runtime().bulkSeedGuidance.textContent).includes("REF2VA"));
+    assert.equal(fl2va.widget("bulk_randomize_seeds").value, true);
+});
+
+// ---------------------------------------------------------------- bulk seeds
+
+test("the bulk override rolls a fresh seed per admitted render and Off restores the policy", async () => {
+    const f = await fixture({
+        clips: [clip("fixed", 30, "fixed"), clip("up", 10, "increment"), clip("valid", 40, "increment", true)],
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    const inactiveBefore = f.state().mode_clips.fl2va[0].seed;
+    f.run("var h3Roll = 1000; randomSeed = () => h3Roll++");
+
+    // The native widget is the storage: On is reported from it after a reload.
+    assert.equal(f.byNav(BULK_SEEDS).checked, true);
+    assert.equal(f.runtime().bulkRandomizeSeeds, true);
+    assert.equal(f.widget("bulk_randomize_seeds").value, true);
+
+    // Two admitted renders sample two different seeds for the fixed clip, and its own
+    // policy is untouched.
+    const first = f.queue();
+    const second = f.queue();
+    assert.equal(first.clips[0].seed, 30, "the first admitted render samples the stored seed");
+    assert.equal(second.clips[0].seed, 1000, "the next admitted render samples a fresh roll");
+    assert.notEqual(first.clips[0].seed, second.clips[0].seed);
+    assert.equal(f.state().clips[0].seed_mode, "fixed", "the per-clip policy is never modified");
+    assert.equal(f.state().clips[1].seed_mode, "increment");
+    assert.equal(f.state().clips[2].validated, true);
+    assert.equal(f.state().clips[2].seed, 40, "a validated clip is never touched");
+    assert.equal(f.state().mode_clips.fl2va[0].seed, inactiveBefore, "the inactive timeline is never touched");
+    // The completion keeps the prepared seed for every sampled clip only.
+    f.complete(first);
+    assert.equal(f.state().clips[0].seed, 1002);
+
+    // Off restores the per-clip policy and leaves the most recently displayed seed.
+    const toggle = f.byNav(BULK_SEEDS);
+    toggle.checked = false;
+    toggle.dispatch("change");
+    assert.equal(f.widget("bulk_randomize_seeds").value, false);
+    assert.equal(f.runtime().bulkRandomizeSeeds, false);
+    const displayed = f.state().clips[0].seed;
+    const offFirst = f.queue();
+    const offSecond = f.queue();
+    assert.equal(offFirst.clips[0].seed, displayed, "the most recently displayed seed stays in place");
+    assert.equal(offSecond.clips[0].seed, displayed, "a fixed clip is reused under its own policy");
+    assert.equal(offSecond.clips[1].seed, offFirst.clips[1].seed + 1, "an increment clip still advances");
+
+    // A newly created clip of the active timeline receives a fresh seed when created.
+    let current = f.state().clips.length;
+    const expected = 1003;
+    f.run(`randomSeed = () => ${expected}`);
+    const add = f.findIn(f.runtime().toolbar, (element) => element.tagName === "BUTTON" && element.textContent === "+ Add Clip");
+    add.dispatch("click");
+    assert.equal(f.state().clips.length, current + 1);
+    assert.equal(f.state().clips[current].seed, expected);
+    assert.equal(f.state().clips[current].seed_mode, "randomize");
+});
+
+test("the bulk override storage survives a rebuild through the native widget", async () => {
+    const f = await fixture({ motionContext: false, bulkSeeds: true });
+    assert.equal(f.byNav(BULK_SEEDS).checked, true);
+
+    // A rebuilt UI reads the same native widget value: no separate transient flag exists.
+    f.run("delete node.__h3Extender; node.__h3Extender = null");
+    f.run("buildUi(node); updateHidden(node, node.__h3Extender)");
+    assert.equal(f.runtime().bulkRandomizeSeeds, true);
+    assert.equal(f.byNav(BULK_SEEDS).checked, true);
+
+    // Toggling Off writes the native widget, which is what serializes into widgets_values.
+    const toggle = f.byNav(BULK_SEEDS);
+    toggle.checked = false;
+    toggle.dispatch("change");
+    assert.equal(f.widget("bulk_randomize_seeds").value, false);
+    f.run("delete node.__h3Extender; node.__h3Extender = null");
+    f.run("buildUi(node); updateHidden(node, node.__h3Extender)");
+    assert.equal(f.runtime().bulkRandomizeSeeds, false);
+    assert.equal(f.byNav(BULK_SEEDS).checked, false);
+});
+
+// ---------------------------------------------------------------- advance only what rendered
+
+test("a completion keeps a seed only for a clip the payload reports as sampled", async () => {
+    const f = await fixture({
+        clips: [clip("a", 10), clip("b", 10), clip("c", 10)],
+        motionContext: false,
+    });
+
+    const submitted = f.queue();
+    assert.equal(submitted.clips.length, 3);
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 11, 11]);
+
+    // a sampled, b served from a checkpoint, c reported validated.
+    f.complete({
+        generated: [1],
+        cached_clip_ids: ["b"],
+        validated_clip_ids: ["c"],
+    });
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 10, 10]);
+});
+
+test("a blocked payload and a Full-Batch interrupt restore every clip", async () => {
+    const blocked = await fixture({
+        clips: [clip("a", 10), clip("b", 10)],
+        enhancementMode: "off",
+        motionContext: false,
+    });
+    blocked.queue();
+    assert.deepEqual(blocked.state().clips.map((entry) => entry.seed), [11, 11]);
+    blocked.readyPayload();
+    assert.deepEqual(blocked.state().clips.map((entry) => entry.seed), [10, 10],
+        "a ready payload advances nothing");
+
+    // A stale payload is a blocked pass too: a superseded proposal renders nothing.
+    blocked.queue();
+    blocked.stalePayload();
+    assert.deepEqual(blocked.state().clips.map((entry) => entry.seed), [10, 10],
+        "a stale payload advances nothing");
+
+    const interrupted = await fixture({ clips: [clip("a", 10), clip("b", 10)], motionContext: false });
+    interrupted.queue();
+    const renderedWith = interrupted.state().clips.map((entry) => entry.seed);
+    interrupted.complete({ generated: [1], checkpoint_interrupted: true });
+    assert.deepEqual(interrupted.state().clips.map((entry) => entry.seed), [10, 10],
+        "an interrupted completion keeps the values the completed clips rendered with");
+    assert.ok(interrupted.state().resume_nonce, "the resume transaction is armed");
+    assert.notDeepEqual(renderedWith, [10, 10], "the interrupted completion had advanced before the restore");
+
+    // The resume submission carries the recorded seeds again.
+    const resumed = interrupted.queue();
+    assert.deepEqual(resumed.clips.map((entry) => entry.seed), [10, 10]);
+});
+
+test("an execution terminal event restores the seeds no execution earned", async () => {
+    const f = await fixture({ clips: [clip("a", 10)], motionContext: false });
+    f.attachGraph();
+    f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11]);
+
+    f.emit("execution_error", { node_id: 7, prompt_id: "prompt-errored", exception_message: "synthetic" });
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10],
+        "a failed execution burns no seed");
+
+    // A second terminal event cannot rewind further.
+    f.queue();
+    f.emit("execution_interrupted", { node_id: 7, prompt_id: "prompt-killed" });
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10]);
+});
+
+test("an approval and a prompt-only action never advance a peer's seed", async () => {
+    const f = await fixture({
+        clips: [clip("a", 10), clip("b", 20), clip("c", 30)],
+        enhancementMode: "automatic",
+        motionContext: false,
+    });
+    f.attachGraph();
+
+    // A deliberate generation advances every unvalidated clip at admission.
+    const generation = f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21, 31]);
+    f.complete(generation);
+
+    // One clip is prepared again and approved: the peers keep the seeds their checkpoints
+    // recorded, so the review flow re-renders only the changed clip.
+    const select = f.byNav(MODE);
+    select.value = "review_first";
+    select.dispatch("change");
+    f.readyPayload({ enhancement_mode: "review_first" });
+    f.app.queuePrompt = () => Promise.resolve(true);
+    await f.approve();
+    f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21, 31],
+        "an approval submission advances nothing");
+
+    // A prompt-only action never reaches the queue hooks at all.
+    await f.submit("regenerate", "a");
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21, 31]);
+});
+
+// ---------------------------------------------------------------- layout
+
+test("the panel stays an overlay, the cards keep their scroll region and prompt state survives", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const runtime = f.runtime();
+    assert.equal(runtime.enhancementBody.style.position, "absolute", "the open panel body is an overlay");
+    assert.equal(String(runtime.enhancementBody.style.zIndex), "40");
+    assert.equal(runtime.root.style.display, "flex");
+    assert.notEqual(runtime.generalSettings.style.position, "absolute",
+        "the general row is in flow, not an overlay over the cards");
+    assert.equal(runtime.cards.style.overflowX, "auto", "the card row is the scroll region");
+    assert.ok(Number.parseFloat(runtime.cards.style.height) > 0);
+
+    // No card element overlays the card text.
+    let overlays = 0;
+    walk(runtime.cards, (element) => {
+        if (element.style && element.style.position === "absolute") overlays += 1;
+    });
+    assert.equal(overlays, 0);
+
+    // A prompt scroll position survives a card rebuild.
+    runtime.promptUiState.set("clip_1", {
+        scrollTop: 120,
+        scrollLeft: 7,
+        selectionStart: 3,
+        selectionEnd: 3,
+        selectionDirection: "none",
+        focused: false,
+    });
+    f.run("render(node, node.__h3Extender)");
+    assert.equal(f.findPrompt("clip_1").scrollTop, 120);
+    assert.equal(f.findPrompt("clip_1").scrollLeft, 7);
+});
+
+// ---------------------------------------------------------------- Automatic + error
+
+test("the Automatic applied view reads the card review blocks", async () => {
+    const f = await fixture({ enhancementMode: "automatic", motionContext: false });
+
+    f.complete({
+        enhancement_status: "done",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: ENTRIES,
+        generated: [1],
+    });
+
+    assert.equal(f.statusText(), "Generated with the approved prompts");
+    assert.equal(f.enhancement().applied, true);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.cardReviewState("clip_1"), "applied");
+    assert.equal(f.cardReviewState("clip_2"), "proposed");
+    assert.equal(f.cardReview("clip_1").textContent, ENTRIES[0].prompt);
+    assert.equal(f.cardReview("clip_2").textContent, ENTRIES[1].prompt);
+    // The applied view never rewrites the user's own card text.
     assert.deepEqual(f.state().clips.map((entry) => entry.prompt), ["clip_1 card prompt", "clip_2 card prompt"]);
     assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
+    assert.equal(f.findPrompt("clip_2").value, "clip_2 card prompt");
+    // No editable field exists inside the review block.
+    assert.equal(
+        f.allElementsWithin(f.cardReview("clip_1")).some((element) => ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)),
+        false,
+    );
+});
+
+test("an error payload shows a bounded message and disables Approve", async () => {
+    const f = await fixture({ enhancementMode: "automatic" });
+    f.stubRender();
+
+    assert.doesNotThrow(() => {
+        f.complete({
+            enhancement_status: "error",
+            enhancement_message: "Provider rejected the request (400).",
+        });
+    });
+    assert.equal(f.enhancement().status, "error");
+    assert.equal(f.statusText(), "Provider rejected the request (400).");
+    assert.equal(f.byNav(APPROVE).disabled, true);
     assert.equal(f.widget("enhancement_approval").value, "");
 });
+
+// ---------------------------------------------------------------- F3 terminal events
+
+test("an execution error settles an in-flight enhancement region instead of leaving it preparing", async () => {
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.attachGraph();
+
+    f.queue();
+    assert.equal(f.enhancement().status, "preparing");
+    assert.equal(f.statusText(), "Preparing prompts…");
+
+    // A configuration/preflight failure arrives as execution_error, with no
+    // h3_extender_state payload at all.
+    const credential = "sk-live-1234567890abcdef";
+    f.emit("execution_error", {
+        node_id: 7,
+        exception_message: `Prompt enhancement needs OPENAI_API_KEY. ${"detail ".repeat(120)}${credential}`,
+    });
+
+    assert.equal(f.enhancement().status, "error", "the region leaves the in-progress claim");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    const text = f.statusText();
+    assert.ok(text.length > 0);
+    assert.ok(text.length <= 320, "the message is bounded");
+    assert.ok(text.includes("OPENAI_API_KEY"), "the server's readable reason is kept");
+    assert.equal(text.includes(credential), false, "credential-like text is redacted");
+    assert.equal(/\s{2,}/.test(text), false, "one line, no whitespace dump");
+
+    // The region is not stuck: Queue prepares again.
+    f.queue();
+    assert.equal(f.enhancement().status, "preparing");
+});
+
+test("an interrupt never leaves a false in-progress claim", async () => {
+    // Review first: a prepared proposal survives, so the region is approvable again.
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.attachGraph();
+    f.readyPayload();
+    f.app.queuePrompt = () => Promise.resolve(true);
+    await f.approve();
+    assert.equal(f.enhancement().status, "generating");
+
+    f.emit("execution_interrupted");
+    assert.equal(f.enhancement().status, "ready");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.ok(f.statusText().length <= 320);
+    assert.ok(f.noticeText().length > 0, "the interrupt is reported");
+    // The prompts were applied before the interrupt, so the notice names the render.
+    assert.ok(f.noticeText().includes("Interrupted before the render finished"));
+    assert.ok(f.noticeText().includes("still available"));
+
+    // Interrupted before a first proposal: back to the idle entry state.
+    const preparing = await fixture({ enhancementMode: "review_first" });
+    preparing.attachGraph();
+    preparing.queue();
+    assert.equal(preparing.enhancement().status, "preparing");
+    preparing.emit("execution_interrupted");
+    assert.equal(preparing.enhancement().status, "idle");
+    assert.equal(preparing.statusText(), "Queue to prepare prompts");
+    // A genuinely pre-proposal interrupt stopped before the prompts existed.
+    assert.ok(preparing.noticeText().includes("before the prompts were ready"));
+    assert.equal(preparing.noticeText().includes("before the render finished"), false);
+
+    // Automatic ignores the approval, so it returns to the idle entry state too.
+    const automatic = await fixture({ enhancementMode: "automatic" });
+    automatic.attachGraph();
+    automatic.queue();
+    assert.equal(automatic.enhancement().status, "generating");
+    automatic.emit("execution_interrupted");
+    assert.equal(automatic.enhancement().status, "idle");
+    assert.equal(automatic.byNav(APPROVE).disabled, true);
+    // Automatic applies the prompts inside the same execution, so the interrupt stopped the
+    // render: the notice must not claim the prompts were not ready.
+    assert.ok(automatic.noticeText().includes("Interrupted before the render finished"));
+    assert.equal(automatic.noticeText().includes("before the prompts were ready"), false);
+    assert.ok(automatic.noticeText().includes("Queue to try again"));
+});
+
+test("Approve is disabled outside Review first, where an approval is ignored", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    f.readyPayload();
+    assert.equal(f.byNav(APPROVE).disabled, false);
+
+    const select = f.byNav(MODE);
+    select.value = "automatic";
+    select.dispatch("change");
+
+    assert.equal(f.enhancement().mode, "automatic");
+    assert.equal(f.byNav(APPROVE).disabled, true, "Automatic never reads an approval");
+    // The action refuses as well, not only the button.
+    assert.equal(await f.approve(), false);
+    assert.equal(f.widget("enhancement_approval").value, "");
+});
+
+// ---------------------------------------------------------------- saved approval + rejection
 
 test("an approval restored from a saved graph is blanked before any Queue", async () => {
     const f = await fixture({
@@ -719,8 +1592,11 @@ test("a blocked prepare payload carries the cache sets, so a computed checkpoint
 
 for (const hostOrder of ["afterQueued inside the submission", "afterQueued after the submission"]) {
     test(`an approved submission is a generation and carries one approval (${hostOrder})`, async () => {
-        const f = await fixture({ clips: [clip("clip_1", 10), clip("clip_2", 20)], enhancementMode: "review_first" });
-        f.stubRender();
+        const f = await fixture({
+            clips: [clip("clip_1", 10), clip("clip_2", 20)],
+            enhancementMode: "review_first",
+            motionContext: false,
+        });
         f.readyPayload();
 
         const calls = [];
@@ -740,12 +1616,12 @@ for (const hostOrder of ["afterQueued inside the submission", "afterQueued after
         assert.equal(calls[0].approval, IDENTITY);
         // The carrier is blank once the submission completed.
         assert.equal(approvalWidget.value, "");
-        // The intent was consumed, and the classification stayed a generation.
+        // The intent was consumed, and the classification stayed a render.
         assert.equal(f.enhancement().submission, "");
         assert.equal(f.enhancement().status, "generating");
         assert.equal(f.statusText(), "Generating with the approved prompts…");
-        // Seeds advance exactly like an ordinary generation.
-        assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21]);
+        // The approval's own identity is its input change: no peer seed is advanced.
+        assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10, 20]);
         // The identity never leaks into the serialized clip payload.
         assert.equal(f.jsonWidget.value.includes(IDENTITY), false);
     });
@@ -786,7 +1662,6 @@ test("every non-accepted submission leaves no approval behind and attempts no se
 
     for (const [label, install] of installers) {
         const f = await fixture({ enhancementMode: "review_first" });
-        f.stubRender();
         f.readyPayload();
         const calls = install(f);
 
@@ -805,293 +1680,6 @@ test("every non-accepted submission leaves no approval behind and attempts no se
         assert.equal(queued.approval, "", `ordinary Queue carries no approval (${label})`);
         assert.equal(f.widget("enhancement_approval").value, "");
     }
-});
-
-// ---------------------------------------------------------------- AC4 stale
-
-test("a stale payload supersedes the previous prompts and disables Approve", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.stubRender();
-    f.readyPayload();
-    assert.equal(f.enhancement().superseded, false);
-
-    const calls = [];
-    f.app.queuePrompt = () => {
-        calls.push(1);
-        return Promise.resolve(true);
-    };
-    f.complete({
-        enhancement_status: "stale",
-        enhancement_identity: "",
-        enhancement_entries: [],
-        enhancement_change_categories: ["brief"],
-    });
-
-    assert.equal(f.statusText(), STALE_TEXT);
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.equal(f.enhancement().superseded, true);
-    assert.equal(f.enhancement().identity, "");
-    // The superseded prompts stay visible for comparison, marked as superseded.
-    const preview = textOf(f.byNav(PROMPTS));
-    assert.ok(preview.includes("Superseded"));
-    assert.ok(preview.includes(ENTRIES[0].prompt));
-    assert.equal(calls.length, 0, "a stale payload never queues");
-    assert.equal(f.widget("enhancement_approval").value, "");
-});
-
-// ---------------------------------------------------------------- changed transitions
-
-test("UI-visible base edits move ready to changed and Refresh needs no queue", async () => {
-    // The real render() is kept here: card controls are rebuilt per state, so the
-    // handlers under test are the ones the user actually clicks.
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.readyPayload();
-    const calls = [];
-    f.app.queuePrompt = () => {
-        calls.push(1);
-        return Promise.resolve(true);
-    };
-
-    // The brief belongs to the base fingerprint.
-    const brief = f.byNav(BRIEF);
-    brief.value = "A different scene brief";
-    brief.dispatch("input");
-    assert.equal(f.widget("scene_brief").value, "A different scene brief", "the native widget follows the textarea");
-    assert.equal(f.enhancement().status, "changed");
-    assert.equal(f.statusText(), "Inputs changed — Queue to prepare");
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.deepEqual(Array.from(f.enhancement().changeCategories), ["brief"]);
-
-    // Refresh only bumps the revision; it never queues and never calls the provider.
-    f.readyPayload();
-    const refreshWidget = f.widget("enhancement_refresh");
-    const beforeRefresh = refreshWidget.value;
-    f.byNav(REFRESH).dispatch("click");
-    assert.equal(refreshWidget.value, beforeRefresh + 1);
-    assert.equal(f.enhancement().status, "changed");
-    assert.deepEqual(Array.from(f.enhancement().changeCategories), ["refresh"]);
-
-    // A card prompt edit is a reference/clip base edit.
-    f.readyPayload();
-    const prompt = f.findPrompt("clip_1");
-    assert.ok(prompt, "the card prompt textarea still exists");
-    prompt.value = "A rewritten clip prompt";
-    prompt.dispatch("input");
-    assert.equal(f.state().clips[0].prompt, "A rewritten clip prompt");
-    assert.equal(f.enhancement().status, "changed");
-
-    // A duration edit invalidates the proposal as well.
-    f.readyPayload();
-    const duration = f.findNumberInput("150");
-    assert.ok(duration, "the duration input still exists");
-    duration.value = "12";
-    duration.dispatch("change");
-    assert.equal(f.enhancement().status, "changed");
-    assert.equal(calls.length, 0, "no changed transition queues anything");
-});
-
-test("a Validated toggle only marks changed when the clip left the covered set", async () => {
-    // Un-validating a covered clip keeps the current proposal and identity.
-    const coveredFixture = await fixture({
-        clips: [clip("clip_1", 10, "increment", true), clip("clip_2", 20, "increment", true)],
-        enhancementMode: "review_first",
-    });
-    coveredFixture.readyPayload(); // covers clip_1 and clip_2
-    const covered = coveredFixture.findCheckboxes()[0];
-    covered.checked = false;
-    await Promise.all(covered.dispatch("change"));
-    assert.equal(coveredFixture.state().clips[0].validated, false);
-    assert.equal(coveredFixture.enhancement().status, "ready");
-    assert.equal(coveredFixture.enhancement().identity, IDENTITY);
-    assert.equal(coveredFixture.byNav(APPROVE).disabled, false);
-
-    // Un-validating a clip the payload does not cover makes it newly eligible.
-    const uncoveredFixture = await fixture({
-        clips: [
-            clip("clip_1", 10, "increment", true),
-            clip("clip_2", 20, "increment", true),
-            clip("clip_3", 30, "increment", true),
-        ],
-        enhancementMode: "review_first",
-    });
-    uncoveredFixture.readyPayload(); // does not cover clip_3
-    const uncovered = uncoveredFixture.findCheckboxes()[2];
-    uncovered.checked = false;
-    await Promise.all(uncovered.dispatch("change"));
-    assert.equal(uncoveredFixture.state().clips[2].validated, false);
-    assert.equal(uncoveredFixture.enhancement().status, "changed");
-    assert.deepEqual(Array.from(uncoveredFixture.enhancement().changeCategories), ["newly eligible clip"]);
-    assert.equal(uncoveredFixture.byNav(APPROVE).disabled, true);
-});
-
-// ---------------------------------------------------------------- Automatic + error
-
-test("the Automatic applied view renders the backend prompts read-only", async () => {
-    const f = await fixture({ enhancementMode: "automatic" });
-    f.stubRender();
-
-    f.complete({
-        enhancement_status: "done",
-        enhancement_identity: IDENTITY,
-        enhancement_entries: ENTRIES,
-        generated: [1],
-    });
-
-    assert.equal(f.statusText(), "Generated with the approved prompts");
-    assert.equal(f.enhancement().applied, true);
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    const preview = textOf(f.byNav(PROMPTS));
-    assert.ok(preview.includes("Applied"));
-    assert.ok(preview.includes(ENTRIES[0].prompt));
-    assert.ok(preview.includes(ENTRIES[1].prompt));
-    // The applied view never rewrites the user's own card text.
-    assert.deepEqual(f.state().clips.map((entry) => entry.prompt), ["clip_1 card prompt", "clip_2 card prompt"]);
-    assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
-    assert.equal(f.findPrompt("clip_2").value, "clip_2 card prompt");
-});
-
-test("an error payload shows a bounded message and disables Approve", async () => {
-    const f = await fixture({ enhancementMode: "automatic" });
-    f.stubRender();
-
-    assert.doesNotThrow(() => {
-        f.complete({
-            enhancement_status: "error",
-            enhancement_message: "Provider rejected the request (400).",
-        });
-    });
-    assert.equal(f.enhancement().status, "error");
-    assert.equal(f.statusText(), "Provider rejected the request (400).");
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.equal(f.widget("enhancement_approval").value, "");
-});
-
-// ---------------------------------------------------------------- F3 terminal events
-
-test("an execution error settles an in-flight enhancement region instead of leaving it preparing", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.attachGraph();
-
-    f.queue();
-    assert.equal(f.enhancement().status, "preparing");
-    assert.equal(f.statusText(), "Preparing prompts…");
-
-    // A configuration/preflight failure arrives as execution_error, with no
-    // h3_extender_state payload at all.
-    const credential = "sk-live-1234567890abcdef";
-    f.emit("execution_error", {
-        node_id: 7,
-        exception_message: `Prompt enhancement needs OPENAI_API_KEY. ${"detail ".repeat(120)}${credential}`,
-    });
-
-    assert.equal(f.enhancement().status, "error", "the region leaves the in-progress claim");
-    assert.equal(f.byNav(APPROVE).disabled, true);
-    const text = f.statusText();
-    assert.ok(text.length > 0);
-    assert.ok(text.length <= 320, "the message is bounded");
-    assert.ok(text.includes("OPENAI_API_KEY"), "the server's readable reason is kept");
-    assert.equal(text.includes(credential), false, "credential-like text is redacted");
-    assert.equal(/\s{2,}/.test(text), false, "one line, no whitespace dump");
-
-    // The region is not stuck: Queue prepares again.
-    f.queue();
-    assert.equal(f.enhancement().status, "preparing");
-});
-
-test("an interrupt never leaves a false in-progress claim", async () => {
-    // Review first: a prepared proposal survives, so the region is approvable again.
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.attachGraph();
-    f.readyPayload();
-    f.app.queuePrompt = () => Promise.resolve(true);
-    await f.approve();
-    assert.equal(f.enhancement().status, "generating");
-
-    f.emit("execution_interrupted");
-    assert.equal(f.enhancement().status, "ready");
-    assert.equal(f.byNav(APPROVE).disabled, false);
-    assert.ok(f.statusText().length <= 320);
-    assert.ok(f.noticeText().length > 0, "the interrupt is reported");
-    // The prompts were applied before the interrupt, so the notice names the render.
-    assert.ok(f.noticeText().includes("Interrupted before the render finished"));
-    assert.ok(f.noticeText().includes("still available"));
-
-    // Interrupted before a first proposal: back to the idle entry state.
-    const preparing = await fixture({ enhancementMode: "review_first" });
-    preparing.attachGraph();
-    preparing.queue();
-    assert.equal(preparing.enhancement().status, "preparing");
-    preparing.emit("execution_interrupted");
-    assert.equal(preparing.enhancement().status, "idle");
-    assert.equal(preparing.statusText(), "Queue to prepare prompts");
-    // A genuinely pre-proposal interrupt stopped before the prompts existed.
-    assert.ok(preparing.noticeText().includes("before the prompts were ready"));
-    assert.equal(preparing.noticeText().includes("before the render finished"), false);
-
-    // Automatic ignores the approval, so it returns to the idle entry state too.
-    const automatic = await fixture({ enhancementMode: "automatic" });
-    automatic.attachGraph();
-    automatic.queue();
-    assert.equal(automatic.enhancement().status, "generating");
-    automatic.emit("execution_interrupted");
-    assert.equal(automatic.enhancement().status, "idle");
-    assert.equal(automatic.byNav(APPROVE).disabled, true);
-    // Automatic applies the prompts inside the same execution, so the interrupt stopped the
-    // render: the notice must not claim the prompts were not ready.
-    assert.ok(automatic.noticeText().includes("Interrupted before the render finished"));
-    assert.equal(automatic.noticeText().includes("before the prompts were ready"), false);
-    assert.ok(automatic.noticeText().includes("Queue to try again"));
-});
-
-test("Approve is disabled outside Review first, where an approval is ignored", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.stubRender();
-    f.readyPayload();
-    assert.equal(f.byNav(APPROVE).disabled, false);
-
-    const select = f.byNav(MODE);
-    select.value = "automatic";
-    select.dispatch("change");
-
-    assert.equal(f.enhancement().mode, "automatic");
-    assert.equal(f.byNav(APPROVE).disabled, true, "Automatic never reads an approval");
-    // The action refuses as well, not only the button.
-    assert.equal(await f.approve(), false);
-    assert.equal(f.widget("enhancement_approval").value, "");
-});
-
-// ---------------------------------------------------------------- payload text safety
-
-test("payload text is rendered as text, never as HTML, and long prompts are capped", async () => {
-    const f = await fixture({ enhancementMode: "review_first" });
-    f.stubRender();
-
-    const markup = "<b>bold</b><img src=x onerror=alert(1)>";
-    const longPrompt = "y".repeat(4000);
-    f.complete({
-        enhancement_status: "ready",
-        enhancement_identity: IDENTITY,
-        enhancement_entries: [
-            { clip_id: "clip_1", label: markup, prompt: markup },
-            { clip_id: "clip_2", label: "Long", prompt: longPrompt },
-        ],
-    });
-
-    const preview = f.byNav(PROMPTS);
-    const rendered = textOf(preview);
-    assert.ok(rendered.includes(markup), "the untrusted text is preserved literally");
-    assert.equal(
-        f.allElementsWithin(preview).some((element) => ["B", "IMG", "SCRIPT"].includes(element.tagName)),
-        false,
-        "no element is created from payload text",
-    );
-    assert.ok(!rendered.includes(longPrompt), "an over-long prompt is capped");
-    assert.ok(rendered.length < longPrompt.length);
-
-    // No HTML sink exists anywhere in the module.
-    assert.equal(source.includes("innerHTML"), false);
-    assert.equal(/insertAdjacentHTML/.test(source), false);
-    assert.equal(/outerHTML\s*=/.test(source), false);
 });
 
 // ---------------------------------------------------------------- hook installation
@@ -1114,6 +1702,7 @@ test("rebuilding the UI keeps exactly one enhancement classification per submiss
     await f.approve();
     f.queue();
     assert.equal(calls.length, 1);
-    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11], "one classification advances once");
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10],
+        "an approval submission is classified once and advances nothing");
     assert.equal(f.enhancement().status, "generating");
 });
