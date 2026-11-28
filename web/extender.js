@@ -2317,42 +2317,141 @@ function rollBulkSeed(clip) {
     clip.seed = next;
 }
 
-// One admission snapshot beside the in-flight registry: each non-validated clip's
-// pre-submission seed. Completion and terminal failure restore it for every clip the
-// execution did not actually sample.
-function recordSeedAdmission(runtime) {
-    if (!runtime?.state) return;
-    const mode = String(runtime.state.generation_mode || "ref2va") === "fl2va" ? "fl2va" : "ref2va";
+// A clip with an existing checkpoint is answered by that checkpoint as long as its own
+// provenance (prompt, references, seed) still matches. An approval therefore leaves such a
+// clip's seed alone, which is what keeps an unchanged peer cache-identical across a one-clip
+// re-approval.
+function enhancementClipHasCheckpoint(runtime, clip) {
+    const id = String(clip?.id ?? "");
+    if (!id) return false;
+    if (clip?.validated) return true;
+    if (runtime?.cachedClipIds instanceof Set && runtime.cachedClipIds.has(id)) return true;
+    if (runtime?.computedClipIds instanceof Set && runtime.computedClipIds.has(id)) return true;
+    return false;
+}
+
+// One admission snapshot per admitted submission, kept beside the in-flight registry. Each
+// non-validated clip records its pre-submission seed, the seed the submission then rolled
+// (`rolled`), and its policy. Completion and terminal failure restore `seed` only for a clip
+// whose current value is still this submission's own `rolled` value: a rollback therefore
+// applies to its own submission and can never rewind a newer admission.
+const ENHANCEMENT_MAX_SEED_ADMISSIONS = 8;
+
+function seedAdmissionList(runtime) {
+    if (!runtime) return [];
+    if (!Array.isArray(runtime.seedAdmissions)) runtime.seedAdmissions = [];
+    return runtime.seedAdmissions;
+}
+
+function currentSeedTimeline(runtime) {
+    return String(runtime?.state?.generation_mode || "ref2va") === "fl2va" ? "fl2va" : "ref2va";
+}
+
+// Snapshot the active timeline's non-validated seeds *before* this submission changes any
+// of them. A roll inherits the genuinely pre-submission value from an older outstanding
+// admission whose rolled value is exactly this submission's starting value, so a chain of
+// outstanding renders still rolls back to the seed the first of them replaced.
+//
+// `preSerialization` records whether the seeds were changed *before* the host serialized
+// (the bulk override's fresh-epoch roll) or after it (the per-clip policy advance). It
+// tells a stopped run which value the clip actually rendered with, so a resume can reuse it.
+function recordSeedAdmission(runtime, options = {}) {
+    if (!runtime?.state) return null;
+    const mode = currentSeedTimeline(runtime);
     const clips = new Map();
     for (const clip of runtime.state.clips || []) {
         if (clip?.validated) continue;
+        const seed = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(clip.seed || 0))));
         clips.set(String(clip.id ?? ""), {
-            seed: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(clip.seed || 0)))),
+            seed,
             seed_mode: String(clip.seed_mode || "randomize"),
+            rolled: seed,
         });
     }
-    runtime.seedAdmission = { mode, clips };
+    const list = seedAdmissionList(runtime);
+    for (const previous of list) {
+        if (String(previous?.mode) !== mode || !(previous.clips instanceof Map)) continue;
+        for (const [clipId, saved] of clips) {
+            const older = previous.clips.get(clipId);
+            if (!older) continue;
+            if (String(older.seed_mode) !== String(saved.seed_mode)) continue;
+            if (Number(older.rolled) !== Number(saved.seed)) continue;
+            saved.seed = Number(older.seed);
+        }
+    }
+    const admission = { mode, clips, preSerialization: Boolean(options.preSerialization) };
+    list.push(admission);
+    while (list.length > ENHANCEMENT_MAX_SEED_ADMISSIONS) list.shift();
+    return admission;
 }
 
-// Restore the admission snapshot of the active timeline (a failed execution, an
-// interrupted stretch or a blocked payload earned no advance at all).
-function restoreSeedAdmission(runtime) {
-    const admission = runtime?.seedAdmission;
-    if (!admission || !(admission.clips instanceof Map)) return false;
-    const mode = String(runtime.state?.generation_mode || "ref2va") === "fl2va" ? "fl2va" : "ref2va";
-    if (String(admission.mode) !== mode) return false;
-    runtime.seedAdmission = null;
+// Seal the snapshot with the values this submission actually prepared for serialization.
+function sealSeedAdmission(runtime, admission) {
+    if (!runtime?.state || !admission || !(admission.clips instanceof Map)) return false;
+    for (const clip of runtime.state.clips || []) {
+        if (clip?.validated) continue;
+        const saved = admission.clips.get(String(clip.id ?? ""));
+        if (!saved) continue;
+        if (String(saved.seed_mode) !== String(clip.seed_mode || "randomize")) continue;
+        saved.rolled = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(clip.seed || 0))));
+    }
+    return true;
+}
+
+// The oldest outstanding admission of one timeline belongs to the oldest outstanding
+// submission of that timeline: consume it when that submission settles.
+function takeSeedAdmission(runtime, mode = currentSeedTimeline(runtime)) {
+    const list = seedAdmissionList(runtime);
+    for (let index = 0; index < list.length; index += 1) {
+        const admission = list[index];
+        if (!admission || !(admission.clips instanceof Map)) {
+            list.splice(index, 1);
+            index -= 1;
+            continue;
+        }
+        if (String(admission.mode) !== String(mode)) continue;
+        list.splice(index, 1);
+        return admission;
+    }
+    return null;
+}
+
+// Restore one admission (a failed execution, an interrupted stretch or a blocked payload
+// earned no advance at all). Only a clip this submission rolled is restored.
+function restoreSeedAdmissionSnapshot(runtime, admission) {
+    if (!runtime?.state || !admission || !(admission.clips instanceof Map)) return false;
     let changed = false;
     for (const clip of runtime.state.clips || []) {
         if (clip?.validated) continue;
         const saved = admission.clips.get(String(clip.id ?? ""));
         if (!saved || String(saved.seed_mode) !== String(clip.seed_mode || "randomize")) continue;
+        if (Number(clip.seed) !== Number(saved.rolled)) continue;
         if (Number(clip.seed) !== Number(saved.seed)) {
-            clip.seed = saved.seed;
+            clip.seed = Number(saved.seed);
             changed = true;
         }
     }
     return changed;
+}
+
+// Terminal settle of one timeline's oldest outstanding admission.
+function restoreSeedAdmission(runtime) {
+    const admission = takeSeedAdmission(runtime, currentSeedTimeline(runtime));
+    if (!admission) return false;
+    return restoreSeedAdmissionSnapshot(runtime, admission);
+}
+
+// The admission the submission currently being serialized prepared in beforeQueued. When
+// that submission never reaches the host's afterQueued (a rejected or failed POST), this is
+// the snapshot its own rollback applies to — never another submission's.
+function restorePendingSeedAdmission(runtime) {
+    const admission = runtime?.seedAdmissionPending || null;
+    if (runtime) runtime.seedAdmissionPending = null;
+    if (!admission) return false;
+    const list = seedAdmissionList(runtime);
+    const index = list.indexOf(admission);
+    if (index >= 0) list.splice(index, 1);
+    return restoreSeedAdmissionSnapshot(runtime, admission);
 }
 
 function cardStatus(node, runtime, clip, index) {
@@ -5007,6 +5106,10 @@ async function newProject(node, runtime) {
         "Global node settings will be kept unchanged."
     )) return;
 
+    // A different project owns different clips and prompts: every pending submission of the
+    // old project is retired instead of publishing into the new one.
+    invalidatePendingEnhancement(node, runtime, "project switched");
+
     setProjectButtonsBusy(runtime, true);
     runtime.statusText = "Starting new project…";
     render(node, runtime);
@@ -5127,6 +5230,10 @@ async function loadProjectFile(node, runtime, file) {
     if (!confirm(
         "Load this .ext project?\n\nThe current Extender cache, image references and project settings will be replaced."
     )) return;
+
+    // The loaded project's clips/prompts replace the current ones: a pending submission of
+    // the old project can no longer describe them, so it is retired.
+    invalidatePendingEnhancement(node, runtime, "project switched");
 
     setProjectButtonsBusy(runtime, true);
     runtime.statusText = `Loading ${file.name}…`;
@@ -7323,6 +7430,19 @@ const ENHANCEMENT_IN_FLIGHT_MESSAGE =
     "A prompt-only pass is already in flight for this node. Wait for it to finish.";
 const ENHANCEMENT_CLIENT_ID_MESSAGE =
     "Waiting for ComfyUI's client id before submitting the prompt-only pass.";
+// A deferred action is bounded: the host may never send another status frame, and a control
+// that waits forever is a dead control. When the wait expires the action is dropped (never
+// auto-submitted) and the user is told how to recover.
+const ENHANCEMENT_CLIENT_ID_WAIT_MS = 8000;
+const ENHANCEMENT_CLIENT_ID_TIMEOUT_MESSAGE =
+    "ComfyUI has not supplied this browser's client id, so the prompt-only pass was not "
+    + "submitted. Reload the page or reconnect, then click Prepare prompts again.";
+const ENHANCEMENT_MANUAL_MODE_MESSAGE =
+    "Prepare and Regenerate are available in Review first. Switch Mode to Review first to "
+    + "prepare prompts.";
+const ENHANCEMENT_SUPERSEDED_MESSAGE =
+    "The pending prompt pass was superseded by a change to this clip. Prepare or Regenerate "
+    + "to refresh the proposal.";
 const ENHANCEMENT_SUBMISSION_FAILED_MESSAGE =
     "The prompt-only pass could not be submitted. Queue to try again.";
 const ENHANCEMENT_SUBMISSION_REJECTED_MESSAGE =
@@ -7374,8 +7494,32 @@ function pendingInFlight(runtime) {
     return runtime.enhancementInFlight;
 }
 
+// The one-shot reservation taken *before* the frontend serializer is awaited: until the POST
+// returns a prompt id there is no registry key yet, and without the reservation a double
+// click or an Approve during that window could start a second submission. It is bound to
+// `{promptId, nonce}` when the POST returns and released exactly once on every terminal
+// path of the submission that took it.
+function enhancementReservation(runtime) {
+    const record = runtime?.enhancementReservation;
+    return record && typeof record === "object" ? record : null;
+}
+
+function reserveEnhancementSubmission(runtime, record) {
+    if (!runtime || !record) return null;
+    if (enhancementReservation(runtime) || pendingInFlight(runtime).size > 0) return null;
+    runtime.enhancementReservation = record;
+    return record;
+}
+
+function releaseEnhancementReservation(runtime, reservation) {
+    if (!runtime || !reservation) return false;
+    if (runtime.enhancementReservation !== reservation) return false;
+    runtime.enhancementReservation = null;
+    return true;
+}
+
 function enhancementInFlight(runtime) {
-    return pendingInFlight(runtime).size > 0;
+    return pendingInFlight(runtime).size > 0 || Boolean(enhancementReservation(runtime));
 }
 
 // The one-shot identities this node issued during this session. A payload that carries a
@@ -7407,8 +7551,72 @@ function enhancementIdentityIssued(runtime, identity) {
     return Boolean(text) && issuedEnhancementIdentities(runtime).has(text);
 }
 
+// The one-shot identities this session *retired*: a submission invalidated by an edit, a
+// mode switch, a project switch or a workflow reload. Its execution may already be running
+// on the host, so a late completion can arrive after the record is gone; echoing a retired
+// identity must never publish text into a proposal the user has since changed.
+function supersededEnhancementIdentities(runtime) {
+    if (!runtime) return new Set();
+    if (!(runtime.enhancementSupersededIdentities instanceof Set)) {
+        runtime.enhancementSupersededIdentities = new Set();
+    }
+    return runtime.enhancementSupersededIdentities;
+}
+
+function rememberSupersededEnhancementIdentity(runtime, identity) {
+    const text = String(identity ?? "");
+    if (!runtime || !text) return text;
+    const retired = supersededEnhancementIdentities(runtime);
+    retired.add(text);
+    while (retired.size > PROMPT_ONLY_MAX_ISSUED_IDENTITIES) {
+        const oldest = retired.values().next();
+        if (oldest.done) break;
+        retired.delete(oldest.value);
+    }
+    return text;
+}
+
+function enhancementIdentitySuperseded(runtime, identity) {
+    const text = String(identity ?? "");
+    return Boolean(text) && supersededEnhancementIdentities(runtime).has(text);
+}
+
+// The request identities of this node's own prompt-only submissions. Such a pass bypasses the
+// Queue hooks and never records a seed admission, so its completion must not consume the
+// admission of an ordinary render that is still outstanding.
+function promptOnlyEnhancementIdentities(runtime) {
+    if (!runtime) return new Set();
+    if (!(runtime.enhancementPromptOnlyIdentities instanceof Set)) {
+        runtime.enhancementPromptOnlyIdentities = new Set();
+    }
+    return runtime.enhancementPromptOnlyIdentities;
+}
+
+function rememberPromptOnlyEnhancementIdentity(runtime, identity) {
+    const text = String(identity ?? "");
+    if (!runtime || !text) return text;
+    const issued = promptOnlyEnhancementIdentities(runtime);
+    issued.add(text);
+    while (issued.size > PROMPT_ONLY_MAX_ISSUED_IDENTITIES) {
+        const oldest = issued.values().next();
+        if (oldest.done) break;
+        issued.delete(oldest.value);
+    }
+    return text;
+}
+
+function enhancementPromptOnlyIdentity(runtime, identity) {
+    const text = String(identity ?? "");
+    return Boolean(text) && promptOnlyEnhancementIdentities(runtime).has(text);
+}
+
 // A submission requested before the host published its client id is deferred, never minted.
 const ENHANCEMENT_DEFERRED_ACTIONS = new Set();
+
+// The bounded wait is a function so a DOM-less harness can shorten it without sleeping.
+function enhancementClientIdWaitMs() {
+    return ENHANCEMENT_CLIENT_ID_WAIT_MS;
+}
 
 function hasDeferredPromptOnlyAction(runtime) {
     for (const action of ENHANCEMENT_DEFERRED_ACTIONS) {
@@ -7419,12 +7627,39 @@ function hasDeferredPromptOnlyAction(runtime) {
 
 function deferPromptOnlyAction(node, runtime, kind, scope) {
     clearDeferredPromptOnlyActions(runtime);
-    ENHANCEMENT_DEFERRED_ACTIONS.add({ node, runtime, kind, scope });
+    const action = { node, runtime, kind, scope, timer: null };
+    ENHANCEMENT_DEFERRED_ACTIONS.add(action);
+    const wait = Math.max(0, Math.trunc(Number(enhancementClientIdWaitMs()) || 0));
+    if (wait > 0 && typeof setTimeout === "function") {
+        action.timer = setTimeout(() => expireDeferredPromptOnlyAction(action), wait);
+    }
+    return action;
+}
+
+// The explicit recovery for a wait that never ends: drop the action (never submit it late),
+// say what to do, and repaint so the controls are usable again.
+function expireDeferredPromptOnlyAction(action) {
+    if (!action || !ENHANCEMENT_DEFERRED_ACTIONS.has(action)) return false;
+    ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+    action.timer = null;
+    const { node, runtime } = action;
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    enhancement.message = capEnhancementText(
+        ENHANCEMENT_CLIENT_ID_TIMEOUT_MESSAGE,
+        ENHANCEMENT_MESSAGE_LIMIT,
+    );
+    paintEnhancementRegion(node, runtime);
+    return true;
 }
 
 function clearDeferredPromptOnlyActions(runtime) {
     for (const action of Array.from(ENHANCEMENT_DEFERRED_ACTIONS)) {
-        if (!runtime || action.runtime === runtime) ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+        if (!runtime || action.runtime === runtime) {
+            if (action.timer && typeof clearTimeout === "function") clearTimeout(action.timer);
+            action.timer = null;
+            ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+        }
     }
 }
 
@@ -7640,12 +7875,13 @@ function enhancementPromptOnlyBusy(runtime) {
     return enhancementInFlight(runtime) || hasDeferredPromptOnlyAction(runtime);
 }
 
-// Whole-set Prepare is offered whenever the region is enabled and no pass is in flight:
-// it is the action for a missing or out-of-date proposal.
+// Whole-set Prepare is offered only in Review first, the one mode whose Queue consumes a
+// proposal: in Automatic the next Run would ignore the prepared prompts, so the click must
+// never spend a prompt-only request.
 function enhancementPrepareAllowed(runtime) {
     if (!runtime) return false;
     const enhancement = enhancementRuntimeState(runtime);
-    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
     return !enhancementPromptOnlyBusy(runtime);
 }
 
@@ -7654,7 +7890,7 @@ function enhancementPrepareAllowed(runtime) {
 function enhancementRegenerateAllowed(runtime) {
     if (!runtime) return false;
     const enhancement = enhancementRuntimeState(runtime);
-    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
     if (enhancementPromptOnlyBusy(runtime)) return false;
     return String(enhancement.status || "") === "ready" && Boolean(String(enhancement.identity || ""));
 }
@@ -7788,6 +8024,8 @@ function setEnhancementMode(node, runtime, mode) {
     const widget = runtime?.enhancementModeWidget || getWidget(node, "enhancement_mode");
     if (widget) widget.value = next;
     if (!runtime) return next;
+    // A switch between modes changes the meaning of every pending submission: retire it.
+    if (next !== previous) invalidatePendingEnhancement(node, runtime, "mode switched");
     const enhancement = enhancementRuntimeState(runtime);
     enhancement.mode = next;
     if (runtime.enhancementModeSelect && runtime.enhancementModeSelect.value !== next) {
@@ -7811,7 +8049,10 @@ function clearEnhancementUi(node, runtime) {
     // Leaving the region drops its transient submission bookkeeping: no record may
     // reconcile and no identity may publish into a region the user turned off.
     runtime.enhancementInFlight = new Map();
+    runtime.enhancementReservation = null;
     runtime.enhancementIssuedIdentities = new Set();
+    runtime.enhancementSupersededIdentities = new Set();
+    runtime.enhancementPromptOnlyIdentities = new Set();
     clearDeferredPromptOnlyActions(runtime);
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
     if (approvalWidget) approvalWidget.value = "";
@@ -7824,6 +8065,9 @@ function clearEnhancementUi(node, runtime) {
 // (see enhancementNoteValidatedToggle).
 function markEnhancementChanged(runtime, category) {
     if (!runtime) return;
+    // An edit during a pending prompt-only pass retires that submission: its result would
+    // describe inputs the user has already changed.
+    invalidatePendingEnhancement(runtime.enhancementNode || null, runtime, capEnhancementText(category, 40).trim() || "inputs changed");
     const enhancement = enhancementRuntimeState(runtime);
     if (normalizeEnhancementMode(enhancement.mode) === "off") return;
     const status = String(enhancement.status || "");
@@ -8046,15 +8290,17 @@ function paintEnhancementRegion(node, runtime) {
         runtime.enhancementPrepareButton.disabled = !prepareAllowed;
         runtime.enhancementPrepareButton.title = busy
             ? "Waiting for the prompt-only pass in flight to finish"
-            : (mode === "off"
-                ? "Switch Prompt Enhancement on to prepare prompts"
-                : "Request a fresh full proposal for the whole timeline");
+            : (mode === "review_first"
+                ? "Request a fresh full proposal for the whole timeline"
+                : "Switch Mode to Review first to prepare prompts");
     }
     if (runtime.enhancementRegenerateAllButton) {
         runtime.enhancementRegenerateAllButton.disabled = !regenerateAllowed;
         runtime.enhancementRegenerateAllButton.title = regenerateAllowed
             ? "Request a fresh proposal for every clip from the current one"
-            : "A complete current proposal is required before regenerating";
+            : (mode === "review_first"
+                ? "A complete current proposal is required before regenerating"
+                : "Switch Mode to Review first to regenerate prompts");
     }
     if (runtime.enhancementApproveButton) {
         runtime.enhancementApproveButton.disabled = !approveAllowed;
@@ -8182,6 +8428,10 @@ function applyEnhancementPayload(runtime, info, promptId = "") {
     const registry = pendingInFlight(runtime);
     const promptKey = String(promptId ?? "");
     const requestId = String(info.enhancement_request_id ?? "");
+    // A retired submission's execution may still be running on the host. Its late completion
+    // must never publish into a proposal the user has since changed, so the retired identity
+    // is refused before it can be mistaken for an ordinary manual-run update.
+    if (requestId && enhancementIdentitySuperseded(runtime, requestId)) return false;
     if (registry.size > 0) {
         const record = promptKey ? registry.get(promptKey) : null;
         if (!record) return false;
@@ -8193,6 +8443,47 @@ function applyEnhancementPayload(runtime, info, promptId = "") {
     }
     if (requestId && !enhancementIdentityIssued(runtime, requestId)) return false;
     publishEnhancementPayload(runtime, info);
+    return true;
+}
+
+// Retire every pending prompt-only submission of one node: an edit, a mode switch, a project
+// switch or a workflow reload during `preparing` makes the pending result meaningless. The
+// reservation (or the bound records) is released once, each identity is retired so its late
+// completion can never publish, and the last valid proposal is kept and made reviewable
+// again.
+function invalidatePendingEnhancement(node, runtime, reason = "change") {
+    if (!runtime) return false;
+    const reservation = enhancementReservation(runtime);
+    const registry = pendingInFlight(runtime);
+    const pendingIds = Array.from(registry.keys());
+    const deferred = hasDeferredPromptOnlyAction(runtime);
+    if (!reservation && !pendingIds.length && !deferred) return false;
+
+    if (reservation) {
+        rememberSupersededEnhancementIdentity(runtime, reservation.nonce);
+        releaseEnhancementReservation(runtime, reservation);
+    }
+    for (const promptId of pendingIds) {
+        const record = registry.get(promptId);
+        if (record?.nonce) rememberSupersededEnhancementIdentity(runtime, record.nonce);
+        registry.delete(promptId);
+    }
+    clearDeferredPromptOnlyActions(runtime);
+
+    const enhancement = enhancementRuntimeState(runtime);
+    enhancement.submission = "";
+    enhancement.applied = false;
+    enhancement.superseded = false;
+    // The last valid proposal survives the invalidation; it is simply reviewable again.
+    const proposal = normalizeEnhancementMode(enhancement.mode) === "review_first"
+        && Boolean(String(enhancement.identity || ""))
+        && (Array.isArray(enhancement.entries) ? enhancement.entries.length : 0) > 0;
+    enhancement.status = proposal ? "ready" : "idle";
+    enhancement.message = capEnhancementText(
+        `${ENHANCEMENT_SUPERSEDED_MESSAGE} (${capEnhancementText(reason, 40)})`,
+        ENHANCEMENT_MESSAGE_LIMIT,
+    );
+    paintEnhancementRegion(node, runtime);
     return true;
 }
 
@@ -8312,13 +8603,29 @@ async function syncEnhancementInFlightFromQueue() {
     return true;
 }
 
-// A submission deferred by the client-id gate is retried by the host's next status frame.
+// A deferred action may only be woken onto the graph it was requested from, in the mode
+// that still consumes a proposal. Anything else is dropped silently: a late client id must
+// never submit a stale click onto an unrelated graph.
+function deferredPromptOnlyActionStillValid(node, runtime) {
+    if (!node || !runtime || node.__h3Extender !== runtime) return false;
+    const graph = app?.graph;
+    const nodes = graph?._nodes;
+    if (Array.isArray(nodes) && !nodes.includes(node)) return false;
+    return normalizeEnhancementMode(enhancementRuntimeState(runtime).mode) === "review_first";
+}
+
+// A submission deferred by the client-id gate is retried by the host's next status frame,
+// as long as it still belongs to this graph and mode. Expired and stale actions are dropped,
+// never submitted.
 function wakeDeferredPromptOnlyActions() {
     if (!ENHANCEMENT_DEFERRED_ACTIONS.size) return false;
     if (!enhancementClientId()) return false;
     let woke = false;
     for (const action of Array.from(ENHANCEMENT_DEFERRED_ACTIONS)) {
         ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+        if (action.timer && typeof clearTimeout === "function") clearTimeout(action.timer);
+        action.timer = null;
+        if (!deferredPromptOnlyActionStillValid(action.node, action.runtime)) continue;
         woke = true;
         scheduleEnhancementReconcile(
             () => submitPromptOnlyAction(action.node, action.runtime, action.kind, action.scope),
@@ -8336,8 +8643,9 @@ async function submitEnhancementApproval(node, runtime) {
     if (String(enhancement.status || "") !== "ready") return false;
     // Automatic ignores an approval, so the action refuses exactly like the control.
     if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
-    // One submission at a time: a prompt-only refresh in flight owns the node's region.
-    if (enhancementInFlight(runtime)) {
+    // One submission at a time: a prompt-only refresh in flight (or a click still waiting
+    // for the host's client id) owns the node's region.
+    if (enhancementPromptOnlyBusy(runtime)) {
         enhancement.message = capEnhancementText(ENHANCEMENT_IN_FLIGHT_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
         paintEnhancementRegion(node, runtime);
         return false;
@@ -8376,6 +8684,9 @@ async function submitEnhancementApproval(node, runtime) {
         enhancement.submission = "";
         enhancement.status = "ready";
         enhancement.message = capEnhancementText(failure, ENHANCEMENT_MESSAGE_LIMIT);
+        // A failed submission that never reached afterQueued restored nothing it prepared:
+        // the fresh-epoch roll it made before serialization is rolled back exactly here.
+        if (restorePendingSeedAdmission(runtime)) updateHidden(node, runtime);
         paintEnhancementRegion(node, runtime);
         return false;
     }
@@ -8387,11 +8698,22 @@ async function submitEnhancementApproval(node, runtime) {
 // graph, with the action envelope in the Extender's copied inputs and exactly one private
 // sink node as the sole target. Neither the graph, the saved `workflow` JSON nor any
 // `widgets_values` entry is touched; the copy is the only thing this path writes.
-function promptOnlyApiCopy(node, envelopeText) {
+//
+// The pinned frontend's `graphToPrompt()` is `async` (app-CfkZixD5.js) and its own Queue
+// awaits it. Reading `{workflow, output}` off the returned Promise left both undefined, so
+// the action returned before `queuePrompt` and the Manual buttons did nothing in a browser.
+// `await` handles the synchronous stub and the real asynchronous method in one code path.
+async function promptOnlyApiCopy(node, envelopeText) {
     if (typeof app?.graphToPrompt !== "function") {
         return { error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE };
     }
-    const built = app.graphToPrompt();
+    let built = null;
+    try {
+        built = await app.graphToPrompt();
+    } catch (_) {
+        // A rejected serializer is a submission failure, never an unhandled rejection.
+        return { error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE };
+    }
     const workflow = built?.workflow ?? null;
     const source = built?.output;
     if (!workflow || !source || typeof source !== "object") {
@@ -8421,11 +8743,23 @@ function promptOnlyApiCopy(node, envelopeText) {
 // That is why the carrier lives in the API copy only: a value written for this path into the
 // native widget would never be consumed by its own submission and would leak into the next
 // ordinary Queue.
+//
+// The per-node reservation is taken *before* the serializer is awaited: without it a double
+// click or an Approve-and-generate during that window could start a second submission. It is
+// bound to `{promptId, nonce}` once the POST returns and released exactly once on every
+// terminal path here; the bound record is then released by the lifecycle's own paths.
 async function submitPromptOnlyAction(node, runtime, kind, scope) {
     if (!node || !runtime) return false;
     const actionKind = String(kind ?? "");
     if (!PROMPT_ONLY_ACTION_KINDS.includes(actionKind)) return false;
     const enhancement = enhancementRuntimeState(runtime);
+    // The Manual actions exist only for Review first: in Automatic (or Off) the next Run
+    // would ignore the prepared prompts, so the request would be pure spend.
+    if (normalizeEnhancementMode(enhancement.mode) !== "review_first") {
+        enhancement.message = capEnhancementText(ENHANCEMENT_MANUAL_MODE_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
     // One prompt-only pass per node: a second click cannot start a second submission.
     if (enhancementInFlight(runtime) || hasDeferredPromptOnlyAction(runtime)) {
         enhancement.message = capEnhancementText(ENHANCEMENT_IN_FLIGHT_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
@@ -8433,7 +8767,7 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         return false;
     }
     // The host delivers this submission's frames only to the client that posted it, so an
-    // unknown client id must refuse and wait for the next status event instead.
+    // unknown client id must refuse and wait (bounded) for a later status event instead.
     if (!enhancementClientId()) {
         deferPromptOnlyAction(node, runtime, actionKind, scope);
         enhancement.message = capEnhancementText(ENHANCEMENT_CLIENT_ID_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
@@ -8451,13 +8785,31 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     const envelope = actionKind === "prepare"
         ? enhancementPrepareEnvelope(nonce)
         : enhancementRegenerateEnvelope(scope, nonce);
-    const copy = promptOnlyApiCopy(node, enhancementCarrierText(envelope));
-    if (copy.error) {
-        enhancement.message = capEnhancementText(copy.error, ENHANCEMENT_MESSAGE_LIMIT);
+    const reservation = reserveEnhancementSubmission(runtime, {
+        nodeId: String(node.id ?? ""),
+        nonce,
+        kind: actionKind,
+        scope: String(envelope.scope ?? PROMPT_ONLY_SCOPE_ALL),
+        identityAtStart: String(enhancement.identity || ""),
+        promptId: "",
+    });
+    if (!reservation) {
+        enhancement.message = capEnhancementText(ENHANCEMENT_IN_FLIGHT_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
         paintEnhancementRegion(node, runtime);
         return false;
     }
     rememberEnhancementIdentity(runtime, nonce);
+
+    const copy = await promptOnlyApiCopy(node, enhancementCarrierText(envelope));
+    // Retired while the host serialized: the user has already changed the inputs, so the
+    // stale copy is never posted. The invalidation released this reservation.
+    if (enhancementReservation(runtime) !== reservation) return false;
+    if (copy.error) {
+        releaseEnhancementReservation(runtime, reservation);
+        enhancement.message = capEnhancementText(copy.error, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
     enhancement.message = "";
     let submitted = null;
     try {
@@ -8470,6 +8822,10 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         submitted = null;
     }
     const promptId = String(submitted?.prompt_id ?? "");
+    // Retired while the POST was in flight: the host may already be executing it, so the
+    // returned prompt id is dropped here and its nonce stays retired. Nothing is bound.
+    if (enhancementReservation(runtime) !== reservation) return false;
+    releaseEnhancementReservation(runtime, reservation);
     if (!promptId) {
         // Nothing was recorded (the host returned no prompt id), so the region keeps the
         // last valid proposal and only reports the bounded refusal. Never retried here.
@@ -8481,9 +8837,12 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         paintEnhancementRegion(node, runtime);
         return false;
     }
-    // Recorded before any terminal frame can be delivered, keyed by the host's prompt id.
+    // Recorded before any terminal frame can be delivered, keyed by the host's prompt id and
+    // carrying the same one-shot nonce the reservation was bound to.
+    rememberPromptOnlyEnhancementIdentity(runtime, nonce);
     pendingInFlight(runtime).set(promptId, {
         nodeId: String(node.id ?? ""),
+        promptId,
         nonce,
         kind: actionKind,
         scope: String(envelope.scope ?? PROMPT_ONLY_SCOPE_ALL),
@@ -9336,8 +9695,12 @@ function buildUi(node) {
         // card's label without rebuilding the card list (and stealing focus).
         enhancementCardNodes: new Map(),
         promptInputs: new Map(),
-        // One admission snapshot for the in-flight window (see recordSeedAdmission).
-        seedAdmission: null,
+        // One admission snapshot per outstanding render (see recordSeedAdmission): the
+        // pre-submission seeds and the values that submission rolled, so a rollback applies
+        // only to its own submission.
+        seedAdmissions: [],
+        // The one-shot reservation taken before the prompt-only serializer is awaited.
+        enhancementReservation: null,
         enhancementNode: node,
         refineSettingsOpen: initialRefineSettingsOpen,
         refineScaleInput,
@@ -9479,17 +9842,42 @@ function buildUi(node) {
     // drains beforeQueued immediately before it serializes this submission, so the value
     // can only ever belong to the submission being serialized; the afterQueued clear below
     // and the load-time clear in buildUi keep a saved graph from honouring one.
+    //
+    // The fresh-epoch seed admission also happens here — before the host serializes — so the
+    // first render after the bulk override is switched on submits a fresh seed instead of the
+    // fixed seed the card still stores.
     const oldBeforeQueued = jsonWidget.beforeQueued;
     jsonWidget.beforeQueued = function (...args) {
         oldBeforeQueued?.apply(this, args);
-        if (currentEnhancementMode(node, runtime) !== "automatic") return;
         const enhancement = enhancementRuntimeState(runtime);
+        const mode = currentEnhancementMode(node, runtime);
         const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
-        if (!approvalWidget) return;
-        const token = freshEnhancementNonce();
-        approvalWidget.value = enhancementCarrierText(enhancementAutomaticEnvelope(token));
-        rememberEnhancementIdentity(runtime, token);
-        enhancement.submission = "auto";
+        if (mode === "automatic" && approvalWidget) {
+            const token = freshEnhancementNonce();
+            approvalWidget.value = enhancementCarrierText(enhancementAutomaticEnvelope(token));
+            rememberEnhancementIdentity(runtime, token);
+            enhancement.submission = "auto";
+        }
+        runtime.seedAdmissionPrepared = false;
+        const submission = String(enhancement.submission || "");
+        const reviewOnly = mode === "review_first"
+            && submission !== "approve" && submission !== "auto";
+        const resume = Boolean(runtime.checkpointActive || runtime.checkpointInterrupted);
+        const bulk = Boolean(runtime.bulkRandomizeSeeds);
+        if (!bulk || reviewOnly || resume) return;
+        const admission = recordSeedAdmission(runtime, { preSerialization: true });
+        for (const clip of runtime.state.clips || []) {
+            if (clip?.validated) continue;
+            // An approval re-renders only the clips whose proposal changed: a clip whose
+            // checkpoint still answers it keeps its seed so the peer stays cache-identical.
+            if (submission === "approve" && enhancementClipHasCheckpoint(runtime, clip)) continue;
+            rollBulkSeed(clip);
+        }
+        sealSeedAdmission(runtime, admission);
+        runtime.seedAdmissionPrepared = true;
+        runtime.seedAdmissionPending = admission;
+        // The host reads this hidden widget's value when it serializes the submission.
+        if (runtime.jsonWidget) runtime.jsonWidget.value = serializeState(runtime.state);
     };
 
     const oldAfterQueued = jsonWidget.afterQueued;
@@ -9504,28 +9892,38 @@ function buildUi(node) {
         const enhancementMode = normalizeEnhancementMode(enhancement.mode);
         const reviewOnly = enhancementIsReviewOnlyPrepare(runtime);
         enhancement.submission = "";
-        // ComfyUI can serialize batch items before the previous ones execute, so this
-        // hook prepares the *next* submission's seeds. The classification comes from the
-        // one-shot intent plus the last payload's checkpoint state:
+        // ComfyUI can serialize batch items before the previous ones execute, so the seed
+        // bookkeeping is per submission. The classification comes from the one-shot intent
+        // plus the last payload's checkpoint state:
         // - a prompt-only action never reaches this hook at all;
         // - a review-only prepare allocates a proposal, it renders nothing;
         // - an approval's carrier identity is its input change, so only the clips whose
         //   own prompt/reference/seed provenance changed re-render;
         // - a resume reuses the seeds its checkpoints recorded;
         // - a deliberate generation advances by policy, or rolls a fresh seed for every
-        //   non-validated clip while the bulk override is On (its policy untouched).
+        //   non-validated clip while the bulk override is On (its policy untouched). The
+        //   bulk roll already happened in beforeQueued, before serialization, and is not
+        //   repeated here.
         // Every branch records one admission snapshot first: completion and terminal
         // failure restore it for the clips the execution never actually sampled.
         const approval = submission === "approve";
         const resume = Boolean(runtime.checkpointActive || runtime.checkpointInterrupted);
         const bulk = Boolean(runtime.bulkRandomizeSeeds);
-        recordSeedAdmission(runtime);
-        if (!reviewOnly && !approval && !resume) {
-            for (const clip of runtime.state.clips) {
-                if (clip.validated) continue;
-                if (bulk) rollBulkSeed(clip);
-                else advanceSeedAfterGenerate(clip);
+        const preparedBeforeSerialization = Boolean(runtime.seedAdmissionPrepared);
+        runtime.seedAdmissionPrepared = false;
+        runtime.seedAdmissionPending = null;
+        if (!preparedBeforeSerialization) {
+            // A host that never drained beforeQueued (or a Submission that skipped it) still
+            // records its admission here, so its completion can restore what it changed.
+            const admission = recordSeedAdmission(runtime);
+            if (!reviewOnly && !approval && !resume) {
+                for (const clip of runtime.state.clips) {
+                    if (clip.validated) continue;
+                    if (bulk) rollBulkSeed(clip);
+                    else advanceSeedAfterGenerate(clip);
+                }
             }
+            sealSeedAdmission(runtime, admission);
         }
         // Belt-and-braces: the submission's finally already cleared the carrier, so an
         // ordinary Queue (and a saved graph) can never carry an approval.
@@ -9823,10 +10221,13 @@ function settleEnhancementAfterExecution(kind, detail, promptId = "") {
         if (!(node?.comfyClass === TARGET || node?.type === TARGET)) continue;
         const runtime = node.__h3Extender;
         if (!runtime) continue;
+        // A prompt-only pass recorded no seed admission, so its terminal event must not
+        // consume the admission of an ordinary render that is still outstanding.
+        const promptOnlyRecord = key ? pendingInFlight(runtime).get(key) : null;
         const released = key ? releaseInFlight(runtime, key, kind === "interrupted" ? "interrupted" : "error", detail) : false;
         // A failed or interrupted execution earned no seed: restore the admission snapshot
         // for the node the event names, so the next run reuses the recorded seeds.
-        if (target === node && restoreSeedAdmission(runtime)) {
+        if (target === node && !promptOnlyRecord && restoreSeedAdmission(runtime)) {
             updateHidden(node, runtime);
         }
         if (!released && !settleEnhancementRuntime(runtime, kind, detail)) continue;
@@ -9843,7 +10244,12 @@ app.registerExtension({
         h3GraphConfiguring = true;
         for (const node of app.graph?._nodes || []) {
             if (!(node?.comfyClass === TARGET || node?.type === TARGET)) continue;
-            if (node.__h3Extender) node.__h3Extender.hydrating = true;
+            if (node.__h3Extender) {
+                node.__h3Extender.hydrating = true;
+                // A workflow reload replaces the clips and prompts under the pending pass, so
+                // its late completion must never publish into the reloaded proposal.
+                invalidatePendingEnhancement(node, node.__h3Extender, "workflow reloaded");
+            }
         }
     },
 
@@ -10118,30 +10524,54 @@ app.registerExtension({
             const payloadStatus = normalizeEnhancementStatus(info.enhancement_status);
             const blockedPass = ["ready", "stale", "out_of_date", "error"].includes(payloadStatus);
             const interrupted = Boolean(info.checkpoint_interrupted);
-            const admission = runtime.seedAdmission;
-            const hasAdmission = Boolean(admission && admission.clips instanceof Map);
-            // One admission snapshot belongs to the timeline that admitted it; a completion
-            // for another timeline restores that timeline's own prepared seeds instead.
-            const admissionApplies = hasAdmission && String(admission.mode) === payloadMode;
+            // A prompt-only pass bypasses the Queue hooks entirely, so it never recorded an
+            // admission: consuming the oldest outstanding render admission for it would
+            // destroy that render's own rollback. Its own request identity says which it is.
+            const requestIdentity = String(info.enhancement_request_id ?? "");
+            const promptOnlyPass = enhancementPromptOnlyIdentity(runtime, requestIdentity);
+            // One admission per outstanding submission: this completion settles the oldest
+            // outstanding admission of its own timeline. A rollback restores only a clip
+            // whose current value is still that submission's own roll, so an earlier
+            // completion can never rewind a newer admission.
+            const admission = promptOnlyPass ? null : takeSeedAdmission(runtime, payloadMode);
             for (const [index, clip] of runtime.state.clips.entries()) {
                 if (clip.validated) continue;
                 const clipId = String(clip.id ?? "");
                 const previous = previousSeeds.get(clipId);
-                const saved = admissionApplies ? admission.clips.get(clipId) : null;
+                const saved = admission && admission.clips instanceof Map
+                    ? admission.clips.get(clipId)
+                    : null;
                 const restore = () => {
-                    if (saved && String(saved.seed_mode) === String(clip.seed_mode || "randomize")) {
-                        clip.seed = saved.seed;
-                    }
+                    if (!saved) return;
+                    if (String(saved.seed_mode) !== String(clip.seed_mode || "randomize")) return;
+                    if (Number(clip.seed) !== Number(saved.rolled)) return;
+                    clip.seed = Number(saved.seed);
                 };
                 // Keep the live prepared value for every clip this completion does not
                 // un-earn: the payload may describe an older queued run.
                 if (previous && String(previous.seed_mode) === String(clip.seed_mode || "randomize")) {
                     clip.seed = previous.seed;
                 }
-                // An unearned completion restores the pre-submission seeds: preparation,
-                // a failure and a stopped stretch burn nothing.
-                if (blockedPass || interrupted) {
+                // An unearned completion restores the pre-submission seeds: preparation and a
+                // failure burn nothing. A stopped stretch keeps the seed each clip it did
+                // render with, so a resume reuses those checkpoints and rolls back only the
+                // clips it never reached.
+                if (blockedPass) {
                     restore();
+                    continue;
+                }
+                if (interrupted) {
+                    const resumable = Boolean(saved)
+                        && String(saved.seed_mode) === String(clip.seed_mode || "randomize")
+                        && Number(clip.seed) === Number(saved.rolled);
+                    if (!sampledIds.has(clipId) || !resumable) {
+                        restore();
+                        continue;
+                    }
+                    // The bulk override rolled before serialization, so the rendered value is
+                    // the roll; a policy advance happens after it, so the rendered value is
+                    // the pre-admission seed the host already serialized.
+                    clip.seed = admission.preSerialization ? Number(saved.rolled) : Number(saved.seed);
                     continue;
                 }
                 if (sampledIds.has(clipId)) {
@@ -10153,7 +10583,6 @@ app.registerExtension({
                 // that checkpoint recorded, so a reusable peer stays cache-identical.
                 if (reusedIds.has(clipId)) restore();
             }
-            if (admissionApplies) runtime.seedAdmission = null;
             runtime.jsonWidget.value = serializeState(runtime.state);
 
             // Defer clips_json persistence until checkpoint state is known below.

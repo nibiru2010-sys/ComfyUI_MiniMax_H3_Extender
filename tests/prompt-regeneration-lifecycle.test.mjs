@@ -180,18 +180,23 @@ async function fixture(options = {}) {
         queuePromptImpl: null,
     };
 
+    // The host's serialized API copy: a fresh object every call, by reference for the saved
+    // workflow so a mutation of it would be observable.
+    const apiCopy = () => ({
+        workflow: host.workflow,
+        output: JSON.parse(JSON.stringify(host.apiPrompt)),
+    });
+
     const app = {
         registerExtension(value) {
             extension = value;
         },
         graph: null,
-        graphToPrompt() {
-            // The host's own serializer: a fresh API copy every call, by reference for the
-            // saved workflow so a mutation of it would be observable.
-            return {
-                workflow: host.workflow,
-                output: JSON.parse(JSON.stringify(host.apiPrompt)),
-            };
+        // The pinned frontend's serializer is `async graphToPrompt()`. The stub keeps that
+        // exact shape, so reading `{workflow, output}` off the returned Promise fails here
+        // exactly as it does in a real browser.
+        async graphToPrompt() {
+            return apiCopy();
         },
     };
 
@@ -329,6 +334,8 @@ async function fixture(options = {}) {
         api,
         host,
         context,
+        extension,
+        apiCopy,
         runtime,
         enhancement,
         widget,
@@ -929,13 +936,18 @@ test("rebuilding the UI installs exactly one beforeQueued and one afterQueued wr
 // ---------------------------------------------------------------- 12. no leaked intent
 
 test("a prompt-only action never leaks a queue-hook intent into the next Queue", async () => {
-    const f = await fixture({ enhancementMode: "automatic" });
+    const f = await fixture({ enhancementMode: "review_first" });
     assert.equal(await f.submit("prepare", "all"), true);
     assert.equal(f.enhancement().submission, "", "the submission set no queue-hook intent");
     assert.equal(f.enhancement().status, "preparing");
 
-    // An immediately following ordinary Queue is an Automatic generation: its carrier is
-    // this submission's own token, never the action envelope, and it is not a prepare.
+    // The next Queue is classified by its own intent. The user switches to Automatic first,
+    // which retires the prompt-only pass; the Queue then carries its own fresh token — never
+    // the action envelope that produced the pass.
+    const mode = f.byNav(MODE);
+    mode.value = "automatic";
+    mode.dispatch("change");
+    assert.equal(f.enhancement().status, "idle", "the superseded pass no longer claims progress");
     f.jsonWidget.beforeQueued({ isPartialExecution: false });
     const carried = f.widget("enhancement_approval").value;
     assert.equal(JSON.parse(carried).kind, "auto");
@@ -967,7 +979,313 @@ test("a prompt-only action never leaks a queue-hook intent into the next Queue",
     assert.equal(published.enhancement().submission, "");
 });
 
-// ---------------------------------------------------------------- 13. inventory
+// ---------------------------------------------------------------- 13. async serializer
+
+// The pinned frontend 1.59.6 bundle exposes `async graphToPrompt()` and its native Queue
+// awaits it. Every Manual action must await that same method: a synchronous read of the
+// returned Promise left `workflow`/`output` undefined, so the click returned before
+// `queuePrompt` and the buttons did nothing in a real browser while this suite stayed green.
+test("a Manual action awaits the frontend's async serializer and posts exactly one prompt", async () => {
+    const f = await fixture();
+    const workflowBefore = JSON.stringify(f.host.workflow);
+    const posts = [];
+    const queuePrompt = f.api.queuePrompt.bind(f.api);
+    f.api.queuePrompt = (...args) => {
+        posts.push(args);
+        return queuePrompt(...args);
+    };
+    let serializations = 0;
+    f.app.graphToPrompt = async () => {
+        serializations += 1;
+        // One microtask, like the real serializer's await chain.
+        await Promise.resolve();
+        return f.apiCopy();
+    };
+
+    assert.equal(await f.submit("prepare", "all"), true,
+        "the click reaches the POST through the real async serializer");
+
+    assert.equal(serializations, 1, "the frontend's own serializer is awaited exactly once");
+    assert.equal(posts.length, 1, "one click is one queuePrompt POST");
+    assert.equal(f.host.submissions.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.host.submissions[0].options)),
+        { partialExecutionTargets: [SINK_ID] }, "the sink is the sole target");
+    assert.deepEqual(
+        Object.keys(f.host.submissions[0].payload.output).sort(),
+        [EXTENDER_ID, SINK_ID].sort(),
+        "the sink is the only added node",
+    );
+    const envelope = f.executeCarrier("prompt-1");
+    assert.equal(envelope.kind, "prepare");
+    assert.equal(JSON.stringify(f.host.workflow), workflowBefore, "the saved workflow is untouched");
+    // The record is bound to the returned prompt id and to the submitted nonce.
+    assert.deepEqual(f.inFlightKeys(), ["prompt-1"]);
+    assert.equal(f.record("prompt-1").nonce, envelope.nonce,
+        "the in-flight record carries the submitted nonce");
+});
+
+test("a double click and an Approve during the serializer wait submit nothing extra", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    let release = null;
+    f.app.graphToPrompt = () => new Promise((resolve) => {
+        release = () => resolve(f.apiCopy());
+    });
+
+    const first = f.submit("prepare", "all");
+    assert.equal(await f.submit("prepare", "all"), false,
+        "a second click is refused by the pre-serialization reservation");
+    assert.equal(await f.run("submitEnhancementApproval(node, node.__h3Extender)"), false,
+        "an Approve during the serializer wait is refused at the action layer");
+    assert.equal(f.host.submissions.length, 0, "neither refusal submits");
+
+    // The real control is closed too, once the region is repainted.
+    f.run("paintEnhancementRegion(node, node.__h3Extender)");
+    assert.equal(f.byNav(APPROVE).disabled, true,
+        "Approve is disabled while the reservation is held");
+
+    release();
+    assert.equal(await first, true, "the accepted click completes");
+    assert.equal(f.host.submissions.length, 1, "exactly one POST for the accepted click");
+    assert.deepEqual(f.inFlightKeys(), ["prompt-1"]);
+
+    // Exactly one release on the terminal path: a repeated frame changes nothing.
+    f.executed("prompt-1");
+    f.executed("prompt-1");
+    assert.deepEqual(f.inFlightKeys(), []);
+    assert.equal(f.host.submissions.length, 1, "no retry was armed");
+});
+
+test("an edit while the serializer is running drops the pending submission", async () => {
+    const f = await fixture();
+    let release = null;
+    f.app.graphToPrompt = () => new Promise((resolve) => {
+        release = () => resolve(f.apiCopy());
+    });
+
+    let settled = false;
+    const first = f.submit("prepare", "all");
+    first.then(() => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false, "the click is suspended at the host's serializer");
+
+    // The user edits the brief inside that window.
+    const brief = f.byNav("extender.general.user-prompt");
+    brief.value = "Edited while the serializer was running";
+    brief.dispatch("input");
+    release();
+
+    assert.equal(await first, false, "the superseded click never posts its stale copy");
+    assert.equal(f.host.submissions.length, 0, "nothing is submitted from the stale copy");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false,
+        "the reservation is released, not leaked");
+    // The control is not dead: a fresh click after the edit submits normally.
+    f.app.graphToPrompt = async () => f.apiCopy();
+    assert.equal(await f.submit("prepare", "all"), true);
+    assert.equal(f.host.submissions.length, 1);
+});
+
+test("a rejected serializer produces the bounded failure and keeps the proposal", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        f.app.graphToPrompt = () => Promise.reject(new Error("serializer exploded: private detail"));
+        assert.equal(await f.submit("prepare", "all"), false);
+        // Let Node report an unhandled rejection if the module never caught the serializer.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+
+    assert.deepEqual(unhandled, [], "the rejected serializer is caught, not leaked");
+    assert.equal(f.host.submissions.length, 0, "nothing is posted when serialization fails");
+    assert.deepEqual(f.inFlightKeys(), [], "the reservation is released");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false,
+        "the node is not left busy after the failure");
+    assert.equal(f.enhancement().status, "ready", "the previous proposal stays reviewable");
+    assert.equal(f.enhancement().identity, IDENTITY);
+    assert.ok(f.previewText().includes(ENTRIES[0].prompt), "the last valid proposal is kept");
+    assert.ok(f.noticeText().length > 0 && f.noticeText().length <= 320, "the message is bounded");
+    assert.equal(f.noticeText().includes("private detail"), false,
+        "a raw serializer error is never echoed");
+
+    // The failure is not retried; the next click is a fresh, independent submission.
+    f.app.graphToPrompt = async () => f.apiCopy();
+    assert.equal(await f.submit("prepare", "all"), true);
+    assert.equal(f.host.submissions.length, 1);
+});
+
+// ---------------------------------------------------------------- 14. superseded results
+
+// A late completion must never publish into a proposal the user has since changed. The edit,
+// mode switch, project switch and workflow reload all invalidate the pending submission and
+// keep the last valid proposal, and the superseded request identity is refused afterwards.
+function lateManualFrame(f, promptId, nonce, text) {
+    f.emit("executed", {
+        node: Number(EXTENDER_ID),
+        prompt_id: String(promptId),
+        output: {
+            h3_extender_state: [{
+                enhancement_status: "ready",
+                enhancement_identity: "sha256:ffffffffffffffffffffffffffffffff",
+                enhancement_entries: [{ clip_id: "clip_1", label: "", prompt: text }],
+                enhancement_request_id: String(nonce),
+            }],
+        },
+    });
+}
+
+test("an edit during preparing supersedes the pending result, so its late completion is a no-op", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    assert.equal(await f.submit("prepare", "all"), true, "the click is accepted");
+    const { nonce } = f.record("prompt-1");
+
+    // The user edits the shared brief while the pass is preparing.
+    const brief = f.byNav("extender.general.user-prompt");
+    assert.ok(brief, "the brief control is on the real surface");
+    brief.value = "A different scene brief for the same clips";
+    brief.dispatch("input");
+
+    assert.deepEqual(f.inFlightKeys(), [], "the superseded submission no longer owns the node");
+    assert.equal(f.enhancement().status, "changed", "the proposal reads out of date");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt, "the last valid proposal is kept");
+
+    lateManualFrame(f, "prompt-1", nonce, "LATE SUPERSEDED TEXT");
+
+    assert.equal(f.enhancement().identity, IDENTITY, "the late result publishes nothing");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt, "the reviewed text is unchanged");
+    assert.equal(f.previewText().includes("LATE SUPERSEDED TEXT"), false);
+    assert.equal(f.host.submissions.length, 1, "no automatic re-submission");
+});
+
+test("a mode switch during preparing supersedes the pending result, so its late completion is a no-op", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    assert.equal(await f.submit("prepare", "all"), true, "the click is accepted");
+    const { nonce } = f.record("prompt-1");
+
+    const select = f.byNav(MODE);
+    select.value = "automatic";
+    select.dispatch("change");
+
+    assert.deepEqual(f.inFlightKeys(), [], "the superseded submission is released");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt, "the last valid proposal survives");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false, "the node is not left busy");
+
+    lateManualFrame(f, "prompt-1", nonce, "LATE AFTER MODE SWITCH");
+
+    assert.equal(f.enhancement().identity, IDENTITY, "the late result publishes nothing");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt);
+    assert.equal(f.previewText().includes("LATE AFTER MODE SWITCH"), false);
+    assert.equal(f.host.submissions.length, 1);
+});
+
+test("a workflow reload during preparing supersedes the pending result", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    assert.equal(await f.submit("prepare", "all"), true, "the click is accepted");
+    const { nonce } = f.record("prompt-1");
+
+    // ComfyUI's own graph-configure hook, driven exactly as the frontend drives it when the
+    // user opens another workflow while the pass is still preparing.
+    f.extension.beforeConfigureGraph();
+
+    assert.deepEqual(f.inFlightKeys(), [], "the reload released the pending submission");
+    lateManualFrame(f, "prompt-1", nonce, "LATE AFTER RELOAD");
+    assert.equal(f.enhancement().identity, IDENTITY, "the late result publishes nothing");
+    assert.equal(f.previewText().includes("LATE AFTER RELOAD"), false);
+    assert.equal(f.host.submissions.length, 1);
+});
+
+// ---------------------------------------------------------------- 15. Review-first gate
+
+test("a Manual action is refused in Automatic, at the control and at the dispatcher", async () => {
+    const f = await fixture({ enhancementMode: "automatic" });
+    f.publish({
+        enhancement_mode: "automatic",
+        enhancement_status: "ready",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: ENTRIES,
+    });
+    assert.equal(f.enhancement().mode, "automatic");
+
+    assert.equal(f.byNav("extender.prompt-enhancement.prepare").disabled, true,
+        "Prepare is not offered in Automatic");
+    assert.equal(f.byNav("extender.prompt-enhancement.regenerate-all").disabled, true,
+        "Regenerate all is not offered in Automatic");
+    assert.equal(f.byNav("extender.clip.clip_1.regenerate").disabled, true,
+        "the per-clip Regenerate is not offered in Automatic");
+
+    // The dispatcher refuses too, not only the disabled controls.
+    assert.equal(await f.submit("prepare", "all"), false);
+    assert.equal(await f.submit("regenerate", "all"), false);
+    assert.equal(f.host.submissions.length, 0,
+        "Automatic never incurs a prompt-only request the next Run would ignore");
+    assert.equal(f.run("enhancementPromptOnlyBusy(node.__h3Extender)"), false,
+        "no reservation was taken by the refused actions");
+
+    // Off refuses identically: only Review first offers the Manual actions.
+    const off = await fixture({ enhancementMode: "off" });
+    assert.equal(off.byNav("extender.prompt-enhancement.prepare").disabled, true);
+    assert.equal(await off.submit("prepare", "all"), false);
+    assert.equal(off.host.submissions.length, 0);
+});
+
+// ---------------------------------------------------------------- 16. bounded client-id wait
+
+test("a deferred action recovers with guidance instead of waiting for a status frame forever", async () => {
+    const f = await fixture({ clientId: "" });
+    // The production wait is bounded; this test reads the same bound through the module's
+    // own knob so it does not sleep for the real interval.
+    f.run("enhancementClientIdWaitMs = () => 5");
+    assert.equal(await f.submit("prepare", "all"), false);
+    assert.equal(f.host.submissions.length, 0);
+    assert.equal(f.run("hasDeferredPromptOnlyAction(node.__h3Extender)"), true,
+        "the submission waits for the host's client id");
+    assert.equal(f.byNav("extender.prompt-enhancement.prepare").disabled, true,
+        "the control is held while the wait is live");
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await f.idle();
+
+    assert.equal(f.run("hasDeferredPromptOnlyAction(node.__h3Extender)"), false,
+        "the bounded wait does not hold the node forever");
+    assert.equal(f.byNav("extender.prompt-enhancement.prepare").disabled, false,
+        "the control recovers instead of staying dead");
+    assert.ok(f.noticeText().length > 0 && f.noticeText().length <= 320, "the message is bounded");
+    assert.ok(/reload|reconnect/i.test(f.noticeText()),
+        `the recovery tells the user what to do: ${f.noticeText()}`);
+    assert.equal(f.host.submissions.length, 0, "an expired wait never auto-submits");
+});
+
+test("a deferred action never submits onto a graph the node no longer belongs to", async () => {
+    const f = await fixture({ clientId: "" });
+    assert.equal(await f.submit("prepare", "all"), false);
+    let serializations = 0;
+    f.app.graphToPrompt = async () => {
+        serializations += 1;
+        return f.apiCopy();
+    };
+
+    // The user opened another workflow before the host supplied a client id.
+    f.app.graph = { _nodes: [], setDirtyCanvas() {} };
+    f.api.clientId = "client-xyz";
+    f.emit("status", { exec_info: { queue_remaining: 0 } });
+    await f.idle();
+
+    assert.equal(serializations, 0,
+        "no submission work is even started for an unrelated graph");
+    assert.equal(f.host.submissions.length, 0,
+        "a late client id never submits a stale click onto an unrelated graph");
+    assert.equal(f.run("hasDeferredPromptOnlyAction(node.__h3Extender)"), false,
+        "the stale deferred action is dropped");
+});
+
+// ---------------------------------------------------------------- 17. inventory
 
 test("the tracked JavaScript suite inventory is intact and this module joins it", () => {
     const testsUrl = new URL("../tests/", import.meta.url);

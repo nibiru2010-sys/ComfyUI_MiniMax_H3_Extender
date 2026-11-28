@@ -5666,9 +5666,21 @@ def _enhancement_render_decision(*, mode, clips, proposal, applied, message, req
 # re-delivered run then takes the ordinary path instead of re-requesting (the client never
 # re-submits a token run).  Both bounds are small and fixed, so a hand-edited carrier value
 # can never grow the map: the oldest token of an owner and the oldest owner are evicted.
+#
+# A token that was admitted and then superseded by a later admitted run, or that failed before
+# any proposal could be remembered, keeps a *terminal* marker instead of being released.
+# That is what makes every later delivery of a terminal token free: it is answered from the
+# marker with no provider request and no render, so a host cache miss on a redelivered run can
+# never become a second paid call.  A genuinely new token is still admitted normally.  The
+# marker is a plain word, so it can never collide with a proposal identity (a 64-character
+# hex digest), and terminal markers occupy the same bounded ledger and are evicted by the same
+# accounting as admitted identities.
 _AUTO_ADMITTED_MAX_OWNERS = 64
 _AUTO_ADMITTED_MAX_TOKENS = 8
 _AUTO_ADMITTED = {}
+_AUTO_TERMINAL_FAILED = "terminal:failed"
+_AUTO_TERMINAL_SUPERSEDED = "terminal:superseded"
+_AUTO_TERMINAL_MARKERS = (_AUTO_TERMINAL_FAILED, _AUTO_TERMINAL_SUPERSEDED)
 
 
 def _auto_admitted(owner):
@@ -5773,6 +5785,41 @@ def _resolve_enhancement_execution(
                 status="error",
                 clips=clips,
                 message=exc.message,
+                request_id=request_identity,
+            ),
+        }
+
+    def terminal_answer(terminal):
+        """One re-delivery of an already-terminal Automatic token: no call, no render.
+
+        The token was admitted and then superseded by a later admitted run, or it failed
+        before any proposal was remembered.  Answering from the retained marker keeps the
+        previous proposal untouched and never spends a second provider request, even when the
+        host cache does not serve the redelivered run.
+        """
+        if terminal == _AUTO_TERMINAL_SUPERSEDED:
+            return {
+                "kind": "stale",
+                "payload": _enhancement_payload(
+                    mode=resolved_mode,
+                    status="stale",
+                    clips=clips,
+                    message=(
+                        "The Automatic run's proposal is no longer current. Run again."
+                    ),
+                    request_id=request_identity,
+                ),
+            }
+        return {
+            "kind": "error",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="error",
+                clips=clips,
+                message=(
+                    "This Automatic run's provider request failed before a proposal was "
+                    "stored. Run again."
+                ),
                 request_id=request_identity,
             ),
         }
@@ -5955,6 +6002,10 @@ def _resolve_enhancement_execution(
         admitted = _auto_admitted(owner)
         remembered = admitted.get(token)
         if remembered is not None:
+            if remembered in _AUTO_TERMINAL_MARKERS:
+                # This token already reached a terminal outcome: the marker answers the
+                # re-delivery, so no provider request and no render can follow it.
+                return terminal_answer(remembered)
             still_current = (
                 record is not None
                 and str(record.identity) == str(remembered)
@@ -5972,21 +6023,12 @@ def _resolve_enhancement_execution(
                     message=f"Prompt enhancement applied: {len(applied)} prompt(s).",
                     request_id=request_identity,
                 )
-            # The remembered proposal is no longer current: release the token and keep the
-            # previous proposal instead of spending a second request.
-            admitted.pop(token, None)
-            return {
-                "kind": "stale",
-                "payload": _enhancement_payload(
-                    mode=resolved_mode,
-                    status="stale",
-                    clips=clips,
-                    message=(
-                        "The Automatic run's proposal is no longer current. Run again."
-                    ),
-                    request_id=request_identity,
-                ),
-            }
+            # The remembered proposal is no longer current: this token was superseded.  Keep
+            # the previous proposal and retain a terminal marker for the token (rather than
+            # releasing it), so every later delivery is answered from the marker instead of
+            # spending a second request.
+            admitted[token] = _AUTO_TERMINAL_SUPERSEDED
+            return terminal_answer(_AUTO_TERMINAL_SUPERSEDED)
 
         admitted[token] = ""
         while len(admitted) > _AUTO_ADMITTED_MAX_TOKENS:
@@ -5995,7 +6037,7 @@ def _resolve_enhancement_execution(
             try:
                 entries = request_entries(eligible)
             except (pe.ProviderError, pe.ValidationError) as exc:
-                admitted.pop(token, None)
+                admitted[token] = _AUTO_TERMINAL_FAILED
                 return provider_failure(exc)
             proposal = pe.build_proposal(
                 base_fingerprint=base, entries=entries, components=components
@@ -6004,7 +6046,7 @@ def _resolve_enhancement_execution(
             try:
                 proposal = publish(proposal, expected_identity, "full", entries)
             except pe.EnhancementError:
-                admitted.pop(token, None)
+                admitted[token] = _AUTO_TERMINAL_FAILED
                 raise
         elif record is not None and pe.covered_clip_ids(record):
             # Every eligible clip is gone, so this admitted run has nothing to request - and a

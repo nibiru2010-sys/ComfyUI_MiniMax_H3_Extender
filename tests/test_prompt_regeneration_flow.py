@@ -5,7 +5,9 @@ credential or record read, the prompt-side refine + continue refusal), the reque
 published in every payload, the prompt-only Manual transaction (prepare, regenerate one,
 regenerate all) with compare-and-swap publication and no renderer reachable, the Automatic
 admitted-run identity (one fresh full request per distinct token, duplicate delivery and
-reconnect silence, the token-less refusal, provider failure without render), the action-mode
+reconnect silence, the token-less refusal, provider failure without render, and the terminal
+replay that answers a superseded or failed token from its retained marker with zero calls and
+no render), the action-mode
 lazy skip set and its positive control, the ordinary Review-first Queue resolution, and the
 no-write-back property of a prompt-only pass.
 
@@ -183,6 +185,9 @@ EXTRACTED_ASSIGNMENTS = (
     "_AUTO_ADMITTED",
     "_AUTO_ADMITTED_MAX_OWNERS",
     "_AUTO_ADMITTED_MAX_TOKENS",
+    "_AUTO_TERMINAL_FAILED",
+    "_AUTO_TERMINAL_SUPERSEDED",
+    "_AUTO_TERMINAL_MARKERS",
 )
 
 
@@ -1675,13 +1680,21 @@ def test_automatic_failure_never_renders(tmp_path, failure, prompt_for):
     assert len(result["result"]) == RETURN_TYPES_LENGTH
     assert all(isinstance(item, FakeExecutionBlocker) for item in result["result"])
 
-    # The failed token is not remembered: a later valid delivery with it requests again.
+    # Advisory finding 2: the failed token keeps a terminal marker, so a later delivery of it
+    # is answered from the marker.  The superseded assertion here ("the failed token is not
+    # remembered, so a re-delivery requests again") encoded the double-spend itself and is
+    # replaced by the stronger zero-call oracle, not weakened.
     scene.transport.on_call = None
     scene.transport.prompt_for = lambda clip_id: f"Recovered prompt for {clip_id}."
-    recovered = scene.call(mode="automatic", approval=auto_carrier(token))
-    assert len(scene.transport.calls) == calls_before + 2
-    assert len(scene.renderer.calls) == 1
-    assert scene.state(recovered)["enhancement_status"] == "done"
+    replay = scene.call(mode="automatic", approval=auto_carrier(token))
+    assert len(scene.transport.calls) == calls_before + 1, (
+        "a failed admitted token must never become a second provider request"
+    )
+    assert scene.renderer.calls == [], "the failed run still renders nothing"
+    replay_state = scene.state(replay)
+    assert replay_state["enhancement_status"] == "error"
+    assert replay_state["enhancement_request_id"] == token
+    assert scene.record_bytes() == before, "the previous proposal is kept"
 
 
 # --------------------------------------------------------------------------------------
@@ -1700,6 +1713,143 @@ def test_a_reconnect_re_delivery_never_re_requests(tmp_path):
         assert len(scene.transport.calls) == 1
         assert scene.state(replay)["enhancement_identity"] == state["enhancement_identity"]
         assert scene.state(replay)["enhancement_entries"] == state["enhancement_entries"]
+
+
+# --------------------------------------------------------------------------------------
+# scenario 12b: a token admitted and then superseded or failed keeps a terminal marker
+#
+# Advisory finding 2: a later delivery of a terminal token, when the host cache does not
+# serve it, must never become a second paid provider request.  Answering from the marker is
+# worth zero transport calls and zero renders; only a genuinely new token is admitted.
+# --------------------------------------------------------------------------------------
+def test_a_superseded_automatic_token_is_answered_from_its_marker(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
+
+    scene.transport.prompt_for = lambda clip_id: f"Token A prompt for {clip_id}."
+    first = scene.call(mode="automatic", approval=auto_carrier("token-a"))
+    assert len(scene.transport.calls) == 1
+    assert len(scene.renderer.calls) == 1
+    identity_a = scene.state(first)["enhancement_identity"]
+
+    # Token B supersedes A: a fresh admitted run publishes a new proposal and renders.
+    scene.transport.prompt_for = lambda clip_id: f"Token B prompt for {clip_id}."
+    second = scene.call(mode="automatic", approval=auto_carrier("token-b"))
+    assert len(scene.transport.calls) == 2
+    assert len(scene.renderer.calls) == 2
+    identity_b = scene.state(second)["enhancement_identity"]
+    assert identity_b != identity_a
+    superseded_record = scene.record_bytes()
+
+    # A is now a terminal (superseded) token.  Two deliveries of it are answered from the
+    # marker: no transport call, no render, and the newer proposal (B's) stays stored.
+    for _ in range(2):
+        replay = scene.call(mode="automatic", approval=auto_carrier("token-a"))
+        assert len(scene.transport.calls) == 2, (
+            "a superseded admitted token must never become a second provider request"
+        )
+        assert len(scene.renderer.calls) == 2, (
+            "a superseded token must never render stale text"
+        )
+        state = scene.state(replay)
+        assert state["enhancement_status"] == "stale"
+        assert state["enhancement_request_id"] == "token-a"
+        assert state["enhancement_entries"] == []
+        assert state["enhancement_identity"] == ""
+        assert scene.record_bytes() == superseded_record, "the previous proposal is kept"
+
+    # A genuinely new token after those is admitted normally: exactly one call, one render.
+    scene.transport.prompt_for = lambda clip_id: f"Token C prompt for {clip_id}."
+    third = scene.call(mode="automatic", approval=auto_carrier("token-c"))
+    assert len(scene.transport.calls) == 3, "a genuinely new token is admitted normally"
+    assert scene.transport.calls[2]["ids"] == ["clip1", "clip2"]
+    assert len(scene.renderer.calls) == 3
+    state = scene.state(third)
+    assert state["enhancement_status"] == "done"
+    assert state["enhancement_request_id"] == "token-c"
+    assert state["enhancement_identity"] != identity_b
+    assert scene.renderer.calls[2][1]["applied_prompts"] == {
+        "clip1": "Token C prompt for clip1.",
+        "clip2": "Token C prompt for clip2.",
+    }
+
+
+def test_a_failed_automatic_token_is_answered_from_its_marker(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1")], refs=("alpha",))
+    prepare_record(scene, "nonce-first")
+    before = scene.record_bytes()
+    calls_before = len(scene.transport.calls)
+
+    scene.transport.failure = (500, b'{"error": "synthetic upstream failure"}')
+    failed = scene.call(mode="automatic", approval=auto_carrier("token-failed"))
+    assert len(scene.transport.calls) == calls_before + 1
+    failed_state = scene.state(failed)
+    assert failed_state["enhancement_status"] == "error"
+    assert failed_state["enhancement_request_id"] == "token-failed"
+    assert scene.renderer.calls == []
+    assert scene.record_bytes() == before
+
+    # The failed token keeps a terminal marker: every re-delivery is free and renders nothing.
+    scene.transport.prompt_for = lambda clip_id: f"Recovered prompt for {clip_id}."
+    for _ in range(2):
+        replay = scene.call(mode="automatic", approval=auto_carrier("token-failed"))
+        assert len(scene.transport.calls) == calls_before + 1, (
+            "a failed admitted token must never become a second provider request"
+        )
+        assert scene.renderer.calls == [], "a failed token must never render"
+        state = scene.state(replay)
+        assert state["enhancement_status"] == "error"
+        assert state["enhancement_request_id"] == "token-failed"
+        assert state["enhancement_entries"] == []
+        assert scene.record_bytes() == before, "the previous proposal is kept"
+
+    # A genuinely new token after the terminal one is admitted normally.
+    fresh = scene.call(mode="automatic", approval=auto_carrier("token-after-failure"))
+    assert len(scene.transport.calls) == calls_before + 2
+    assert len(scene.renderer.calls) == 1
+    assert scene.state(fresh)["enhancement_status"] == "done"
+
+
+def test_terminal_markers_share_the_bounded_admission_ledger(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1")], refs=("alpha",))
+    owner_ledger = NS["_AUTO_ADMITTED"].setdefault(str(OWNER), {})
+    owner_ledger.clear()  # this test owns the process-lifetime bookkeeping for OWNER
+    max_tokens = NS["_AUTO_ADMITTED_MAX_TOKENS"]
+    assert max_tokens >= 2
+
+    tokens = [f"terminal-token-{index}" for index in range(max_tokens + 1)]
+    for token in tokens:
+        scene.transport.failure = (500, b'{"error": "synthetic upstream failure"}')
+        scene.call(mode="automatic", approval=auto_carrier(token))
+
+    # Terminal markers are evicted by the same 8-per-owner accounting: no unbounded ledger.
+    assert len(owner_ledger) <= max_tokens
+    assert tokens[-1] in owner_ledger
+    assert tokens[0] not in owner_ledger, "the oldest terminal marker is evicted"
+
+    # The retained terminal token answers a re-delivery with zero calls and no render.
+    calls = len(scene.transport.calls)
+    scene.transport.prompt_for = lambda clip_id: f"After the bound: {clip_id}."
+    replay = scene.call(mode="automatic", approval=auto_carrier(tokens[-1]))
+    assert len(scene.transport.calls) == calls
+    assert scene.renderer.calls == []
+    assert scene.state(replay)["enhancement_status"] == "error"
+
+    # The evicted token is outside the supported window: it is admitted again, normally.
+    scene.call(mode="automatic", approval=auto_carrier(tokens[0]))
+    assert len(scene.transport.calls) == calls + 1
+
+
+def test_the_owner_bound_still_caps_the_admission_ledger():
+    admitted = NS["_auto_admitted"]
+    ledger = NS["_AUTO_ADMITTED"]
+    max_owners = NS["_AUTO_ADMITTED_MAX_OWNERS"]
+
+    for index in range(max_owners + 2):
+        admitted(f"owner-bound-{index}")
+
+    assert len(ledger) <= max_owners, "the owner bound must still cap the ledger"
+    assert "owner-bound-0" not in ledger, "the oldest owner is still evicted"
+    assert f"owner-bound-{max_owners + 1}" in ledger
 
 
 # --------------------------------------------------------------------------------------

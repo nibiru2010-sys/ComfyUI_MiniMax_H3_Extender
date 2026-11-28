@@ -188,16 +188,22 @@ async function fixture(options = {}) {
             extension = value;
         },
         graph: null,
-        graphToPrompt() {
-            // The host's own serializer: a fresh API copy every call.
+        // The pinned frontend 1.59.6 serializer is `async graphToPrompt()`, and it reads the
+        // live native widget values at the moment the host drains them. The stub keeps that
+        // exact shape so a synchronous read of the returned Promise fails here as it does in
+        // a real browser.
+        async graphToPrompt() {
+            const widgetValue = (name) => String(
+                (currentNode?.widgets || []).find((entry) => entry.name === name)?.value ?? "",
+            );
             return {
                 workflow: { nodes: [], links: [] },
                 output: {
                     7: {
                         class_type: "MiniMaxH3Extender",
                         inputs: {
-                            clips_json: String(currentNode?.widgets?.[0]?.value || "{}"),
-                            enhancement_approval: "",
+                            clips_json: widgetValue("clips_json") || "{}",
+                            enhancement_approval: widgetValue("enhancement_approval"),
                         },
                     },
                 },
@@ -461,9 +467,10 @@ async function fixture(options = {}) {
         emit(type, detail) {
             for (const handler of listeners[type] || []) handler({ type, detail });
         },
-        // ComfyUI's own Queue: records the approval carrier value and the serialized
-        // payload before afterQueued prepares the next submission.
+        // ComfyUI's own Queue: drains beforeQueued, records the serialized approval carrier
+        // and clips payload, then drains afterQueued — the host's exact order.
         queue() {
+            jsonWidget.beforeQueued?.({ isPartialExecution: false });
             const approval = widget("enhancement_approval").value;
             const submitted = JSON.parse(jsonWidget.value);
             jsonWidget.afterQueued({ isPartialExecution: false });
@@ -909,12 +916,15 @@ test("the action family is enable-gated by proposal completeness, mode and in-fl
     assert.equal(perClip().disabled, false);
     assert.equal(f.byNav(APPROVE).disabled, false);
 
-    // Approve is Review-first only, but Prepare and Regenerate stay useful in Automatic.
+    // Automatic offers no Manual action: the next Run would ignore the prepared prompts and
+    // the click would spend a prompt-only request for nothing.
     const select = f.byNav(MODE);
     select.value = "automatic";
     select.dispatch("change");
     assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.equal(f.byNav(PREPARE).disabled, false);
+    assert.equal(f.byNav(PREPARE).disabled, true, "Prepare is Review-first only");
+    assert.equal(f.byNav(REGENERATE_ALL).disabled, true, "Regenerate all is Review-first only");
+    assert.equal(perClip().disabled, true, "the per-clip Regenerate is Review-first only");
 
     // A refresh in flight owns the node: every control of that node is disabled.
     select.value = "review_first";
@@ -1209,21 +1219,29 @@ test("the bulk override rolls a fresh seed per admitted render and Off restores 
     assert.equal(f.runtime().bulkRandomizeSeeds, true);
     assert.equal(f.widget("bulk_randomize_seeds").value, true);
 
-    // Two admitted renders sample two different seeds for the fixed clip, and its own
-    // policy is untouched.
+    // Every admitted render — the first one after the override is switched on included —
+    // serializes a fresh seed for each non-validated clip, whatever its per-clip policy.
     const first = f.queue();
-    const second = f.queue();
-    assert.equal(first.clips[0].seed, 30, "the first admitted render samples the stored seed");
-    assert.equal(second.clips[0].seed, 1000, "the next admitted render samples a fresh roll");
-    assert.notEqual(first.clips[0].seed, second.clips[0].seed);
+    assert.equal(first.clips[0].seed, 1000, "the first admitted render samples a fresh roll");
+    assert.equal(first.clips[1].seed, 1001);
+    assert.notEqual(first.clips[0].seed, 30, "the stored fixed seed is not submitted");
     assert.equal(f.state().clips[0].seed_mode, "fixed", "the per-clip policy is never modified");
     assert.equal(f.state().clips[1].seed_mode, "increment");
     assert.equal(f.state().clips[2].validated, true);
     assert.equal(f.state().clips[2].seed, 40, "a validated clip is never touched");
     assert.equal(f.state().mode_clips.fl2va[0].seed, inactiveBefore, "the inactive timeline is never touched");
-    // The completion keeps the prepared seed for every sampled clip only.
-    f.complete(first);
-    assert.equal(f.state().clips[0].seed, 1002);
+
+    // A blocked (prepare/stale/error) payload restores exactly what the roll changed: a pass
+    // that rendered nothing burns no seed.
+    f.complete({ enhancement_status: "ready", clips_json: JSON.stringify(first.payload) });
+    assert.equal(f.state().clips[0].seed, 30);
+    assert.equal(f.state().clips[1].seed, 10);
+
+    // The next admitted render samples its own fresh roll.
+    const second = f.queue();
+    assert.equal(second.clips[0].seed, 1002);
+    assert.equal(second.clips[1].seed, 1003);
+    assert.notEqual(first.clips[0].seed, second.clips[0].seed);
 
     // Off restores the per-clip policy and leaves the most recently displayed seed.
     const toggle = f.byNav(BULK_SEEDS);
@@ -1240,7 +1258,7 @@ test("the bulk override rolls a fresh seed per admitted render and Off restores 
 
     // A newly created clip of the active timeline receives a fresh seed when created.
     let current = f.state().clips.length;
-    const expected = 1003;
+    const expected = 4242;
     f.run(`randomSeed = () => ${expected}`);
     const add = f.findIn(f.runtime().toolbar, (element) => element.tagName === "BUTTON" && element.textContent === "+ Add Clip");
     add.dispatch("click");
@@ -1367,6 +1385,165 @@ test("an approval and a prompt-only action never advance a peer's seed", async (
     // A prompt-only action never reaches the queue hooks at all.
     await f.submit("regenerate", "a");
     assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21, 31]);
+});
+
+// ---------------------------------------------------------------- fresh-epoch admission
+
+// The first render after the bulk override is switched on must submit a fresh seed. Selecting
+// a seed only at queue completion left the very first deliberate render on the fixed card
+// seed, so the override looked stored but changed nothing until the second render.
+test("a newly enabled bulk override submits a fresh seed on the first deliberate Automatic render", async () => {
+    const f = await fixture({
+        clips: [clip("fixed", 30, "fixed"), clip("peer", 20, "increment", true)],
+        enhancementMode: "automatic",
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    f.stubRender();
+    f.run("var h3FreshRoll = 5000; randomSeed = () => h3FreshRoll++");
+
+    const first = f.queue();
+    // The serialized input — the value the real sampler consumes — carries the fresh seed,
+    // not the fixed 30 the card stored before the override was enabled.
+    assert.equal(first.clips[0].seed, 5000, "the serialized seed is the fresh epoch seed");
+    assert.notEqual(first.clips[0].seed, 30);
+    assert.equal(first.clips[0].seed_mode, "fixed", "the per-clip policy is untouched");
+    assert.equal(first.clips[1].seed, 20, "a validated clip keeps its seed");
+
+    // The completion confirms the sampled seed, and the persisted descriptor agrees with
+    // both the serialized input and the value the sampler consumed.
+    f.complete({
+        clips_json: JSON.stringify(first.payload),
+        generated: [1],
+        validated_clip_ids: ["peer"],
+    });
+    const descriptor = f.state().clips.find((entry) => entry.id === "fixed");
+    assert.equal(descriptor.seed, 5000, "the persisted descriptor records the sampled seed");
+    assert.equal(descriptor.seed, first.clips[0].seed,
+        "serialized seed == sampler seed == persisted descriptor seed");
+    assert.equal(f.jsonWidget.value.includes("\"seed\":30"), false,
+        "the stale fixed seed is nowhere in the persisted clips payload");
+
+    // The next deliberate render picks its own fresh seed before its own serialization.
+    const second = f.queue();
+    assert.equal(second.clips[0].seed, 5001);
+    assert.notEqual(second.clips[0].seed, first.clips[0].seed,
+        "two deliberate renders use two distinct effective seeds");
+});
+
+test("the first uncached Manual approval submits a fresh seed and a cached peer keeps its checkpoint", async () => {
+    const f = await fixture({
+        clips: [clip("peer", 10), clip("fresh", 20, "fixed")],
+        enhancementMode: "review_first",
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    f.stubRender();
+    f.run("var h3ApprovalRoll = 6000; randomSeed = () => h3ApprovalRoll++");
+    f.readyPayload();
+    // The peer already has a checkpoint; `fresh` has none, so its first approval is uncached.
+    f.run("node.__h3Extender.cachedClipIds = new Set(['peer'])");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+
+    const submitted = [];
+    f.app.queuePrompt = () => {
+        // The host drains beforeQueued immediately before graphToPrompt.
+        f.jsonWidget.beforeQueued({ isPartialExecution: false });
+        submitted.push({
+            approval: f.widget("enhancement_approval").value,
+            state: JSON.parse(f.jsonWidget.value),
+        });
+        return Promise.resolve(true);
+    };
+    await f.approve();
+    // The host drains afterQueued after the POST resolved.
+    f.jsonWidget.afterQueued({ isPartialExecution: false });
+
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].approval, IDENTITY, "the approval carrier travels in this submission");
+    const byId = Object.fromEntries(submitted[0].state.clips.map((entry) => [entry.id, entry.seed]));
+    assert.equal(byId.fresh, 6000, "the uncached approved clip submits a fresh seed");
+    assert.notEqual(byId.fresh, 20);
+    assert.equal(byId.peer, 10, "the cached peer keeps the seed its checkpoint recorded");
+
+    // The sampled clip keeps its fresh seed; the reused peer keeps its checkpoint seed.
+    f.complete({
+        clips_json: JSON.stringify(submitted[0].state),
+        generated: [2],
+        cached_clip_ids: ["peer"],
+    });
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10, 6000]);
+});
+
+test("two outstanding renders keep distinct seeds and an earlier terminal result cannot rewind the newer admission", async () => {
+    const f = await fixture({
+        clips: [clip("fixed", 30, "fixed")],
+        enhancementMode: "automatic",
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    f.stubRender();
+    f.attachGraph();
+    f.run("var h3QueuedRoll = 7000; randomSeed = () => h3QueuedRoll++");
+
+    const first = f.queue();
+    const second = f.queue();
+    assert.deepEqual([first.clips[0].seed, second.clips[0].seed], [7000, 7001],
+        "two outstanding deliberate queues use distinct effective seeds");
+    assert.equal(f.state().clips[0].seed, 7001, "the newer admission owns the displayed seed");
+
+    // The earlier submission settles as failed while the newer one is still outstanding:
+    // its rollback applies only to its own roll and must not rewind the newer admission.
+    f.emit("execution_error", {
+        node_id: 7,
+        prompt_id: "prompt-earlier",
+        exception_message: "synthetic earlier failure",
+    });
+    assert.equal(f.state().clips[0].seed, 7001, "the later admission survives the earlier failure");
+
+    // The later completion confirms the seed it actually sampled.
+    f.complete({ clips_json: JSON.stringify(second.payload), generated: [1] });
+    assert.equal(f.state().clips[0].seed, 7001);
+});
+
+test("a genuine resume keeps its seed under the bulk override", async () => {
+    const f = await fixture({
+        clips: [clip("fixed", 30, "fixed")],
+        enhancementMode: "automatic",
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    f.stubRender();
+    f.run("var h3ResumeRoll = 8000; randomSeed = () => h3ResumeRoll++");
+    f.run("node.__h3Extender.checkpointActive = true");
+
+    const resumed = f.queue();
+    assert.equal(resumed.clips[0].seed, 30, "a resumed run reuses the checkpoint's seed");
+    assert.equal(f.state().clips[0].seed, 30);
+
+    // A fresh epoch that a Full-Batch interrupt stops keeps the seed the completed clip
+    // actually rendered with, so the resume reuses that checkpoint instead of re-rendering.
+    const stopped = await fixture({
+        clips: [clip("fixed", 30, "fixed")],
+        enhancementMode: "automatic",
+        motionContext: false,
+        bulkSeeds: true,
+    });
+    stopped.stubRender();
+    stopped.run("var h3InterruptRoll = 9000; randomSeed = () => h3InterruptRoll++");
+    const first = stopped.queue();
+    assert.equal(first.clips[0].seed, 9000, "the fresh epoch roll is what gets rendered");
+    stopped.complete({
+        clips_json: JSON.stringify(first.payload),
+        generated: [1],
+        checkpoint_interrupted: true,
+    });
+    assert.equal(stopped.state().clips[0].seed, 9000,
+        "the completed clip keeps the seed it rendered with");
+    const afterInterrupt = stopped.queue();
+    assert.equal(afterInterrupt.clips[0].seed, 9000,
+        "the resume submission reuses the rendered seed");
+    assert.equal(stopped.state().clips[0].seed_mode, "fixed", "the policy is still untouched");
 });
 
 // ---------------------------------------------------------------- layout
