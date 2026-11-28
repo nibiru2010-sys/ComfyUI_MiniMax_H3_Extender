@@ -13,6 +13,8 @@
 
 Give the pack a prompt-only execution target the host actually admits — a pack-private `OUTPUT_NODE` sink that exists only in a submitted API prompt — make the eleven render-only Extender inputs requestable on demand so a prompt-only pass can leave them unresolved, and append one bulk-seed policy widget without moving any existing socket or widget position. A normal Queue must resolve exactly what it resolves today.
 
+This step proves the **pack-side** half of that seam (node contract, registration, the API-copy shape the client writes, the lazy hook's request set). The host's own admission, exclusion, `ui`-delivery and cache behaviour is **not** modelled here: it is asserted on the installed host by step 09's versioned composition record, which is the owner of AC1's host-composition case (R1-B4).
+
 ## Implementation Details
 
 ### File: h3_prompt_sink.py (create)
@@ -42,13 +44,19 @@ Pack-internal node module, sibling of the existing pack modules (`node.py`, `pro
    - This is the classification set from `reports/input-classification.md:26-31` and `:41`; it is the same eleven names AC8 enumerates.
 
 2. **Append the bulk-seed policy widget.** New optional entry `bulk_randomize_seeds`: `BOOLEAN`, `default False`, tooltip stating that it is a workflow-scoped override for the next actual render only, is never a proposal input and never enters the proposal identity. It is the **last** entry of `optional`, immediately after `enhancement_approval` (`extender.py:6232-6238`), so `widgets_values` grows by one trailing position and no legacy position moves (append-only precedent: `extender.py:6190-6192`, `CHANGES.md:29`; carrier keeps its own existing position per the approved spec).
+   - The value is serialized in `widgets_values`, which is what makes the toggle survive a workflow reload (step 06 binds the control; step 07 carries the value in both example graphs).
 
 3. **`check_lazy_status`** (`extender.py:6260-6284`) — rewrite with an explicit parameter for every lazy input (existing `model`/`fl2va_model` defaults keep the `_LAZY_UNCONNECTED` sentinel from `extender.py:155`). Required behaviour, per input:
    - `model` / `fl2va_model`: unchanged — request the mode-selected one when its value is `None`, request nothing when it is `_LAZY_UNCONNECTED` or a resolved value.
    - each of the eleven: request the name **only** when its value is `None`. That is the host's linked-but-unresolved signal: `get_input_data` calls `mark_missing()`, which sets `input_data_all[x] = (None,)` and records the key as missing (`D:\Comfyui-new-1\ComfyUI\execution.py:176-195`). Never request a name whose value is the `_LAZY_UNCONNECTED` sentinel: such a key is absent from the submitted prompt, and the host raises `NodeInputError` ("there is no input to that node at all") when a requested name is not a link in the submitted node (`D:\Comfyui-new-1\ComfyUI\comfy_execution\graph.py:135-141`).
    - This makes a normal Queue resolve every one of the eleven exactly as today's non-lazy resolution would (`reports/input-classification.md:41`): adding the flags alone skips nothing.
    - **Action-mode skipping is deliberately not in this step.** Requesting none of the eleven for a prompt-only pass needs the carrier grammar (step 02) and lands in step 03; until then no client writes an action envelope, so no run can observe the difference.
+
 4. Keep `extend()`'s signature (`extender.py:6934-6970`) free of the bulk-seed parameter in this step: it is added together with the renderer plumbing in step 04 (the AST render-input pin in `tests/test_prompt_enhancement_flow.py` couples the extender mapping and `ref2va_independent.run`'s signature, so the two must change in one step).
+
+### File: tests/test_h3_prompt_composition.py (create)
+
+Module loading: AST-plus-namespace loading as used by `tests/test_prompt_enhancement_flow.py` (`build_namespace()` at `:293-375`, `module_tree()` at `:219`) and `tests/test_prompt_enhancement_render.py` (`host_namespace()` at `:973`, `load_seam()` at `:114`), so the pack modules are exercised without importing `comfy`.
 
 ### File: tests/test_prompt_enhancement_flow.py (modify — mechanical pin amendment only)
 
@@ -56,6 +64,7 @@ This step owns **one** mechanical amendment in this module; everything else in i
 
 - `test_input_types_socket_order_pin` (`tests/test_prompt_enhancement_flow.py:1761-1813`): the module constant `NEW_INPUT_ORDER` (compared at `:1795`) gains `bulk_randomize_seeds` as its last member, plus one assertion that the new entry is a `BOOLEAN` with `default False`. `PINNED_REQUIRED_ORDER` and `PINNED_OPTIONAL_ORDER` must stay untouched — they are the compatibility assertion that no legacy position moved.
 - The render-input pin (`:1612-1756`) must stay green **unmodified** in this step: `render_inputs` is not changed here.
+- Step 03 owns a second amendment (the superseded Automatic-reuse assertion) and step 04 a third (the render-input key); the two later steps are serialized after this one, so the file has one owner per wave.
 
 ## Files to Create/Modify
 
@@ -71,13 +80,11 @@ This step owns **one** mechanical amendment in this module; everything else in i
 
 Test type: `unit`; speed `fast`; determinism `deterministic`; no markers. Python, `--confcutdir tests` (see `pytest.ini`). No ComfyUI server, no provider, no GPU, no H3 weights, no user media.
 
-The new module follows the AST-plus-namespace loading pattern already used by `tests/test_prompt_enhancement_flow.py` (`build_namespace()` at `:293-375`, `module_tree()` at `:219`) and `tests/test_prompt_enhancement_render.py` (`host_namespace()` at `:973`, `load_seam()` at `:114`) so the pack modules can be exercised without importing `comfy`.
-
 ### Test Scenarios
 
 1. **Sink contract.** The sink class declares `OUTPUT_NODE is True`, `DEV_ONLY is True`, empty `RETURN_TYPES`/`RETURN_NAMES`, `FUNCTION == "consume"`, and exactly one required input `state` that is a `STRING` with `forceInput` true and with no widget-producing shape (no combo, no default). `consume()` returns an empty result and touches no file, no environment and no module state.
 2. **Registration.** `__init__`'s exported `NODE_CLASS_MAPPINGS` contains `MiniMaxH3PromptSink`, `NODE_DISPLAY_NAME_MAPPINGS` contains a display name for it, and `WEB_DIRECTORY == "./web"`; the pre-existing mapping keys are all still present (no key removed or renamed).
-3. **Host-composition fixture in the probe's shape.** An in-process fixture models the host rules recorded in `reports/host-probe.md` steps A–H: (a) a submission whose `partial_execution_targets` names only the sink admits the sink and its dependency ancestors and runs no other output node; (b) a target that is not an `OUTPUT_NODE` is rejected with `prompt_no_outputs`; (c) an unrelated output node and an output node downstream of the consumer do not execute; (d) a `ui` payload returned by the non-output consumer still arrives in the run outputs; (e) **positive control in the same run** — a non-lazy prompt dependency (the probe's `PSource`, string link) and a content dependency standing in for the reference/ref-pack wiring both execute, while the lazy render-only dependency does not, exactly as probe steps B/D showed. The sink used in the fixture is the **real** `MiniMaxH3PromptSink` class, and the fixture asserts the real Extender class has `OUTPUT_NODE is False` (`extender.py:6258`), i.e. it cannot be its own target. The Extender's real `ui` payload shape and the real action-mode skip set are asserted in step 03's flow module; this fixture proves the admission/delivery/positive-control composition in the recorded probe's shape.
+3. **Pack-side composition shape (not a host model).** The fixture builds the **client-shaped API copy** the frontend will submit — the real Extender node entry plus exactly one `MiniMaxH3PromptSink` entry whose single `state` input is a link to the Extender's output index 3, and a `partial_execution_targets` list naming only that sink id — and asserts the pack-side facts that copy depends on: the sink class is the real `MiniMaxH3PromptSink`, it declares `OUTPUT_NODE is True`, the Extender declares `OUTPUT_NODE is False` (`extender.py:6258`) and is therefore never a legal target, output index 3 is the `status` STRING (`extender.py:6247-6255`), and the sink exposes no serializable input value. It does **not** assert host admission, `prompt_no_outputs`, output exclusion, `ui` delivery or cache hits: those are asserted against the installed host by step 09's composition record (AC1), because a fixture that models those rules proves only its own model (R1-B4).
 4. **Non-action resolution of the eleven (AC8 half).** For Ref2VA and for FL2VA separately, `check_lazy_status` with no action carrier and with every one of the eleven arriving as `None` requests exactly those eleven names (plus the mode-selected model name when it is `None`), and with every one arriving as `_LAZY_UNCONNECTED` requests none of them. A resolved value requests nothing. Assert the requested name set is exactly the classification set of `reports/input-classification.md` minus `model`/`fl2va_model`.
 5. **Widget order.** `INPUT_TYPES()` required and optional key order equals the pre-change order plus exactly one trailing `bulk_randomize_seeds`; the eleven inputs gained `lazy` and nothing else changed in their declarations.
 
@@ -97,7 +104,7 @@ python -m pytest tests -m "veryslow and not quarantine" -q
 
 group: h3-prompt-host-composition
 action: create
-contracts: AC1 (host-composition case), AC8 (non-action resolution half)
+contracts: AC1 (pack-side half: sink contract, registration, the API-copy target shape), AC8 (non-action resolution half)
 files: tests/test_h3_prompt_composition.py
 
 group: ca01-flow-node-surface-pin
@@ -106,8 +113,8 @@ contracts: AC8 (widget-order compatibility)
 files: tests/test_prompt_enhancement_flow.py
 
 unit: py-h3-prompt-host-composition
-covers: h3_prompt_sink.py (sink node contract and registration), extender.py INPUT_TYPES eleven lazy flags plus the appended bulk-seed widget, check_lazy_status non-action request-all and sentinel safety
-consumers: the Extender node's normal Queue path in Ref2VA and FL2VA, the pack's node registration surface, the prompt-only submission path added in steps 03/05
+covers: h3_prompt_sink.py (sink node contract and registration), extender.py INPUT_TYPES eleven lazy flags plus the appended bulk-seed widget, check_lazy_status non-action request-all and sentinel safety, the client-shaped API-copy target shape
+consumers: the Extender node's normal Queue path in Ref2VA and FL2VA, the pack's node registration surface, the prompt-only submission path added in steps 03/05, the installed-host composition record of step 09
 build-units: tests/test_h3_prompt_composition.py
 
 unit: py-ca01-flow-node-surface
@@ -120,7 +127,7 @@ build-units: tests/test_prompt_enhancement_flow.py
 ## Acceptance Criteria
 
 1. A pack-private sink class exists and is registered: `OUTPUT_NODE is True`, `DEV_ONLY is True`, one socket-only consumer input, no outputs, no side effect.
-2. In the probe-shaped fixture the sink is admitted as the sole target, an `OUTPUT_NODE`-false target is rejected, unrelated and downstream outputs do not run, and a non-output `ui` payload is delivered; the Extender itself is not an output node.
+2. The pack-side composition fixture proves the client-shaped target: the real sink is the only `partial_execution_targets` entry, it links the Extender's `status` output (index 3), the Extender itself is not an output node, and the sink carries no serializable input value. Host admission, target rejection, output exclusion, `ui` delivery and the cache-hit fact are proven by step 09's installed-host record, not modelled here.
 3. With no action carrier, `check_lazy_status` requests each of the eleven newly-lazy inputs when it is `None` and never when it is absent, so a normal Queue resolves all eleven exactly as today (Ref2VA and FL2VA both asserted).
 4. Every pre-existing required/optional input keeps its position and declaration; exactly one new trailing widget exists and it loads with `False` in a legacy graph that omits it.
 5. The whole Python suite is green with zero failures and zero collection errors, and the JavaScript suite is untouched and green.
@@ -131,7 +138,7 @@ P-spec-02, P-spec-09, P-spec-10, P-spec-12.
 
 ## Boundary declaration
 
-Durable/stateful boundary: the pack's node-registration surface (`__init__.py` mappings) and the node's declared input schema, which legacy saved workflows bind positionally. The sink opens no file, no cache entry and no network path; no runtime state is persisted by this step.
+Durable/stateful boundary: the pack's node-registration surface (`__init__.py` mappings), the node's declared input schema, which legacy saved workflows bind positionally, and the appended `bulk_randomize_seeds` value that a saved workflow now serializes. The sink opens no file, no cache entry and no network path; no runtime state is persisted by this step.
 
 ## Test Lifecycle Declaration
 
@@ -140,11 +147,11 @@ Durable/stateful boundary: the pack's node-registration surface (`__init__.py` m
 | Retires | none |
 | Amends | `tests/test_prompt_enhancement_flow.py::test_input_types_socket_order_pin` — mechanical: the `NEW_INPUT_ORDER` constant gains one trailing member and one type/default assertion; the pinned legacy orders and the semantic intent (no legacy position moved) stay valid |
 | Replaces | none |
-| Preserves | `tests/test_prompt_enhancement_flow.py::test_extend_call_site_and_render_input_pin` (render-input mapping untouched in this step), every other Python test module, and all six existing `tests/*.test.mjs` suites; the render behaviour of a normal Queue is preserved byte-for-byte |
-| Adds | `tests/test_h3_prompt_composition.py` — sink contract and registration; probe-shaped admission fixture (sole target, non-output rejection, unrelated/downstream exclusion, non-output `ui` delivery); non-action request-all and sentinel-safety of `check_lazy_status` for Ref2VA and FL2VA; INPUT_TYPES order-preservation with one appended widget |
+| Preserves | `tests/test_prompt_enhancement_flow.py::test_extend_call_site_and_render_input_pin` (render-input mapping untouched in this step), every other Python test module, and all seven existing `tests/*.test.mjs` suites; the render behaviour of a normal Queue is preserved byte-for-byte |
+| Adds | `tests/test_h3_prompt_composition.py` — sink contract and registration; the client-shaped API-copy target shape and the pack-side facts it depends on (real sink class, Extender non-output, output-3 `status` link, no serializable sink input); non-action request-all and sentinel-safety of `check_lazy_status` for Ref2VA and FL2VA; INPUT_TYPES order-preservation with one appended widget |
 | Harness-change | none (the AST/namespace loading pattern is copied from existing fixtures, not extracted into shared helpers) |
 | Quarantine | none |
 
 ## Rollback
 
-User-visible surface: the node gains one hidden native boolean (`bulk_randomize_seeds`) and the eleven inputs become lazy. Reverting is a normal `git revert` of the step commit: no saved workflow stores the new widget, no cache format changes, and no existing graph depends on the sink. If the appended widget had to be withdrawn after release, a legacy graph that already stored its value still loads (the value becomes an ignored positional tail), so the revert is data-safe.
+User-visible surface: the node gains one native boolean (`bulk_randomize_seeds`) and the eleven inputs become lazy. The boolean is a **visible native widget row** from this step until step 06 hides and replaces it in wave 4; it is never "hidden" by this step. Reverting is a normal `git revert` of the step commit: no saved workflow stores the new widget, no cache format changes, and no existing graph depends on the sink. If the appended widget had to be withdrawn after release, a legacy graph that already stored its value still loads (the value becomes an ignored positional tail), so the revert is data-safe.

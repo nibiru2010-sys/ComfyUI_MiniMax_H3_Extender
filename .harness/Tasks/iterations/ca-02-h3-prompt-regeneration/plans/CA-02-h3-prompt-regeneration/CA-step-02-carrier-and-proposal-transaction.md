@@ -1,4 +1,4 @@
-# Step 02 — Carrier grammar and the storable proposal transaction
+# Step 02 — Carrier grammar, the storable proposal transaction and provider-truncation rejection
 
 ## Step metadata
 
@@ -11,13 +11,13 @@
 
 ## Objective
 
-Give the existing proposal module the two pure pieces the new transaction needs: a closed-set parser/validator for the one-shot `enhancement_approval` carrier envelope, and a publication path that stages an immutable proposal and only replaces the stored record when the record it was derived from is still the stored one — with one-clip replacement that leaves every other entry byte-identical.
+Give the existing proposal module the pure pieces the new transaction needs — a closed-set parser/validator for the one-shot `enhancement_approval` carrier envelope, a publication path that only replaces the stored record when the record it was derived from is still the stored one, one-clip replacement that leaves every other entry byte-identical — and the provider-response rule the spec requires: reject an explicit truncation or refusal instead of presenting it as full text.
 
 ## Implementation Details
 
 ### File: prompt_enhancement.py (modify)
 
-All of this is pure or store-local: no provider call, no transport, no environment read, no new dependency.
+Items 1–4 are pure or store-local: no provider call, no transport, no environment read, no new dependency. Item 5 touches the response parser only.
 
 1. **Carrier envelope grammar (closed set).** New module constants and one public function:
    - `CARRIER_KINDS = ("prepare", "regenerate", "auto")`; `MAX_CARRIER_CHARS` (a small bound, e.g. 4096); `MAX_CARRIER_TOKEN_CHARS` (e.g. 128); `MAX_CARRIER_SCOPE_CHARS` (e.g. 256); `SCOPE_ALL = "all"`.
@@ -49,7 +49,12 @@ All of this is pure or store-local: no provider call, no transport, no environme
    - a mismatch returns `False` **without writing anything** — no temp file, no ring rotation, no partial record; the caller re-resolves and may retry once, after which a second mismatch raises `EnhancementError("write", <bounded message>)`;
    - the stored record format is unchanged, so records written by the current code stay readable and recomputable (`:690-703`).
 
-No provider, transport, timeout, image-bound or validation-of-provider-output code changes in this step (`prompt_enhancement.py:751-1505` untouched).
+5. **Explicit provider truncation and refusal are rejected (R1-B3).** `_response_content` (`prompt_enhancement.py:1259-1287`) currently reads `choices[0].message.content` and never inspects `finish_reason` (P-spec-05; spec Render bullet "reject an explicit provider truncation completion rather than presenting it as full"; AC2 "explicitly truncated"). Change it to decide **before** any content extraction:
+   - a named closed set `TRUNCATING_FINISH_REASONS = ("length", "content_filter", "refusal")`; when `choices[0]["finish_reason"]` is a string whose lowercased/stripped value is in that set → raise `ValidationError("response", <bounded message naming the finish reason>)` derived through `_bounded_error_text`, and never return the body text;
+   - an explicit refusal field — `choices[0]["message"]["refusal"]` (or `choices[0]["refusal"]`) that is a non-empty string or `True` — raises `ValidationError("response", <bounded refusal message>)` even when content text is present, so a partial or refused body can never be validated as a complete set;
+   - an absent, `null` or unknown `finish_reason` (for example `"stop"`) keeps today's behaviour exactly: extract the content and parse as before. Absence is not truncation — a provider that omits the field must not be refused, which is the compatibility half of AC2;
+   - the rejection happens before `_first_json_object`/parsing, so a truncated-but-parseable JSON body is refused as truncated rather than accepted as full text; the raised error's message is bounded and never echoes the provider body;
+   - everything else in `prompt_enhancement.py:751-1505` stays unchanged (request building, entry validation, the provider adapter). The previous "this range is untouched" declaration is corrected here: `_response_content` is the only line range inside it that this step edits.
 
 ### File: tests/test_prompt_enhancement.py (modify)
 
@@ -68,12 +73,13 @@ Test type: `unit`; speed `fast`; determinism `deterministic`; no markers. Pure f
 
 ### Test Scenarios
 
-1. **Grammar acceptance.** Empty and whitespace-only → `{"kind": "empty"}`; a 64-hex digest → `{"kind": "approval", "identity": <same>}`; `{"kind":"auto","token":"t-1"}` → `auto` with that token; `{"kind":"prepare","scope":"all","nonce":"n-1"}` and `{"kind":"regenerate","scope":"clip_2","nonce":"n-2"}` → the typed action shapes with samescope/nonce.
+1. **Grammar acceptance.** Empty and whitespace-only → `{"kind": "empty"}`; a 64-hex digest → `{"kind": "approval", "identity": <same>}`; `{"kind":"auto","token":"t-1"}` → `auto` with that token; `{"kind":"prepare","scope":"all","nonce":"n-1"}` and `{"kind":"regenerate","scope":"clip_2","nonce":"n-2"}` → the typed action shapes carrying the same scope and nonce value.
 2. **Grammar refusal (closed set).** For each of: unknown `kind`; `auto` without `token`; `auto` with an extra member; blank/whitespace `token`; `prepare` without `nonce`; `regenerate` with a numeric `scope`; an over-long value; free text that is neither digest nor JSON; a JSON array — `ConfigurationError` is raised with category `carrier`, a bounded message that does not contain the offending value, and zero file writes and zero environment reads (monkeypatch the environment lookup to a mapping that raises on access, as `:1285` does for the pure surface).
 3. **One-clip replacement.** Replacing clip B leaves A/C entries byte-identical and in order, keeps `base_fingerprint`/`components`, and changes `identity`; the replacement round-trips through `write_proposal`/`read_proposal` and its recomputed identity still verifies; an unknown clip, an empty prompt and an over-bound prompt are refused with no write.
 4. **Compare-and-swap.** With a stored record R: publishing a proposal derived from R writes and the new record reads back; publishing with a stale `expected_identity` returns `False`, leaves R byte-identical on disk, leaves no `.tmp` residue and does not rotate the ring; `expected_identity=None` publishes only when no record exists; two consecutive stale attempts on the same base surface the bounded `EnhancementError`; a hostile/oversized proposal still fails without residue (existing behaviour at `:1125-1179` preserved).
 5. **Scope routing table.** For a current complete record: `prepare` → no request and `"write": "none"`; with one newly eligible clip → `supplement` requesting exactly it; after a base edit or with no record → `full` requesting every eligible id. `regenerate`/`"all"` → every eligible id in one request. `regenerate`/`<clip>` on a complete current record → exactly that id with `"replace"`. `regenerate`/`<clip>` with no current record, a stale record, or a validated/uncovered target → refused with zero requested ids.
-6. **No seed, no prompt text in identity.** The proposal identity never includes a clip seed (already asserted for the base fingerprint at `:285-299`) and the new functions add no seed member; replacing one entry does not alter any other entry's text.
+6. **Truncation and refusal are rejected before parsing (R1-B3).** A response whose `finish_reason` is `"length"` **and whose content is a complete, valid entries JSON object** raises `ValidationError` with category `response`, a bounded message naming the finish reason, and no entries produced (this is the "successor-grade" oracle: a weaker malformed-body test would pass even without the check). `"content_filter"` and `"refusal"` behave the same. A `message.refusal` set on an otherwise valid body raises the same way. A normal completion (`finish_reason: "stop"`), an absent `finish_reason`, and a missing `finish_reason` key are all parsed exactly as today. The error message never contains the provider body.
+7. **No seed, no prompt text in identity.** The proposal identity never includes a clip seed (already asserted for the base fingerprint at `:285-299`) and the new functions add no seed member; replacing one entry does not alter any other entry's text.
 
 ### Dependencies to Mock
 
@@ -91,11 +97,11 @@ python -m pytest tests -m "veryslow and not quarantine" -q
 
 group: prompt-enhancement-contract
 action: modify
-contracts: AC1 (one-clip and regenerate-all publication semantics), AC2 (no partial publish), AC3 (carrier refusal with zero calls)
+contracts: AC1 (one-clip and regenerate-all publication semantics), AC2 (no partial publish; explicit truncation/refusal rejected), AC3 (carrier refusal with zero calls)
 files: tests/test_prompt_enhancement.py
 
 unit: py-prompt-enhancement-contract
-covers: prompt_enhancement.py (closed carrier grammar and its named refusal, scope routing for prepare/regenerate, one-entry replacement that preserves peer bytes, compare-and-swap publication over the bounded record ring)
+covers: prompt_enhancement.py (closed carrier grammar and its named refusal, scope routing for prepare/regenerate, one-entry replacement that preserves peer bytes, compare-and-swap publication over the bounded record ring, `_response_content` truncation/refusal rejection before content extraction)
 consumers: the Extender's enabled branch (step 03), the frontend envelope writers (step 05), the docs (step 08)
 build-units: tests/test_prompt_enhancement.py
 
@@ -107,29 +113,30 @@ build-units: tests/test_prompt_enhancement.py
 2. `action_plan` routes prepare (coverage completion) and regenerate (one clip or all) with the zero-call rule intact, and refuses a one-clip regeneration that the current record cannot support.
 3. `replace_entry` returns a new immutable proposal in which only the target entry changes, with a new identity.
 4. `publish_proposal` writes only when the stored record still matches the base it was derived from, and a mismatch leaves the stored bytes untouched with no residue.
-5. The stored record format is unchanged and every existing record still reads back with a verified identity.
-6. The Python suite is green with zero failures and zero collection errors.
+5. An explicitly truncated or refused provider completion is rejected as a named response validation error before content extraction, including when its body would parse as a complete entries object; a normal or finish-reason-less completion is unaffected.
+6. The stored record format is unchanged and every existing record still reads back with a verified identity.
+7. The Python suite is green with zero failures and zero collection errors.
 
 ## Premise references
 
-P-spec-01, P-spec-08, P-spec-11.
+P-spec-01, P-spec-05, P-spec-08, P-spec-11.
 
 ## Boundary declaration
 
-Durable/stateful boundary: the bounded on-disk proposal record (`<cache_root>/prompt_enhancement/<owner>.json` plus its newest-wins ring) — this step changes **when** a write is allowed (compare-and-swap) and adds one-entry replacement, but not the record schema. Everything else in the step is a pure function over values: no network, no environment read, no cache-root creation outside the record directory.
+Durable/stateful boundary: the bounded on-disk proposal record (`<cache_root>/prompt_enhancement/<owner>.json` plus its newest-wins ring) — this step changes **when** a write is allowed (compare-and-swap) and adds one-entry replacement, but not the record schema. Everything else in the step is a pure function over values: no network, no environment read, no cache-root creation outside the record directory. The response rule adds no state; it only refuses a truncated or refused completion before anything is published.
 
 ## Test Lifecycle Declaration
 
 | Field | Declaration |
 |---|---|
 | Retires | none |
-| Amends | `tests/test_prompt_enhancement.py::test_published_constants_match_the_contract` (`:174-199`) — mechanical: the pinned constant list gains the new carrier constants and their values; the semantic intent (the module publishes exactly the contract's constants) stays valid |
+| Amends | `tests/test_prompt_enhancement.py::test_published_constants_match_the_contract` (`:174-199`) — mechanical: the pinned constant list gains the new carrier constants (and `TRUNCATING_FINISH_REASONS`) with their values; the semantic intent (the module publishes exactly the contract's constants) stays valid |
 | Replaces | none |
-| Preserves | every other item in `tests/test_prompt_enhancement.py` — base-fingerprint behaviour (`:271-372`), approval matching and stale categories (`:613-886`), coverage merge (`:587-612`), record round-trip/hostile-input/ring tests (`:1011-1247`), the pure-surface no-environment test (`:1285-1317`) and the whole provider adapter/validation block (`:1318-2131`) |
-| Adds | carrier grammar acceptance and closed-set refusal (including the no-environment, no-write properties); one-entry replacement byte-preservation and bound; compare-and-swap publication (match, mismatch, no-residue, retry bound, ring preserved); scope routing table for prepare/regenerate including the refusal cases |
+| Preserves | every other item in `tests/test_prompt_enhancement.py` — base-fingerprint behaviour (`:271-372`), approval matching and stale categories (`:613-886`), coverage merge (`:587-612`), record round-trip/hostile-input/ring tests (`:1011-1247`), the pure-surface no-environment test (`:1285-1317`) and the whole provider adapter/validation block (`:1318-2131`), including its existing normal-completion parsing cases |
+| Adds | carrier grammar acceptance and closed-set refusal (including the no-environment, no-write properties); one-entry replacement byte-preservation and bound; compare-and-swap publication (match, mismatch, no-residue, retry bound, ring preserved); scope routing table for prepare/regenerate including the refusal cases; explicit-truncation/refusal rejection with a valid-JSON truncated body, the refusal field, and the normal/absent-finish-reason compatibility cases |
 | Harness-change | none |
 | Quarantine | none |
 
 ## Rollback
 
-No user-visible surface changes in this step: nothing calls the new functions yet. Reverting removes only unused API and leaves the on-disk record format and every existing record readable. If a later step must be rolled back after wiring, the record format needs no migration either way.
+No user-visible surface changes in this step: nothing calls the new functions yet. Reverting removes only unused API and leaves the on-disk record format and every existing record readable. The truncation rule reverts to today's content-only extraction, which would again accept a truncated-but-parseable body as full text; no stored record depends on either behaviour. If a later step must be rolled back after wiring, the record format needs no migration either way.
