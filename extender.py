@@ -7335,6 +7335,7 @@ class MiniMaxH3Extender:
         enhancement_model="",
         enhancement_refresh=0,
         enhancement_approval="",
+        bulk_randomize_seeds=False,
         **kwargs,
     ):
         generation_mode = _normalize_generation_mode(generation_mode)
@@ -7343,6 +7344,7 @@ class MiniMaxH3Extender:
         refine_scale = max(1.0, min(2.0, float(refine_scale)))
         refine_steps = max(1, int(refine_steps))
         refine_denoise = max(0.01, min(1.0, float(refine_denoise)))
+        bulk_randomize_seeds = bool(bulk_randomize_seeds)
         external_sigmas = kwargs.get("sigmas")
         sample_sigmas = _resolve_sample_sigmas(external_sigmas, denoise)
         continue_video_input = kwargs.get("continue_existing_video")
@@ -7421,6 +7423,7 @@ class MiniMaxH3Extender:
                     "refine_scale": refine_scale,
                     "refine_steps": refine_steps,
                     "refine_denoise": refine_denoise,
+                    "bulk_randomize_seeds": bulk_randomize_seeds,
                 },
                 renderer=_run_ref2va_independent,
                 blocker=_require_execution_blocker(),
@@ -7490,6 +7493,7 @@ class MiniMaxH3Extender:
                 sigmas=external_sigmas,
                 refine_enabled=refine_enabled, refine_scale=refine_scale,
                 refine_steps=refine_steps, refine_denoise=refine_denoise,
+                bulk_randomize_seeds=bulk_randomize_seeds,
             )
 
         data_path, manifest_path, manifest = _manifest_for_extender(owner, FPS)

@@ -7192,7 +7192,9 @@ const ENHANCEMENT_MODE_LABELS = [
     ["automatic", "Automatic"],
     ["review_first", "Review first"],
 ];
-const ENHANCEMENT_STATUSES = ["idle", "preparing", "ready", "generating", "done", "changed", "stale", "error"];
+const ENHANCEMENT_STATUSES = [
+    "idle", "queued", "preparing", "ready", "generating", "done", "changed", "stale", "error",
+];
 // Flow height reserved for the collapsed region (its expanded body is an overlay,
 // so opening it never reflows or clips the existing reference strip/card row).
 const ENHANCEMENT_PANEL_HEIGHT = 33;
@@ -7200,6 +7202,202 @@ const ENHANCEMENT_PROMPT_LIMIT = 1400;
 const ENHANCEMENT_MESSAGE_LIMIT = 320;
 const ENHANCEMENT_DISCLOSURE = "Enhancement sends the scene brief, your system prompt and the "
     + "referenced images to the configured online model once per new proposal.";
+
+// Prompt-only submission (AC7). The Extender is not an output node, so the host refuses it
+// as a `partial_execution_targets` entry; this pack's private sink is admitted instead and
+// consumes the Extender's `status` output, which makes the sink depend on the Extender and
+// execute it without resolving any render-only input. The sink exists only in the submitted
+// API copy: it is never part of a saved workflow and never reaches a widget value.
+const PROMPT_ONLY_SINK_ID = "h3_prompt_only_sink";
+const PROMPT_ONLY_SINK_CLASS = "MiniMaxH3PromptSink";
+// The Extender returns (cache, clip_count, validated_count, status, cache_size_mb, build):
+// index 3 is the STRING status output the sink links to.
+const PROMPT_ONLY_STATUS_INDEX = 3;
+const PROMPT_ONLY_ACTION_KINDS = ["prepare", "regenerate"];
+const PROMPT_ONLY_SCOPE_ALL = "all";
+const PROMPT_ONLY_MAX_ISSUED_IDENTITIES = 32;
+const ENHANCEMENT_QUEUED_TEXT = "Queued — waiting behind other work…";
+const ENHANCEMENT_IN_FLIGHT_MESSAGE =
+    "A prompt-only pass is already in flight for this node. Wait for it to finish.";
+const ENHANCEMENT_CLIENT_ID_MESSAGE =
+    "Waiting for ComfyUI's client id before submitting the prompt-only pass.";
+const ENHANCEMENT_SUBMISSION_FAILED_MESSAGE =
+    "The prompt-only pass could not be submitted. Queue to try again.";
+const ENHANCEMENT_SUBMISSION_REJECTED_MESSAGE =
+    "ComfyUI rejected the prompt-only pass. Queue to try again.";
+const ENHANCEMENT_PROMPT_ONLY_MISSING_MESSAGE =
+    "The prompt-only pass returned no proposal. Queue to try again.";
+const ENHANCEMENT_PROMPT_ONLY_INTERRUPTED_MESSAGE =
+    "The prompt-only pass was interrupted. Queue to try again.";
+
+// A fresh one-shot value per submission. A repeated carrier value would be served from the
+// host's node cache without re-running the Extender, which is exactly the silent-cache-hit
+// failure AC7 makes observable.
+let enhancementNonceSequence = 0;
+function freshEnhancementNonce() {
+    enhancementNonceSequence += 1;
+    const time = Date.now().toString(36);
+    const sequence = enhancementNonceSequence.toString(36);
+    const random = Math.random().toString(36).slice(2, 10);
+    return `${time}-${sequence}-${random}`;
+}
+
+// One pure builder per accepted carrier shape (prompt_enhancement.parse_carrier's grammar).
+function enhancementPrepareEnvelope(nonce) {
+    return { kind: "prepare", scope: PROMPT_ONLY_SCOPE_ALL, nonce: String(nonce) };
+}
+
+function enhancementRegenerateEnvelope(scope, nonce) {
+    return {
+        kind: "regenerate",
+        scope: String(scope ?? "").trim() || PROMPT_ONLY_SCOPE_ALL,
+        nonce: String(nonce),
+    };
+}
+
+function enhancementAutomaticEnvelope(token) {
+    return { kind: "auto", token: String(token) };
+}
+
+function enhancementCarrierText(envelope) {
+    return JSON.stringify(envelope);
+}
+
+// The per-node in-flight registry: one Map from the transport prompt id to the record of
+// the submission that produced it. It lives next to `runtime.enhancement`, is never
+// persisted and is dropped with the runtime object.
+function pendingInFlight(runtime) {
+    if (!runtime) return new Map();
+    if (!(runtime.enhancementInFlight instanceof Map)) runtime.enhancementInFlight = new Map();
+    return runtime.enhancementInFlight;
+}
+
+function enhancementInFlight(runtime) {
+    return pendingInFlight(runtime).size > 0;
+}
+
+// The one-shot identities this node issued during this session. A payload that carries a
+// non-empty identity this node never issued belongs to a submission this client did not
+// make, so it can never be published as an ordinary manual-run update.
+function issuedEnhancementIdentities(runtime) {
+    if (!runtime) return new Set();
+    if (!(runtime.enhancementIssuedIdentities instanceof Set)) {
+        runtime.enhancementIssuedIdentities = new Set();
+    }
+    return runtime.enhancementIssuedIdentities;
+}
+
+function rememberEnhancementIdentity(runtime, identity) {
+    const text = String(identity ?? "");
+    if (!runtime || !text) return text;
+    const issued = issuedEnhancementIdentities(runtime);
+    issued.add(text);
+    while (issued.size > PROMPT_ONLY_MAX_ISSUED_IDENTITIES) {
+        const oldest = issued.values().next();
+        if (oldest.done) break;
+        issued.delete(oldest.value);
+    }
+    return text;
+}
+
+function enhancementIdentityIssued(runtime, identity) {
+    const text = String(identity ?? "");
+    return Boolean(text) && issuedEnhancementIdentities(runtime).has(text);
+}
+
+// A submission requested before the host published its client id is deferred, never minted.
+const ENHANCEMENT_DEFERRED_ACTIONS = new Set();
+
+function hasDeferredPromptOnlyAction(runtime) {
+    for (const action of ENHANCEMENT_DEFERRED_ACTIONS) {
+        if (action.runtime === runtime) return true;
+    }
+    return false;
+}
+
+function deferPromptOnlyAction(node, runtime, kind, scope) {
+    clearDeferredPromptOnlyActions(runtime);
+    ENHANCEMENT_DEFERRED_ACTIONS.add({ node, runtime, kind, scope });
+}
+
+function clearDeferredPromptOnlyActions(runtime) {
+    for (const action of Array.from(ENHANCEMENT_DEFERRED_ACTIONS)) {
+        if (!runtime || action.runtime === runtime) ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+    }
+}
+
+// Every reconciliation the module starts (queue sync, history read, deferred wake-up) is
+// serialized here, so two frames can never interleave two releases of one record.
+let enhancementReconcileChain = Promise.resolve();
+
+function scheduleEnhancementReconcile(task) {
+    enhancementReconcileChain = enhancementReconcileChain
+        .then(() => task())
+        .catch(() => undefined);
+    return enhancementReconcileChain;
+}
+
+// The UI never awaits this: it exists so the DOM-less harness can wait for the module's own
+// reconciliation instead of polling timers.
+function enhancementInFlightIdle() {
+    return enhancementReconcileChain;
+}
+
+// The frontend's own client id, assigned from the websocket `status` frame's sid. It is
+// never minted here: the host delivers executed/terminal frames only to the submitting
+// client, so an empty or unknown id must refuse and wait for the next status event.
+function enhancementClientId() {
+    const client = app?.api || api || null;
+    const value = client ? client.clientId : "";
+    return String(value ?? "").trim();
+}
+
+function enhancementRuntimes() {
+    const rows = [];
+    for (const node of app?.graph?._nodes || []) {
+        if (!(node?.comfyClass === TARGET || node?.type === TARGET)) continue;
+        const runtime = node.__h3Extender;
+        if (runtime) rows.push({ node, runtime });
+    }
+    return rows;
+}
+
+// `/history/{prompt_id}` and `/queue` are the host's existing routes: one GET each, only
+// while a record is in flight, and never a new endpoint.
+async function enhancementFetchJson(route) {
+    try {
+        const client = app?.api || api || null;
+        let response = null;
+        if (client && typeof client.fetchApi === "function") {
+            response = await client.fetchApi(route, { cache: "no-store" });
+        } else if (typeof fetch === "function" && api && typeof api.apiURL === "function") {
+            response = await fetch(api.apiURL(route), { cache: "no-store" });
+        }
+        if (!response || response.ok === false) return null;
+        return await response.json();
+    } catch (_) {
+        return null;
+    }
+}
+
+function enhancementQueuePromptIds(list) {
+    const ids = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+        const value = Array.isArray(item) ? item[1] : (item?.prompt_id ?? item?.[1]);
+        if (value) ids.add(String(value));
+    }
+    return ids;
+}
+
+// The executed node's `ui` output is what the host keeps in its history entry
+// (`execution.py` copies `ui_info["output"]` into the stored `outputs`).
+function enhancementHistoryPayload(history, promptId, nodeId) {
+    const entry = history && typeof history === "object" ? history[String(promptId)] : null;
+    const outputs = entry && typeof entry.outputs === "object" && entry.outputs ? entry.outputs : {};
+    const output = outputs[String(nodeId)] ?? outputs[String(Number(nodeId))];
+    const info = output?.h3_extender_state?.[0];
+    return info && typeof info === "object" ? info : null;
+}
 
 function normalizeEnhancementMode(value) {
     const text = String(value ?? "").trim();
@@ -7226,8 +7424,11 @@ function enhancementStateDefaults() {
         applied: false,
         superseded: false,
         // One-shot client intent: "approve" only while an approved submission is in
-        // flight. It is set before the queue call and consumed by afterQueued, so the
+        // flight, "auto" only while a deliberate Automatic Run was just serialized. It is
+        // set before the host serializes the submission and consumed by afterQueued, so the
         // prepare-vs-generation classification never reads the cleared approval widget.
+        // The prompt-only path never writes it: the direct api.queuePrompt call bypasses
+        // both queue hooks, so a value written there would leak into the next Queue.
         submission: "",
     };
 }
@@ -7304,6 +7505,11 @@ function clearEnhancementUi(node, runtime) {
     const mode = currentEnhancementMode(node, runtime);
     runtime.enhancement = enhancementStateDefaults();
     runtime.enhancement.mode = normalizeEnhancementMode(mode);
+    // Leaving the region drops its transient submission bookkeeping: no record may
+    // reconcile and no identity may publish into a region the user turned off.
+    runtime.enhancementInFlight = new Map();
+    runtime.enhancementIssuedIdentities = new Set();
+    clearDeferredPromptOnlyActions(runtime);
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
     if (approvalWidget) approvalWidget.value = "";
     if (runtime.enhancementPreview) {
@@ -7346,10 +7552,12 @@ function enhancementNoteValidatedToggle(runtime, clip) {
 // The server's own prepare-vs-generation predicate: review_first without an approval
 // carried by *this* submission is a read-only prepare. Read from the one-shot intent,
 // never from the enhancement_approval widget (which the submission already cleared).
+// Both accepted action intents are generations; only a plain review-first Queue prepares.
 function enhancementIsReviewOnlyPrepare(runtime) {
     const enhancement = runtime?.enhancement || {};
-    return String(enhancement.submission || "") !== "approve"
-        && normalizeEnhancementMode(enhancement.mode) === "review_first";
+    const submission = String(enhancement.submission || "");
+    if (submission === "approve" || submission === "auto") return false;
+    return normalizeEnhancementMode(enhancement.mode) === "review_first";
 }
 
 function enhancementEntryHeading(entry, index, enhancement) {
@@ -7365,6 +7573,7 @@ function enhancementEntryHeading(entry, index, enhancement) {
 function enhancementStatusLabel(runtime) {
     const enhancement = runtime?.enhancement || enhancementStateDefaults();
     const status = String(enhancement.status || "idle");
+    if (status === "queued") return ENHANCEMENT_QUEUED_TEXT;
     if (status === "preparing") return "Preparing prompts…";
     if (status === "ready") return "Prompts ready — review, then Approve and generate";
     if (status === "generating") return "Generating with the approved prompts…";
@@ -7440,15 +7649,21 @@ function paintEnhancementRegion(node, runtime) {
     if (runtime.enhancementApproveButton) {
         // Only Review first consumes an approval; Automatic resolves the proposal and
         // renders in the same execution, so an enabled Approve there would be ignored.
+        // A prompt-only refresh in flight owns the node until it is released: a second
+        // submission would race two records for one region.
+        const refreshing = enhancementInFlight(runtime);
         const canApprove = status === "ready"
             && mode === "review_first"
-            && Boolean(String(enhancement.identity || ""));
+            && Boolean(String(enhancement.identity || ""))
+            && !refreshing;
         runtime.enhancementApproveButton.disabled = !canApprove;
         runtime.enhancementApproveButton.title = canApprove
             ? "Submit this proposal exactly once and render it"
-            : (mode === "review_first"
-                ? "Queue in Review first to prepare prompts before approving"
-                : "Switch to Review first to review and approve prompts");
+            : (refreshing
+                ? "Waiting for the prompt-only pass in flight to finish"
+                : (mode === "review_first"
+                    ? "Queue in Review first to prepare prompts before approving"
+                    : "Switch to Review first to review and approve prompts"));
     }
     if (runtime.enhancementNotice) {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
@@ -7460,9 +7675,8 @@ function paintEnhancementRegion(node, runtime) {
     paintEnhancementPreview(runtime, enhancement);
 }
 
-// Consume one executed proposal payload (ready / done / stale / error).
-function applyEnhancementPayload(runtime, info) {
-    if (!runtime || !info) return;
+// Write one executed proposal payload into the region (ready / done / stale / error).
+function publishEnhancementPayload(runtime, info) {
     const enhancement = enhancementRuntimeState(runtime);
     // The execution for that submission has returned, so a stale one-shot intent can
     // never leak into a later Queue even if the host never invoked afterQueued.
@@ -7490,6 +7704,165 @@ function applyEnhancementPayload(runtime, info) {
     paintEnhancementRegion(null, runtime);
 }
 
+// Consume one executed proposal payload through a correlated delivery (AC7).
+//
+// A payload is published only when it belongs to this node's own live submission: the
+// prompt id must match the in-flight record and, when that record carries an identity, the
+// payload's echoed `enhancement_request_id` must match it too. Everything else - a late
+// frame for an earlier pass, another client's prompt, a node-cache replay of an older
+// carrier - is ignored and releases nothing. With no record in flight the payload is the
+// ordinary manual-run update it always was, except that an identity this session never
+// issued belongs to a submission this client did not make.
+function applyEnhancementPayload(runtime, info, promptId = "") {
+    if (!runtime || !info) return false;
+    const registry = pendingInFlight(runtime);
+    const promptKey = String(promptId ?? "");
+    const requestId = String(info.enhancement_request_id ?? "");
+    if (registry.size > 0) {
+        const record = promptKey ? registry.get(promptKey) : null;
+        if (!record) return false;
+        const expected = String(record.nonce ?? "");
+        if (expected && requestId !== expected) return false;
+        publishEnhancementPayload(runtime, info);
+        releaseInFlight(runtime, promptKey, "applied");
+        return true;
+    }
+    if (requestId && !enhancementIdentityIssued(runtime, requestId)) return false;
+    publishEnhancementPayload(runtime, info);
+    return true;
+}
+
+// Release one in-flight record exactly once (a second event for the same prompt is a
+// no-op) and leave the region in a reviewable state. The payload-bearing outcome paints
+// nothing extra; every terminal outcome keeps the last valid proposal when there is one.
+function releaseInFlight(runtime, promptId, outcome, detail) {
+    const registry = pendingInFlight(runtime);
+    const key = String(promptId ?? "");
+    const record = registry.get(key);
+    if (!record) return false;
+    registry.delete(key);
+    const enhancement = enhancementRuntimeState(runtime);
+    enhancement.submission = "";
+    if (outcome === "applied" || outcome === "released") {
+        paintEnhancementRegion(null, runtime);
+        return true;
+    }
+    const proposal = normalizeEnhancementMode(enhancement.mode) === "review_first"
+        && Boolean(String(enhancement.identity || ""))
+        && (Array.isArray(enhancement.entries) ? enhancement.entries.length : 0) > 0;
+    enhancement.applied = false;
+    enhancement.superseded = false;
+    if (outcome === "interrupted") {
+        enhancement.status = proposal ? "ready" : "idle";
+        enhancement.message = proposal
+            ? ENHANCEMENT_INTERRUPTED_READY_MESSAGE
+            : ENHANCEMENT_PROMPT_ONLY_INTERRUPTED_MESSAGE;
+    } else if (outcome === "error") {
+        enhancement.status = "error";
+        enhancement.message = enhancementExecutionErrorMessage(detail);
+    } else {
+        // No payload arrived for that prompt. A dropped frame must never leave the region
+        // claiming progress; the previous proposal (and its identity) survives.
+        enhancement.status = proposal ? "ready" : "error";
+        enhancement.message = ENHANCEMENT_PROMPT_ONLY_MISSING_MESSAGE;
+    }
+    paintEnhancementRegion(null, runtime);
+    return true;
+}
+
+// Reconciliation from the host's own history. `/history/{prompt_id}` keeps the executed
+// node's `ui` output, so a dropped terminal frame can still publish its payload; when the
+// entry carries none, the record is released as failed with the proposal kept.
+async function reconcileEnhancementPrompt(node, runtime, promptId) {
+    const key = String(promptId ?? "");
+    if (!key || !pendingInFlight(runtime).has(key)) return false;
+    const history = await enhancementFetchJson(`/history/${encodeURIComponent(key)}`);
+    const info = enhancementHistoryPayload(history, key, node?.id);
+    if (info && applyEnhancementPayload(runtime, info, key)) return true;
+    if (!pendingInFlight(runtime).has(key)) return true;
+    releaseInFlight(runtime, key, "failed");
+    return true;
+}
+
+async function reconcileEnhancementPromptById(promptId) {
+    const key = String(promptId ?? "");
+    if (!key) return false;
+    let released = false;
+    for (const { node, runtime } of enhancementRuntimes()) {
+        if (!pendingInFlight(runtime).has(key)) continue;
+        released = (await reconcileEnhancementPrompt(node, runtime, key)) || released;
+    }
+    return released;
+}
+
+// Every in-flight record of every Extender node, reconciled from history. A reconnect
+// never re-submits: it only publishes what the host already executed or releases failed.
+async function reconcileAllEnhancementInFlight() {
+    const targets = [];
+    for (const { node, runtime } of enhancementRuntimes()) {
+        for (const promptId of Array.from(pendingInFlight(runtime).keys())) {
+            targets.push({ node, runtime, promptId });
+        }
+    }
+    for (const target of targets) {
+        await reconcileEnhancementPrompt(target.node, target.runtime, target.promptId);
+    }
+    return targets.length > 0;
+}
+
+// The host's queue `status` sync: a recorded prompt that is pending behind other work is
+// `queued`, one that is running is `preparing`, and one that is in neither list is gone -
+// reconcile it from history and release it.
+async function syncEnhancementInFlightFromQueue() {
+    const targets = [];
+    for (const { node, runtime } of enhancementRuntimes()) {
+        for (const promptId of Array.from(pendingInFlight(runtime).keys())) {
+            targets.push({ node, runtime, promptId });
+        }
+    }
+    if (!targets.length) return false;
+    const queue = await enhancementFetchJson("/queue");
+    if (!queue) return false;
+    const running = enhancementQueuePromptIds(queue?.queue_running);
+    const pending = enhancementQueuePromptIds(queue?.queue_pending);
+    for (const target of targets) {
+        if (!pendingInFlight(target.runtime).has(target.promptId)) continue;
+        const enhancement = enhancementRuntimeState(target.runtime);
+        const status = String(enhancement.status || "");
+        if (running.has(target.promptId)) {
+            if (status === "queued") {
+                enhancement.status = "preparing";
+                enhancement.message = "";
+                paintEnhancementRegion(null, target.runtime);
+            }
+        } else if (pending.has(target.promptId)) {
+            if (status !== "queued") {
+                enhancement.status = "queued";
+                enhancement.message = "";
+                paintEnhancementRegion(null, target.runtime);
+            }
+        } else {
+            await reconcileEnhancementPrompt(target.node, target.runtime, target.promptId);
+        }
+    }
+    return true;
+}
+
+// A submission deferred by the client-id gate is retried by the host's next status frame.
+function wakeDeferredPromptOnlyActions() {
+    if (!ENHANCEMENT_DEFERRED_ACTIONS.size) return false;
+    if (!enhancementClientId()) return false;
+    let woke = false;
+    for (const action of Array.from(ENHANCEMENT_DEFERRED_ACTIONS)) {
+        ENHANCEMENT_DEFERRED_ACTIONS.delete(action);
+        woke = true;
+        scheduleEnhancementReconcile(
+            () => submitPromptOnlyAction(action.node, action.runtime, action.kind, action.scope),
+        );
+    }
+    return woke;
+}
+
 // Approve and generate: exactly one queued submission carrying the opaque identity.
 // The identity is written into the native carrier, the one-shot intent is recorded
 // before anything else, and the carrier is cleared in `finally` for every outcome.
@@ -7499,6 +7872,12 @@ async function submitEnhancementApproval(node, runtime) {
     if (String(enhancement.status || "") !== "ready") return false;
     // Automatic ignores an approval, so the action refuses exactly like the control.
     if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
+    // One submission at a time: a prompt-only refresh in flight owns the node's region.
+    if (enhancementInFlight(runtime)) {
+        enhancement.message = capEnhancementText(ENHANCEMENT_IN_FLIGHT_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
     const identity = String(enhancement.identity || "");
     if (!identity) return false;
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
@@ -7536,6 +7915,119 @@ async function submitEnhancementApproval(node, runtime) {
         paintEnhancementRegion(node, runtime);
         return false;
     }
+    paintEnhancementRegion(node, runtime);
+    return true;
+}
+
+// The API copy one prompt-only pass submits: the frontend's own serialization of the live
+// graph, with the action envelope in the Extender's copied inputs and exactly one private
+// sink node as the sole target. Neither the graph, the saved `workflow` JSON nor any
+// `widgets_values` entry is touched; the copy is the only thing this path writes.
+function promptOnlyApiCopy(node, envelopeText) {
+    if (typeof app?.graphToPrompt !== "function") {
+        return { error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE };
+    }
+    const built = app.graphToPrompt();
+    const workflow = built?.workflow ?? null;
+    const source = built?.output;
+    if (!workflow || !source || typeof source !== "object") {
+        return { error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE };
+    }
+    const key = String(node?.id ?? "");
+    if (!key || !source[key]) {
+        return { error: "The Extender node is not part of the submitted graph." };
+    }
+    const output = JSON.parse(JSON.stringify(source));
+    output[key].inputs = {
+        ...(output[key].inputs || {}),
+        enhancement_approval: String(envelopeText),
+    };
+    output[PROMPT_ONLY_SINK_ID] = {
+        class_type: PROMPT_ONLY_SINK_CLASS,
+        inputs: { state: [key, PROMPT_ONLY_STATUS_INDEX] },
+    };
+    return { workflow, output };
+}
+
+// Submit one Manual prompt-only action immediately, as one `/prompt` call.
+//
+// The direct api.queuePrompt path is the only call that forwards
+// `partial_execution_targets` and posts `client_id: api.clientId` from the caller, and it
+// deliberately runs neither the beforeQueued nor the afterQueued drain of app.queuePrompt.
+// That is why the carrier lives in the API copy only: a value written for this path into the
+// native widget would never be consumed by its own submission and would leak into the next
+// ordinary Queue.
+async function submitPromptOnlyAction(node, runtime, kind, scope) {
+    if (!node || !runtime) return false;
+    const actionKind = String(kind ?? "");
+    if (!PROMPT_ONLY_ACTION_KINDS.includes(actionKind)) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    // One prompt-only pass per node: a second click cannot start a second submission.
+    if (enhancementInFlight(runtime) || hasDeferredPromptOnlyAction(runtime)) {
+        enhancement.message = capEnhancementText(ENHANCEMENT_IN_FLIGHT_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    // The host delivers this submission's frames only to the client that posted it, so an
+    // unknown client id must refuse and wait for the next status event instead.
+    if (!enhancementClientId()) {
+        deferPromptOnlyAction(node, runtime, actionKind, scope);
+        enhancement.message = capEnhancementText(ENHANCEMENT_CLIENT_ID_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    const client = app?.api || api || null;
+    if (!client || typeof client.queuePrompt !== "function") {
+        enhancement.message = capEnhancementText(ENHANCEMENT_SUBMISSION_FAILED_MESSAGE, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    // Every submission gets its own one-shot identity; a retry never reuses one.
+    const nonce = freshEnhancementNonce();
+    const envelope = actionKind === "prepare"
+        ? enhancementPrepareEnvelope(nonce)
+        : enhancementRegenerateEnvelope(scope, nonce);
+    const copy = promptOnlyApiCopy(node, enhancementCarrierText(envelope));
+    if (copy.error) {
+        enhancement.message = capEnhancementText(copy.error, ENHANCEMENT_MESSAGE_LIMIT);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    rememberEnhancementIdentity(runtime, nonce);
+    enhancement.message = "";
+    let submitted = null;
+    try {
+        submitted = await client.queuePrompt(
+            0,
+            { output: copy.output, workflow: copy.workflow },
+            { partialExecutionTargets: [PROMPT_ONLY_SINK_ID] },
+        );
+    } catch (_) {
+        submitted = null;
+    }
+    const promptId = String(submitted?.prompt_id ?? "");
+    if (!promptId) {
+        // Nothing was recorded (the host returned no prompt id), so the region keeps the
+        // last valid proposal and only reports the bounded refusal. Never retried here.
+        enhancement.submission = "";
+        enhancement.message = capEnhancementText(
+            ENHANCEMENT_SUBMISSION_REJECTED_MESSAGE,
+            ENHANCEMENT_MESSAGE_LIMIT,
+        );
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    // Recorded before any terminal frame can be delivered, keyed by the host's prompt id.
+    pendingInFlight(runtime).set(promptId, {
+        nodeId: String(node.id ?? ""),
+        nonce,
+        kind: actionKind,
+        scope: String(envelope.scope ?? PROMPT_ONLY_SCOPE_ALL),
+        identityAtStart: String(enhancement.identity || ""),
+    });
+    clearDeferredPromptOnlyActions(runtime);
+    enhancement.status = "preparing";
+    enhancement.message = "";
     paintEnhancementRegion(node, runtime);
     return true;
 }
@@ -8378,6 +8870,23 @@ function buildUi(node) {
         return raw && typeof raw.then === "function" ? raw.then(attach) : attach(raw);
     };
 
+    // One deliberate Automatic Run carries a fresh token in the native carrier. The host
+    // drains beforeQueued immediately before it serializes this submission, so the value
+    // can only ever belong to the submission being serialized; the afterQueued clear below
+    // and the load-time clear in buildUi keep a saved graph from honouring one.
+    const oldBeforeQueued = jsonWidget.beforeQueued;
+    jsonWidget.beforeQueued = function (...args) {
+        oldBeforeQueued?.apply(this, args);
+        if (currentEnhancementMode(node, runtime) !== "automatic") return;
+        const enhancement = enhancementRuntimeState(runtime);
+        const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
+        if (!approvalWidget) return;
+        const token = freshEnhancementNonce();
+        approvalWidget.value = enhancementCarrierText(enhancementAutomaticEnvelope(token));
+        rememberEnhancementIdentity(runtime, token);
+        enhancement.submission = "auto";
+    };
+
     const oldAfterQueued = jsonWidget.afterQueued;
     jsonWidget.afterQueued = function (...args) {
         oldAfterQueued?.apply(this, args);
@@ -8411,7 +8920,7 @@ function buildUi(node) {
             if (reviewOnly) {
                 enhancement.status = "preparing";
                 enhancement.message = "";
-            } else if (submission === "approve" || enhancementMode === "automatic") {
+            } else if (submission === "approve" || submission === "auto" || enhancementMode === "automatic") {
                 enhancement.status = "generating";
                 enhancement.message = "";
             }
@@ -8684,16 +9193,20 @@ function settleEnhancementRuntime(runtime, kind, detail) {
 
 // When the event names a node, only that Extender is settled; an event without a
 // resolvable owner falls back to every Extender with an in-flight enhancement pass.
-function settleEnhancementAfterExecution(kind, detail) {
+// A prompt-only record is settled only by an event naming its own prompt id: a terminal
+// frame for another prompt must never release this node's pass.
+function settleEnhancementAfterExecution(kind, detail, promptId = "") {
     const graph = app?.graph;
     if (!graph) return;
     const target = findExtenderNodeByExecutionId(detail?.node_id ?? detail?.node);
     const candidates = target ? [target] : (graph._nodes || []);
+    const key = String(promptId || detail?.prompt_id || "");
     for (const node of candidates) {
         if (!(node?.comfyClass === TARGET || node?.type === TARGET)) continue;
         const runtime = node.__h3Extender;
         if (!runtime) continue;
-        if (!settleEnhancementRuntime(runtime, kind, detail)) continue;
+        const released = key ? releaseInFlight(runtime, key, kind === "interrupted" ? "interrupted" : "error", detail) : false;
+        if (!released && !settleEnhancementRuntime(runtime, kind, detail)) continue;
         render(node, runtime);
         paintEnhancementRegion(node, runtime);
         node.graph?.setDirtyCanvas(true, true);
@@ -8753,19 +9266,52 @@ app.registerExtension({
         // Kill/Interrupt raises execution_interrupted and bypasses onExecuted.
         // A configuration or preflight failure arrives as execution_error with no
         // enhancement payload, so both events also settle an in-flight region.
-        api.addEventListener("execution_interrupted", () => {
+        api.addEventListener("execution_interrupted", (event) => {
             clearTransientRenderingState("Rendering interrupted");
-            settleEnhancementAfterExecution("interrupted");
+            settleEnhancementAfterExecution("interrupted", event?.detail, event?.detail?.prompt_id);
         });
         api.addEventListener("execution_error", (event) => {
             clearTransientRenderingState("Execution stopped by error");
-            settleEnhancementAfterExecution("error", event?.detail);
+            settleEnhancementAfterExecution("error", event?.detail, event?.detail?.prompt_id);
         });
         // Defensive cleanup: a successful prompt should never leave a stale
         // rendering highlight even if another frontend/backend change prevents
-        // the expected node UI callback from arriving.
-        api.addEventListener("execution_success", () => {
+        // the expected node UI callback from arriving. A success that arrives without our
+        // payload releases the record as failed once history has been consulted.
+        api.addEventListener("execution_success", (event) => {
             clearTransientRenderingState();
+            const promptId = String(event?.detail?.prompt_id ?? "");
+            if (promptId) scheduleEnhancementReconcile(() => reconcileEnhancementPromptById(promptId));
+        });
+
+        // Prompt-only submissions (AC7). The host's `executed` frame carries both the
+        // transport identity (`prompt_id`) and the payload, so one correlated delivery can
+        // decide whether the payload belongs to this node's own live submission. The node's
+        // `onExecuted` keeps synchronizing the non-enhancement state exactly as before.
+        api.addEventListener("executed", ({ detail } = {}) => {
+            const node = findExtenderNodeByExecutionId(detail?.node ?? detail?.display_node);
+            const runtime = node?.__h3Extender || null;
+            if (!runtime) return;
+            runtime.lastExecutedFrame = {
+                nodeId: String(node.id ?? ""),
+                promptId: String(detail?.prompt_id ?? ""),
+                output: detail?.output || {},
+            };
+            const info = detail?.output?.h3_extender_state?.[0];
+            if (info) applyEnhancementPayload(runtime, info, detail?.prompt_id);
+        });
+
+        // A reconnect never re-submits: every in-flight record is reconciled from the host's
+        // own history, so a dropped terminal frame cannot hang the region.
+        api.addEventListener("reconnected", () => {
+            scheduleEnhancementReconcile(reconcileAllEnhancementInFlight);
+        });
+
+        // The host's status frame both assigns the client id (which wakes a deferred
+        // submission) and syncs the queue (which settles a prompt that is gone).
+        api.addEventListener("status", () => {
+            wakeDeferredPromptOnlyActions();
+            scheduleEnhancementReconcile(syncEnhancementInFlightFromQueue);
         });
 
         api.addEventListener(PROMPT_PACK_EVENT, ({ detail }) => {
@@ -9025,6 +9571,9 @@ app.registerExtension({
             // Automatic render both carry the read-only proposal payload. A prepare or
             // stale pass has `generated: []` and no resume_nonce, so the seed,
             // checkpoint and persistence branches above stay inert for it.
+            // This callback carries no prompt id, so while a prompt-only record is in
+            // flight the correlated `executed` listener is the only publisher and a late
+            // frame can never be merged under an unrelated record.
             if (Object.keys(info).some((key) => String(key).startsWith("enhancement_"))) {
                 applyEnhancementPayload(runtime, info);
             }

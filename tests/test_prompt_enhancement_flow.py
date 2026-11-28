@@ -106,6 +106,7 @@ RENDER_INPUT_KEYS = {
     "refine_scale",
     "refine_steps",
     "refine_denoise",
+    "bulk_randomize_seeds",
 }
 
 # The pinned pre-change key order (recorded from the file at the plan pin).  ``required``
@@ -593,7 +594,7 @@ class RaisingEnv(dict):
 
 
 def render_inputs(kwargs_bundle):
-    """The exact 27-key mapping ``extend()`` builds (values are inert test doubles)."""
+    """The exact 28-key mapping ``extend()`` builds (values are inert test doubles)."""
     return {
         "model": "H3-MODEL",
         "clip": "H3-CLIP",
@@ -622,6 +623,7 @@ def render_inputs(kwargs_bundle):
         "refine_scale": 1.5,
         "refine_steps": 4,
         "refine_denoise": 0.30,
+        "bulk_randomize_seeds": False,
     }
 
 
@@ -1762,7 +1764,7 @@ def test_extend_call_site_and_render_input_pin():
         "continue_video_resize",
         "sigmas",
     }
-    assert len(same_named) == 21
+    assert len(same_named) == 22
     for name in same_named:
         assert isinstance(pairs[name], ast.Name) and pairs[name].id == name
 
@@ -2030,7 +2032,7 @@ def test_extend_takes_the_off_branch_only_when_the_mode_is_off():
     tree = module_tree()
     extend = method_node(tree, "MiniMaxH3Extender", "extend")
     parameters = [argument.arg for argument in extend.args.args]
-    assert parameters[-7:] == [
+    assert parameters[-8:] == [
         "prompt",
         "enhancement_mode",
         "scene_brief",
@@ -2038,6 +2040,7 @@ def test_extend_takes_the_off_branch_only_when_the_mode_is_off():
         "enhancement_model",
         "enhancement_refresh",
         "enhancement_approval",
+        "bulk_randomize_seeds",
     ]
     assert extend.args.kwarg is not None and extend.args.kwarg.arg == "kwargs"
     # Exactly one call into the enabled orchestrator and no enhancement helper is called

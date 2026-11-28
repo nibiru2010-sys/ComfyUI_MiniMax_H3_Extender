@@ -616,7 +616,7 @@ def _stable_standalone_audio_clip_plan(clips, ref_audios, manifest):
 # below is pure: it takes plain values (dicts/lists/decoded AUDIO mappings) and
 # never writes, decodes, logs a user path or mutates its inputs.
 
-PROVENANCE_VERSION = 1
+PROVENANCE_VERSION = 2
 ENHANCED_MARKER = "enhanced"
 PROVENANCE_KEY = "render_provenance"
 PROVENANCE_VERSION_KEY = "render_provenance_version"
@@ -945,6 +945,7 @@ def clip_render_provenance(
     *,
     applied_prompt,
     frame_count,
+    sampler_seed,
     assignment,
     picture_identities,
     video_identities,
@@ -954,11 +955,12 @@ def clip_render_provenance(
 ) -> str | None:
     """Versioned digest of everything the sampler conditions on for one clip.
 
-    Covers the applied prompt, the effective frame count, the picture/video
-    content signatures, the surviving reference-video soundtracks and the fixed
-    standalone-audio slots with their pinned offsets and content identities.
-    ``None`` means at least one participating identity is unavailable, so the
-    caller must deny reuse rather than compare an unknown with a constant.
+    Covers the applied prompt, the effective frame count, the effective sampler
+    seed, the picture/video content signatures, the surviving reference-video
+    soundtracks and the fixed standalone-audio slots with their pinned offsets
+    and content identities. ``None`` means at least one participating identity
+    (or the seed) is unavailable, so the caller must deny reuse rather than
+    compare an unknown with a constant.
     """
     try:
         pictures_by_slot = dict(picture_identities or {})
@@ -971,6 +973,14 @@ def clip_render_provenance(
 
     try:
         frames = int(frame_count)
+    except (TypeError, ValueError):
+        return None
+
+    try:
+        # The seed this execution will hand to the sampler. A seed that cannot
+        # be an integer identity makes the whole digest unknown: a deliberately
+        # fresh seed must never reuse the render of an older one.
+        seed = int(sampler_seed)
     except (TypeError, ValueError):
         return None
 
@@ -1014,6 +1024,7 @@ def clip_render_provenance(
                 "v": PROVENANCE_VERSION,
                 "prompt": applied_prompt,
                 "frames": frames,
+                "seed": seed,
                 "pictures": pictures,
                 "videos": videos,
                 "soundtracks": soundtracks,
@@ -1041,7 +1052,9 @@ def provenance_matches(descriptor, current_provenance) -> bool:
     return recorded == current_provenance
 
 
-def computed_reuse_decision(descriptor, *, current_provenance, enhancement_active):
+def computed_reuse_decision(
+    descriptor, *, current_provenance, enhancement_active, bulk_randomize=False
+):
     """The single computed-checkpoint reuse gate.
 
     Returns ``(allowed, reason)`` with the closed reason vocabulary
@@ -1049,6 +1062,12 @@ def computed_reuse_decision(descriptor, *, current_provenance, enhancement_activ
     ``provenance-missing`` and ``provenance-unknown``. It never consults the
     proposal identity, so a newly locked clip or a coverage expansion cannot
     invalidate a peer's checkpoint.
+
+    ``current_provenance`` is computed with the seed this execution would apply,
+    so a match is a seed comparison as much as a prompt/reference comparison. An
+    explicit bulk-randomize request cannot be answered by a legacy checkpoint
+    that records no provenance at all, while ``bulk_randomize=False`` keeps
+    today's unconditional Off hard-reuse of such a checkpoint.
     """
     descriptor = descriptor if isinstance(descriptor, dict) else {}
     if not bool(descriptor.get(ENHANCED_MARKER, False)):
@@ -1056,6 +1075,10 @@ def computed_reuse_decision(descriptor, *, current_provenance, enhancement_activ
             # An enabled render cannot trust a checkpoint that records no
             # provenance for the prompt it was rendered from.
             return False, "provenance-missing"
+        if bulk_randomize:
+            # A deliberate fresh seed cannot be answered by a checkpoint that
+            # records neither a seed nor a provenance for its render.
+            return False, "legacy-unmarked"
         # Off keeps the existing hard-reuse of every legacy checkpoint.
         return True, "legacy-unmarked"
 
@@ -1154,6 +1177,7 @@ def run(
     refine_steps=8,
     refine_denoise=0.30,
     applied_prompts: Mapping[str, str] | None = None,
+    bulk_randomize_seeds: bool = False,
     enhancement_active: bool = False,
     resolved_refs: Sequence | None = None,
 ):
@@ -1331,6 +1355,10 @@ def run(
             break
 
         clip_id = clip_ids[i]
+        # One value: the seed this execution hands to the sampler is the same
+        # value the provenance digest folds, so the checkpoint records exactly
+        # what it was sampled with and only a real change can refuse reuse.
+        applied_seed = cfg["seed"]
         # The card text stays authoritative for state export; only the
         # conditioning/refine calls use the applied prompt.
         card_prompt = cfg["prompt"]
@@ -1360,8 +1388,14 @@ def run(
         # Everything below the Validated hard-skip is lazy on purpose: an Off
         # run with a legacy (unmarked) checkpoint must not resolve slots, decode
         # local media or hash any audio, because it takes the existing
-        # full_batch COMPUTED hard-reuse untouched.
-        needs_provenance = bool(enhancement_active) or ENHANCED_MARKER in (current_desc or {})
+        # full_batch COMPUTED hard-reuse untouched. An explicit bulk-randomize
+        # request is the exception: it must be judged by provenance, so the pass
+        # resolves the inputs and reaches the gate below.
+        needs_provenance = (
+            bool(enhancement_active)
+            or ENHANCED_MARKER in (current_desc or {})
+            or bool(bulk_randomize_seeds)
+        )
         local_refs = None
         assignment = None
         current_provenance = None
@@ -1431,6 +1465,7 @@ def run(
             current_provenance = clip_render_provenance(
                 applied_prompt=applied_prompt,
                 frame_count=e._duration_to_frames(cfg["duration"]),
+                sampler_seed=applied_seed,
                 assignment=assignment,
                 picture_identities=picture_identities,
                 video_identities=video_identities,
@@ -1450,9 +1485,11 @@ def run(
                     current_desc,
                     current_provenance=current_provenance,
                     enhancement_active=bool(enhancement_active),
+                    bulk_randomize=bool(bulk_randomize_seeds),
                 )
             else:
-                # Off + legacy unmarked: today's unconditional hard-reuse.
+                # Off + legacy unmarked and no bulk-seed request: today's
+                # unconditional hard-reuse.
                 reuse_allowed = True
             if reuse_allowed:
                 e._LOG.info(
@@ -1705,7 +1742,7 @@ def run(
             clip_model,
             positive,
             latent,
-            cfg["seed"],
+            applied_seed,
             str(sampler_name),
             str(scheduler),
             int(steps),
@@ -1721,7 +1758,7 @@ def run(
                 clip_ref_items=clip_ref_items, clip_ref_blocks=clip_ref_blocks,
                 clip_picture_slots=clip_picture_slots, clip_video_slots=clip_video_slots,
                 selected_audio_slots=selected_audio_slots, audio_native_offset=audio_native_offset,
-                seed=cfg["seed"], sampler_name=str(sampler_name), scheduler=str(scheduler),
+                seed=applied_seed, sampler_name=str(sampler_name), scheduler=str(scheduler),
                 refine_scale=refine_scale, refine_steps=refine_steps, refine_denoise=refine_denoise,
                 external_sigmas=sigmas, motion=None, previous_refined_proxy=None,
             )
@@ -1737,6 +1774,9 @@ def run(
             validated=False,
             run_mode=str(run_mode),
             computed=(str(run_mode) == "full_batch"),
+            # ``applied_seed`` is this clip's one seed value (read from the card
+            # once above and never re-seeded inside the loop), so the recorded
+            # seed is exactly the value the sampler received.
             generation_seed=cfg["seed"],
             first_visible_offset=int(first_visible_offset),
             render_provenance=(current_provenance if enhancement_active else None),

@@ -5,8 +5,9 @@ reference-video soundtrack slots), the common media accounting and the existing
 limit assertion, the enabled-mode preflight over non-Validated clips, the
 read-only card-derived standalone-audio plan plus the rewritten wrapper's
 legacy parity, the effective decoded-audio content identity, the named
-shared-video signature, the versioned per-clip render provenance and the
-computed-reuse gate.
+shared-video signature, the seed-aware versioned per-clip render provenance
+(CA02-04), the computed-reuse gate with its bulk-seed admission, and the
+encoder-boundary fidelity of an 8,000-character applied prompt.
 
 The pure seam helpers are AST-extracted from ref2va_independent.py exactly like
 tests/test_project_autosave.py:21-25, so they load without torch or a ComfyUI
@@ -43,7 +44,7 @@ MAX_VIDEO_REFS = 3
 
 PKG = "ca01_render_seam_host"
 
-PROVENANCE_VERSION = 1
+PROVENANCE_VERSION = 2
 ENHANCED_MARKER = "enhanced"
 PROVENANCE_KEY = "render_provenance"
 PROVENANCE_VERSION_KEY = "render_provenance_version"
@@ -507,7 +508,16 @@ class ProvenanceTests(unittest.TestCase):
         self.provenance = self.seam["clip_render_provenance"]
         self.identity = self.seam["effective_audio_identity"]
 
-    def test_provenance_digest_tracks_conditioning_inputs(self):
+    def test_provenance_digest_tracks_conditioning_inputs_and_the_applied_seed(self):
+        """Successor of the replaced seed-independence assertion (plan CA02-04).
+
+        The digest **does** cover the sampler seed this execution would apply, so
+        a deliberately fresh seed can never be answered by its old render.  The
+        input-variant matrix and the version-field assertions of the replaced
+        test are preserved unchanged; the seed-independence half it used to pin
+        ("Neither the seed nor the proposal identity is an input") is retired by
+        the Test Lifecycle Declaration of CA02-04.
+        """
         audio_a = audio_value(b"\x00\x00\x00\x00" * 8)
         audio_b = audio_value(b"\x10\x00\x00\x00" * 8)
         soundtrack_a = audio_value(b"\x02\x00\x00\x00" * 8)
@@ -524,6 +534,7 @@ class ProvenanceTests(unittest.TestCase):
             kwargs = dict(
                 applied_prompt="A calm sunrise over the harbour.",
                 frame_count=120,
+                sampler_seed=7,
                 assignment=assignment,
                 picture_identities={1: "picture-content-1", 3: "picture-content-3"},
                 video_identities={1: "shared-video-signature-1"},
@@ -537,10 +548,13 @@ class ProvenanceTests(unittest.TestCase):
         base = digest()
         self.assertRegex(base, r"^[0-9a-f]{64}$")
         self.assertEqual(digest(), base, "identical inputs must produce an identical digest")
+        # The same sampler seed reproduces the same digest on every call.
+        self.assertEqual(digest(sampler_seed=7), base)
 
         variants = {
             "applied prompt": digest(applied_prompt="A stormy sunrise over the harbour."),
             "frame count": digest(frame_count=121),
+            "sampler seed": digest(sampler_seed=8),
             "picture identity": digest(picture_identities={1: "picture-content-2", 3: "picture-content-3"}),
             "video identity": digest(video_identities={1: "shared-video-signature-2"}),
             "audio slot list": digest(
@@ -564,20 +578,28 @@ class ProvenanceTests(unittest.TestCase):
                 self.assertNotEqual(value, base)
                 self.assertRegex(value, r"^[0-9a-f]{64}$")
 
+        # A seed is an integer identity: anything that cannot be coerced denies
+        # reuse exactly like an unknown media identity.
+        for unknown in (None, "", "not-a-seed", object()):
+            with self.subTest(uncoercible_seed=repr(unknown)):
+                self.assertIsNone(digest(sampler_seed=unknown))
+
         # A suppressed soundtrack (its video slot locally overridden, so it is
         # not in soundtrack_slots) does not participate.
         self.assertEqual(
             digest(soundtrack_identities={1: self.identity(soundtrack_a), 3: self.identity(soundtrack_b)}),
             base,
         )
-        # Neither the seed nor the proposal identity is an input: the digest
-        # cannot be invalidated by a re-seed or by a coverage expansion.
+        # The proposal identity still does not participate: a coverage expansion
+        # or a lock cannot invalidate a peer's checkpoint, and the parameter list
+        # names the applied sampler seed it now does cover.
         parameters = list(inspect.signature(self.provenance).parameters)
         self.assertEqual(
             parameters,
             [
                 "applied_prompt",
                 "frame_count",
+                "sampler_seed",
                 "assignment",
                 "picture_identities",
                 "video_identities",
@@ -620,10 +642,26 @@ class ProvenanceTests(unittest.TestCase):
         common = dict(
             applied_prompt="A calm sunrise over the harbour.",
             frame_count=FPS,
+            sampler_seed=7,
             assignment=assignment,
             picture_identities={1: "picture-content-1"},
             video_identities={},
             audio_offsets={1: 0.0},
+        )
+        # An uncoercible sampler seed is an unknown identity too.
+        self.assertIsNone(
+            self.provenance(
+                audio_identities={1: "audio-content"},
+                soundtrack_identities={1: "soundtrack-content"},
+                **{**common, "sampler_seed": "not-a-seed"},
+            )
+        )
+        self.assertIsNone(
+            self.provenance(
+                audio_identities={1: "audio-content"},
+                soundtrack_identities={1: "soundtrack-content"},
+                **{**common, "sampler_seed": None},
+            )
         )
         self.assertIsNone(
             self.provenance(audio_identities={1: None}, soundtrack_identities={1: "soundtrack-content"}, **common)
@@ -705,6 +743,60 @@ class ProvenanceTests(unittest.TestCase):
             (False, "provenance-unknown"),
         )
 
+        # An explicit bulk-seed request refuses a legacy checkpoint that records
+        # no provenance; Off keeps the same checkpoint's hard-reuse untouched.
+        self.assertEqual(
+            decide(
+                {},
+                current_provenance=current,
+                enhancement_active=False,
+                bulk_randomize=True,
+            ),
+            (False, "legacy-unmarked"),
+        )
+        self.assertEqual(
+            decide(
+                {"clip_id": "a", "computed": True},
+                current_provenance=current,
+                enhancement_active=False,
+                bulk_randomize=True,
+            ),
+            (False, "legacy-unmarked"),
+        )
+        self.assertEqual(
+            decide(
+                {},
+                current_provenance=current,
+                enhancement_active=False,
+                bulk_randomize=False,
+            ),
+            (True, "legacy-unmarked"),
+        )
+        # The bulk request does not defeat a checkpoint that does vouch for the
+        # seed this execution would apply; only the seed mismatch does.
+        self.assertEqual(
+            decide(
+                marked,
+                current_provenance=current,
+                enhancement_active=True,
+                bulk_randomize=True,
+            ),
+            (True, "provenance-match"),
+        )
+        # A version-1 record is never trusted: it reads as missing provenance.
+        self.assertEqual(
+            decide(
+                {
+                    ENHANCED_MARKER: True,
+                    PROVENANCE_VERSION_KEY: PROVENANCE_VERSION - 1,
+                    PROVENANCE_KEY: current,
+                },
+                current_provenance=current,
+                enhancement_active=True,
+            ),
+            (False, "provenance-missing"),
+        )
+
         # The primitive the gate builds on.
         self.assertTrue(matches(marked, current))
         self.assertFalse(matches(marked, "a-different-digest"))
@@ -752,6 +844,7 @@ class SharedVideoSignatureTests(unittest.TestCase):
         common = dict(
             applied_prompt="A calm sunrise over the harbour.",
             frame_count=5,
+            sampler_seed=7,
             assignment=assignment,
             picture_identities={},
             audio_offsets={},
@@ -962,12 +1055,27 @@ HOST_HELPERS = (
     "_align_frame_count",
     "_refs_signature",
     "_reference_count",
+    "_remap_numbered_tags",
 )
+
+# The tag patterns ``_remap_numbered_tags`` compiles at module level; the
+# encoder-boundary oracle drives the real remap, so they must be extracted too.
+HOST_PATTERN_CONSTANTS = ("_PICTURE_TAG_RE", "_VIDEO_TAG_RE", "_AUDIO_TAG_RE")
 
 
 def content_id(label):
     """A 64-hex content id, the only form ``_ref_id_is_safe`` accepts."""
     return hashlib.sha256(str(label).encode("utf-8")).hexdigest()
+
+
+def method_node(tree, class_name, name):
+    """The ``ast.FunctionDef`` of one method declared on one host class."""
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == name:
+                    return item
+    raise AssertionError(f"extender.py does not define {class_name}.{name}()")
 
 
 def host_namespace():
@@ -987,7 +1095,7 @@ def host_namespace():
         for node in tree.body
         if isinstance(node, ast.Assign)
         and any(
-            isinstance(target, ast.Name) and target.id == "_AUDIO_TAG_RE"
+            isinstance(target, ast.Name) and target.id in HOST_PATTERN_CONSTANTS
             for target in node.targets
         )
     ]
@@ -1095,7 +1203,13 @@ class RenderSeamHarness:
         self.resolver_calls = []
         self.identity_calls = []
         self.provenance_calls = []
+        self.provenance_kwargs = []
         self.decision_calls = []
+        self.decision_results = []
+        # Scripted ``full_batch_interrupt_requested`` answers (one per poll);
+        # an empty script keeps the pre-existing "never interrupted" behaviour.
+        self.interrupt_script = []
+        self.real_provenance = None
         self.host = host_namespace()
 
         self.package = types.ModuleType(PKG)
@@ -1141,7 +1255,8 @@ class RenderSeamHarness:
             "standalone_audio_calls", "state_clips", "dropped", "cache_plan_calls",
             "stored", "ref_pack_imports", "prompt_pack_imports", "cleanups",
             "local_video_loads", "local_audio_loads", "resolver_calls",
-            "identity_calls", "provenance_calls", "decision_calls",
+            "identity_calls", "provenance_calls", "provenance_kwargs",
+            "decision_calls", "decision_results", "interrupt_script",
         ):
             getattr(self, name).clear()
         self.log.infos.clear()
@@ -1165,12 +1280,16 @@ class RenderSeamHarness:
 
         def provenance(**kwargs):
             self.provenance_calls.append(kwargs.get("applied_prompt"))
+            self.provenance_kwargs.append(dict(kwargs))
             return original_provenance(**kwargs)
 
         def decision(descriptor, **kwargs):
             self.decision_calls.append(kwargs.get("current_provenance"))
-            return original_decision(descriptor, **kwargs)
+            result = original_decision(descriptor, **kwargs)
+            self.decision_results.append(result)
+            return result
 
+        self.real_provenance = original_provenance
         module.resolve_clip_slot_assignment = resolve
         module.effective_audio_identity = identity
         module.clip_render_provenance = provenance
@@ -1257,10 +1376,14 @@ class RenderSeamHarness:
         )
         d._write_json_atomic = self._write_json_atomic
         d.clear_full_batch_interrupt = lambda owner, mode="ref2va": None
-        d.full_batch_interrupt_requested = (
-            lambda owner, mode="ref2va", consume=False: False
-        )
+        d.full_batch_interrupt_requested = self._interrupt_requested
         d._cache_size_mb = lambda data_path, manifest_path: 0.0
+
+    def _interrupt_requested(self, owner, mode="ref2va", consume=False):
+        """Answer from ``interrupt_script`` so a resume can be exercised."""
+        if not self.interrupt_script:
+            return False
+        return bool(self.interrupt_script.pop(0))
 
     # -- recordings --------------------------------------------------------
     def _state_json(self, clips, prompt_pack_signature="", generation_mode=None,
@@ -1450,7 +1573,7 @@ class RenderSeamHarness:
     # -- driver ------------------------------------------------------------
     def run(self, *, clips, applied_prompts=None, enhancement_active=False,
             resolved_refs=None, kwargs=None, refs_json=None, run_mode="full_batch",
-            ref_pack=None):
+            ref_pack=None, bulk_randomize_seeds=False):
         return self.module.run(
             None,
             owner=self.owner,
@@ -1481,16 +1604,17 @@ class RenderSeamHarness:
             applied_prompts=applied_prompts,
             enhancement_active=enhancement_active,
             resolved_refs=resolved_refs,
+            bulk_randomize_seeds=bulk_randomize_seeds,
         )
 
 
-def checkpoint(clip_id, *, index=0, provenance=None, version=None, extra=None):
+def checkpoint(clip_id, *, index=0, provenance=None, version=None, extra=None, seed=7):
     descriptor = {
         "clip_id": str(clip_id),
         "index": int(index),
         "computed": True,
         "validated": False,
-        "generation_seed": 7,
+        "generation_seed": int(seed),
         "frames": 24,
     }
     if provenance is not None:
@@ -2301,6 +2425,361 @@ class RunSeamTests(unittest.TestCase):
                     self.assertEqual(
                         [item["clip_id"] for item in self.harness.stored], ["a"], label
                     )
+
+    # -- CA02-04: seed-aware render identity -------------------------------
+    def test_a_fresh_seed_is_never_answered_by_the_old_render(self):
+        """Scenarios 2 and 8: the digest covers the seed; only that clip drops."""
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        peer_before = copy.deepcopy(
+            next(item for item in state["segments"] if item["clip_id"] == "a")
+        )
+        self.harness.manifest = state
+
+        advanced = [make_clip("a", "CARD A"), make_clip("b", "CARD B", seed=8)]
+        result = self._run(
+            clips=advanced,
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertEqual([call["seed"] for call in self.harness.sampled], [8])
+        # The refused comparison is a provenance mismatch, not an unknown.
+        self.assertEqual(
+            [
+                decision
+                for decision in self.harness.decision_results
+                if decision[1] == "provenance-mismatch"
+            ],
+            [(False, "provenance-mismatch")],
+        )
+        # The peer keeps its descriptor and its bytes.
+        peer_after = next(
+            item for item in self.harness.manifest["segments"] if item["clip_id"] == "a"
+        )
+        self.assertEqual(peer_after, peer_before)
+        self.assertEqual(self.harness.cache_plan_calls, ["a", "b"])
+        stored = self.harness.stored[0]["kwargs"]
+        self.assertEqual(stored["generation_seed"], 8)
+        self.assertEqual(self._segments()["b"]["generation_seed"], 8)
+        self.assertIn(
+            "Clip 2: checkpoint re-rendered from the current prompt and references",
+            self._status(result),
+        )
+
+    def test_an_unchanged_seed_reuses_the_checkpoint_without_reaching_the_sampler(self):
+        """Scenario 3: same seed, same references, same prompt -> reuse."""
+        clips = [make_clip("a", "CARD A", seed=7)]
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.harness.manifest = state
+
+        result = self._run(
+            clips=[make_clip("a", "CARD A", seed=7)],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.stored, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a"])
+        self.assertEqual(self.harness.decision_results, [(True, "provenance-match")])
+        self.assertNotIn("re-rendered", self._status(result))
+
+    def test_a_one_clip_regeneration_reuses_every_peer(self):
+        """Scenario 4a: a prompt-only regenerate advances no seed."""
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        applied = {"a": "GEN A", "b": "GEN B"}
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            applied_prompts=dict(applied),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        peer_before = copy.deepcopy(
+            next(item for item in state["segments"] if item["clip_id"] == "a")
+        )
+        self.harness.manifest = state
+        self.assertEqual(
+            next(
+                item for item in state["segments"] if item["clip_id"] == "a"
+            )["generation_seed"],
+            7,
+        )
+
+        # The client rewrote B's entry and advanced no seed; the approval run
+        # applies the new entry with both seeds unchanged.
+        self._run(
+            clips=copy.deepcopy(clips),
+            applied_prompts={"a": "GEN A", "b": "GEN B REVISED"},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual(
+            [call["prompt"] for call in self.harness.conditioning], ["GEN B REVISED"]
+        )
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertEqual([call["seed"] for call in self.harness.sampled], [7])
+        peer_after = next(
+            item for item in self.harness.manifest["segments"] if item["clip_id"] == "a"
+        )
+        self.assertEqual(peer_after, peer_before)
+
+    def test_a_resumed_run_reuses_the_clip_an_interrupt_left_behind(self):
+        """Scenario 4b: an interrupt, then a resume that keeps the seed."""
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        self.harness.reset()
+        self.harness.interrupt_script = [True]
+        self.harness.run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["a"])
+        interrupted = copy.deepcopy(self.harness.manifest)
+        self.assertEqual(
+            [item["clip_id"] for item in interrupted["segments"]], ["a"]
+        )
+        self.assertEqual(interrupted["segments"][0]["generation_seed"], 7)
+
+        # The client keeps S for A, so the resumed run reuses it.
+        self.harness.reset()
+        self.harness.run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual([call["seed"] for call in self.harness.sampled], [7])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertIn("a", self.harness.cache_plan_calls)
+        self.assertEqual(
+            [item["clip_id"] for item in self.harness.manifest["segments"]], ["a", "b"]
+        )
+
+    def test_an_explicit_bulk_seed_request_refuses_a_legacy_checkpoint(self):
+        """Scenario 5 / AC3: bulk On refuses, bulk Off keeps today's hard reuse."""
+        self.harness.manifest = {"segments": [checkpoint("a")]}
+        result = self._run(
+            clips=[make_clip("a", "CARD A")],
+            refs_json={"refs": [picture("picture-1")]},
+            bulk_randomize_seeds=True,
+        )
+
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual(len(self.harness.sampled), 1)
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["a"])
+        self.assertEqual(self.harness.decision_results, [(False, "legacy-unmarked")])
+        self.assertIn(
+            "Clip 1: checkpoint re-rendered from the current prompt and references",
+            self._status(result),
+        )
+
+        # The Off parity: the same checkpoint is still hard-reused.
+        self.harness.manifest = {"segments": [checkpoint("a")]}
+        result = self._run(
+            clips=[make_clip("a", "CARD A")],
+            refs_json={"refs": [picture("picture-1")]},
+        )
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a"])
+        self.assertEqual(self.harness.provenance_calls, [])
+        self.assertNotIn("re-rendered", self._status(result))
+
+    def test_a_version_1_record_is_distrusted_once_and_rewritten(self):
+        """Scenario 6 / AC4: the previous provenance version is not trusted."""
+        state = self._bootstrap(
+            clips=[make_clip("a", "CARD A")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.assertEqual(state["segments"][0][PROVENANCE_VERSION_KEY], PROVENANCE_VERSION)
+        state["segments"][0][PROVENANCE_VERSION_KEY] = PROVENANCE_VERSION - 1
+        self.harness.manifest = state
+
+        self._run(
+            clips=[make_clip("a", "CARD A")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual(len(self.harness.sampled), 1)
+        self.assertEqual(self.harness.decision_results, [(False, "provenance-missing")])
+        self.assertEqual(self._segments()["a"][PROVENANCE_VERSION_KEY], PROVENANCE_VERSION)
+
+        # Rewritten once: the same submission then reuses it.
+        self.harness.reset()
+        self._run(
+            clips=[make_clip("a", "CARD A")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+
+    def test_a_filled_checkpoint_records_the_sampled_seed_and_its_digest(self):
+        """Scenario 7 / AC5: recorded seed and recomputable version-2 digest."""
+        clips = [make_clip("a", "CARD A", seed=4242)]
+        self._run(
+            clips=clips,
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        descriptor = self._segments()["a"]
+        stored = self.harness.stored[0]["kwargs"]
+        self.assertEqual(stored["generation_seed"], 4242)
+        self.assertEqual(self.harness.sampled[0]["seed"], 4242)
+        self.assertEqual(stored["generation_seed"], self.harness.sampled[0]["seed"])
+        self.assertEqual(descriptor["generation_seed"], 4242)
+        self.assertEqual(descriptor[PROVENANCE_VERSION_KEY], PROVENANCE_VERSION)
+        self.assertEqual(descriptor[PROVENANCE_KEY], stored["render_provenance"])
+        # The two values cannot disagree: the digest folds the same seed.
+        self.assertEqual(self.harness.provenance_kwargs[-1]["sampler_seed"], 4242)
+        self.assertEqual(
+            self.harness.real_provenance(**self.harness.provenance_kwargs[-1]),
+            descriptor[PROVENANCE_KEY],
+        )
+
+    def test_the_full_applied_prompt_reaches_the_conditioning_seam_unchanged(self):
+        """Scenario 9 / AC6: 8,000 characters, byte-identical, documented remap."""
+        marker = "⟪TAIL-MARKER-9f3c⟫"
+        unit = (
+            "<Picture 0> <Picture 9> <Video 9> <Audio 3> <b>markup</b> --> "
+            "{curly} 100% & more café — 日本語 — 🎬 line break follows\n"
+        )
+        prompt = (unit * (8000 // len(unit) + 1))[: 8000 - len(marker)] + marker
+        self.assertEqual(len(prompt), 8000)
+        self.assertTrue(prompt.endswith(marker))
+
+        self._run(
+            clips=[make_clip("a", "CARD A")],
+            applied_prompts={"a": prompt},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        captured = self.harness.conditioning[-1]["prompt"]
+        self.assertEqual(len(captured), 8000)
+        self.assertEqual(captured, prompt)
+        self.assertEqual(captured.encode("utf-8"), prompt.encode("utf-8"))
+        self.assertTrue(captured.endswith(marker))
+        # Nothing was sliced out of the digest either: the recorded provenance
+        # recomputes from this exact prompt.
+        self.assertEqual(
+            self.harness.real_provenance(**self.harness.provenance_kwargs[-1]),
+            self._segments()["a"][PROVENANCE_KEY],
+        )
+
+        # The documented remap is the only transformation: a prompt whose
+        # numbered tags are absent or unmapped is returned unchanged apart from
+        # nothing at all, so the tail marker survives it byte for byte.
+        remap = self.harness.host["_remap_numbered_tags"]
+        self.assertEqual(remap(prompt, [1], [], [1], 0), prompt)
+        numbered = "A <Picture 3> B <Video 2> C <Audio 2> D " + marker
+        self.assertEqual(
+            remap(numbered, [3], [2], [2], 0),
+            "A <Picture 1> B <Video 1> C <Audio 1> D " + marker,
+        )
+        # Only the documented spans move: every other character is preserved.
+        self.assertEqual(
+            remap(numbered, [], [], [], 0),
+            numbered,
+        )
+        self.assertEqual(len(remap(numbered, [3], [2], [2], 0)), len(numbered))
+
+    def test_extend_forwards_the_bulk_seed_request_to_both_ref2va_call_sites(self):
+        """Scenario 10 / AC5: the plumbing pin for the appended widget."""
+        tree = ast.parse((ROOT / "extender.py").read_text(encoding="utf-8"))
+        extend = method_node(tree, "MiniMaxH3Extender", "extend")
+        arguments = [argument.arg for argument in extend.args.args]
+        self.assertEqual(arguments[-1], "bulk_randomize_seeds")
+        self.assertEqual(arguments[-2], "enhancement_approval")
+        default = extend.args.defaults[-1]
+        self.assertIsInstance(default, ast.Constant)
+        self.assertIs(default.value, False)
+
+        # It is normalised with bool(...) in the existing normalisation block.
+        normalised = [
+            node
+            for node in ast.walk(extend)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "bulk_randomize_seeds"
+            and isinstance(node.value, ast.Call)
+            and called_name(node.value) == "bool"
+        ]
+        self.assertEqual(len(normalised), 1)
+        self.assertIsInstance(normalised[0].value.args[0], ast.Name)
+        self.assertEqual(normalised[0].value.args[0].id, "bulk_randomize_seeds")
+
+        # The enabled branch's render_inputs carries it verbatim.
+        enhanced_calls = [
+            node
+            for node in ast.walk(extend)
+            if isinstance(node, ast.Call) and called_name(node) == "_extend_enhanced"
+        ]
+        self.assertEqual(len(enhanced_calls), 1)
+        render_inputs = next(
+            keyword.value
+            for keyword in enhanced_calls[0].keywords
+            if keyword.arg == "render_inputs"
+        )
+        pairs = {
+            key.value: value
+            for key, value in zip(render_inputs.keys, render_inputs.values)
+        }
+        self.assertIn("bulk_randomize_seeds", pairs)
+        self.assertIsInstance(pairs["bulk_randomize_seeds"], ast.Name)
+        self.assertEqual(pairs["bulk_randomize_seeds"].id, "bulk_randomize_seeds")
+
+        # The Off independent-renderer dispatch forwards it verbatim too.
+        dispatch = [
+            node
+            for node in ast.walk(extend)
+            if isinstance(node, ast.Call)
+            and called_name(node) == "_run_ref2va_independent"
+        ]
+        self.assertEqual(len(dispatch), 1)
+        forwarded = [
+            keyword
+            for keyword in dispatch[0].keywords
+            if keyword.arg == "bulk_randomize_seeds"
+        ]
+        self.assertEqual(len(forwarded), 1)
+        self.assertIsInstance(forwarded[0].value, ast.Name)
+        self.assertEqual(forwarded[0].value.id, "bulk_randomize_seeds")
+
+        # The FL2VA and Motion-Context-on dispatches are deliberately unchanged.
+        fl2va = method_node(tree, "MiniMaxH3Extender", "_extend_fl2va")
+        self.assertNotIn("bulk_randomize_seeds", ast.unparse(fl2va))
+        self.assertEqual(
+            len(
+                [
+                    node
+                    for node in ast.walk(extend)
+                    if isinstance(node, ast.Call) and called_name(node) == "_extend_fl2va"
+                ]
+            ),
+            1,
+        )
 
 
 if __name__ == "__main__":
