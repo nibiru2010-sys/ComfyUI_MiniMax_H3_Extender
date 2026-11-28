@@ -7437,6 +7437,13 @@ const ENHANCEMENT_CLIENT_ID_WAIT_MS = 8000;
 const ENHANCEMENT_CLIENT_ID_TIMEOUT_MESSAGE =
     "ComfyUI has not supplied this browser's client id, so the prompt-only pass was not "
     + "submitted. Reload the page or reconnect, then click Prepare prompts again.";
+// The serializer wait is bounded the same way: a serializer that never settles must not hold
+// the node's reservation forever, because that disables every control with no recovery but a
+// reload (the dead-control class the client-id wait was already bounded against).
+const ENHANCEMENT_SERIALIZER_WAIT_MS = 15000;
+const ENHANCEMENT_SERIALIZER_TIMEOUT_MESSAGE =
+    "ComfyUI's graph serializer did not finish in time, so the prompt-only pass was not "
+    + "submitted. Click Prepare prompts again.";
 const ENHANCEMENT_MANUAL_MODE_MESSAGE =
     "Prepare and Regenerate are available in Review first. Switch Mode to Review first to "
     + "prepare prompts.";
@@ -8784,6 +8791,37 @@ async function promptOnlyApiCopy(node, envelopeText) {
     return { workflow, output };
 }
 
+// The bounded serializer wait is a function so a DOM-less harness can shorten it without
+// sleeping, exactly like `enhancementClientIdWaitMs`.
+function enhancementSerializerWaitMs() {
+    return ENHANCEMENT_SERIALIZER_WAIT_MS;
+}
+
+// Wait for the serializer copy, but never longer than the bound. A serializer that never
+// settles is abandoned with the bounded failure: the caller's `finally` releases the
+// reservation and repaints, and a copy that arrives after the bound is discarded instead of
+// being posted late. A rejection is the same bounded failure, never an unhandled rejection.
+function awaitBoundedSerializerCopy(promise) {
+    return new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        const settle = (value) => {
+            if (done) return;
+            done = true;
+            if (timer && typeof clearTimeout === "function") clearTimeout(timer);
+            resolve(value);
+        };
+        const wait = Math.max(0, Math.trunc(Number(enhancementSerializerWaitMs()) || 0));
+        if (wait > 0 && typeof setTimeout === "function") {
+            timer = setTimeout(() => settle({ error: ENHANCEMENT_SERIALIZER_TIMEOUT_MESSAGE }), wait);
+        }
+        Promise.resolve(promise).then(
+            (value) => settle(value && typeof value === "object" ? value : { error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE }),
+            () => settle({ error: ENHANCEMENT_SUBMISSION_FAILED_MESSAGE }),
+        );
+    });
+}
+
 // Submit one Manual prompt-only action immediately, as one `/prompt` call.
 //
 // The direct api.queuePrompt path is the only call that forwards
@@ -8854,32 +8892,58 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     // an outstanding render admission of an ordinary submission.
     rememberPromptOnlyEnhancementIdentity(runtime, nonce);
 
-    const copy = await promptOnlyApiCopy(node, enhancementCarrierText(envelope));
-    // Retired while the host serialized: the user has already changed the inputs, so the
-    // stale copy is never posted. The invalidation released this reservation.
-    if (enhancementReservation(runtime) !== reservation) return false;
-    if (copy.error) {
-        releaseEnhancementReservation(runtime, reservation);
-        enhancement.message = capEnhancementText(copy.error, ENHANCEMENT_MESSAGE_LIMIT);
+    // Everything from the serializer wait through the POST is one guarded region: the
+    // reservation is released on every exit path — including a throw in the copy assembly
+    // (for example a non-JSON-serializable serialized output) and a serializer that never
+    // settles — so no failure can leave Prepare, Regenerate and Approve disabled forever.
+    let copy = null;
+    let submitted = null;
+    let failure = "";
+    try {
+        copy = await awaitBoundedSerializerCopy(
+            promptOnlyApiCopy(node, enhancementCarrierText(envelope)),
+        );
+        // Retired while the host serialized: the user has already changed the inputs, so the
+        // stale copy is never posted. The invalidation released this reservation.
+        if (enhancementReservation(runtime) !== reservation) return false;
+        if (copy.error) {
+            failure = String(copy.error);
+        } else {
+            enhancement.message = "";
+            try {
+                submitted = await client.queuePrompt(
+                    0,
+                    { output: copy.output, workflow: copy.workflow },
+                    { partialExecutionTargets: [PROMPT_ONLY_SINK_ID] },
+                );
+            } catch (_) {
+                submitted = null;
+            }
+            // Retired while the POST was in flight: the host may already be executing it, so
+            // the returned prompt id is dropped here and its nonce stays retired. Nothing is
+            // bound.
+            if (enhancementReservation(runtime) !== reservation) return false;
+        }
+    } catch (_) {
+        // A throw outside the serializer's own inner guard is still a bounded submission
+        // failure, never a stuck reservation.
+        failure = ENHANCEMENT_SUBMISSION_FAILED_MESSAGE;
+    } finally {
+        // Released exactly once on every exit path of this submission, including the early
+        // returns above (whose invalidation already released it, making this a no-op) and the
+        // bounded serializer timeout.
+        if (enhancementReservation(runtime) === reservation) {
+            releaseEnhancementReservation(runtime, reservation);
+        }
+    }
+    if (failure) {
+        // Painted after the release above, so the controls are usable again in the same
+        // repaint that reports the bounded failure.
+        enhancement.message = capEnhancementText(failure, ENHANCEMENT_MESSAGE_LIMIT);
         paintEnhancementRegion(node, runtime);
         return false;
     }
-    enhancement.message = "";
-    let submitted = null;
-    try {
-        submitted = await client.queuePrompt(
-            0,
-            { output: copy.output, workflow: copy.workflow },
-            { partialExecutionTargets: [PROMPT_ONLY_SINK_ID] },
-        );
-    } catch (_) {
-        submitted = null;
-    }
     const promptId = String(submitted?.prompt_id ?? "");
-    // Retired while the POST was in flight: the host may already be executing it, so the
-    // returned prompt id is dropped here and its nonce stays retired. Nothing is bound.
-    if (enhancementReservation(runtime) !== reservation) return false;
-    releaseEnhancementReservation(runtime, reservation);
     // The pass can finish before this response reaches the frontend: the host delivers the
     // proposal (or a terminal outcome) for this nonce through `executed`/history while the
     // POST is still in flight. Such a submission is already terminal, so its own tail must
@@ -10286,12 +10350,16 @@ function settleEnhancementAfterExecution(kind, detail, promptId = "") {
         const runtime = node.__h3Extender;
         if (!runtime) continue;
         // A prompt-only pass recorded no seed admission, so its terminal event must not
-        // consume the admission of an ordinary render that is still outstanding.
+        // consume the admission of an ordinary render that is still outstanding. A pass that
+        // fails or is interrupted before its POST response has been bound has no registry
+        // record yet, but it is exactly the submission that holds the reservation: the only
+        // outstanding submission without a registry record is the reserved prompt-only one.
         const promptOnlyRecord = key ? pendingInFlight(runtime).get(key) : null;
+        const promptOnlyReserved = Boolean(enhancementReservation(runtime));
         const released = key ? releaseInFlight(runtime, key, kind === "interrupted" ? "interrupted" : "error", detail) : false;
         // A failed or interrupted execution earned no seed: restore the admission snapshot
         // for the node the event names, so the next run reuses the recorded seeds.
-        if (target === node && !promptOnlyRecord && restoreSeedAdmission(runtime)) {
+        if (target === node && !promptOnlyRecord && !promptOnlyReserved && restoreSeedAdmission(runtime)) {
             updateHidden(node, runtime);
         }
         if (!released && !settleEnhancementRuntime(runtime, kind, detail)) continue;

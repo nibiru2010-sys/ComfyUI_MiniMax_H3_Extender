@@ -1130,6 +1130,48 @@ test("a rejected serializer produces the bounded failure and keeps the proposal"
     assert.equal(f.host.submissions.length, 1);
 });
 
+// R3-N1: the serializer wait is bounded. A serializer that never settles must release the
+// reservation with a bounded failure and recover the controls, instead of leaving every
+// Manual action disabled forever with no recovery but a reload.
+test("a serializer that never settles releases the reservation with a bounded failure", async () => {
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.readyProposal();
+    // The production wait is bounded; this test reads the same bound through the module's own
+    // knob so it does not sleep for the real interval.
+    f.run("enhancementSerializerWaitMs = () => 20");
+    let releaseSerializer = null;
+    f.app.graphToPrompt = () => new Promise((resolve) => { releaseSerializer = resolve; });
+
+    // A bound on the assertion itself: before the fix the click hangs forever, and a hung
+    // test process would hide the failure instead of reporting it.
+    let hungTimer = null;
+    const hung = new Promise((resolve) => {
+        hungTimer = setTimeout(() => resolve("hung"), 2000);
+    });
+    const settled = await Promise.race([f.submit("prepare", "all"), hung]);
+    clearTimeout(hungTimer);
+
+    assert.equal(settled, false, "the bounded wait fails the click instead of hanging forever");
+    assert.equal(f.host.submissions.length, 0,
+        "nothing is posted for a serializer that never settles");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false,
+        "the reservation is released, not leaked");
+    assert.equal(f.byNav("extender.prompt-enhancement.prepare").disabled, false,
+        "Prepare returns to enabled");
+    assert.equal(f.byNav(APPROVE).disabled, false, "Approve returns to enabled");
+    assert.equal(f.enhancement().status, "ready", "the previous proposal stays reviewable");
+    assert.equal(f.enhancement().identity, IDENTITY);
+    assert.ok(f.previewText().includes(ENTRIES[0].prompt), "the proposal is unchanged");
+    assert.ok(f.noticeText().length > 0 && f.noticeText().length <= 320, "the message is bounded");
+
+    // A copy that arrives after the bound is discarded, never posted late.
+    releaseSerializer(f.apiCopy());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(f.host.submissions.length, 0, "a late serializer result is never posted");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false,
+        "the late resolve takes no second reservation");
+});
+
 // ---------------------------------------------------------------- 13a. early completion ordering
 
 // The host acceptance's C5: the prompt-only pass finished before its own `POST /prompt`
@@ -1250,6 +1292,63 @@ test("an early completion does not consume a queued render's seed admission", as
     assert.equal(await pending, true);
     assert.equal(f.enhancement().status, "ready");
     assert.equal(f.byNav(APPROVE).disabled, false);
+});
+
+// R3-N2: the recorded-prompt-only guard does not cover a pass that fails before its POST
+// response has been bound (there is no registry record yet). That pass still holds the
+// reservation, so its terminal event must not consume an outstanding render's admission.
+test("an early prompt-only terminal event does not consume a queued render's seed admission", async () => {
+    const f = await fixture({
+        clips: [clip("clip_1", 10), clip("clip_2", 20)],
+        enhancementMode: "automatic",
+        motionContext: false,
+    });
+    f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21],
+        "the queued render advanced its seeds");
+    assert.equal(f.run("node.__h3Extender.seedAdmissions.length"), 1,
+        "the render has one outstanding admission");
+
+    const select = f.byNav(MODE);
+    select.value = "review_first";
+    select.dispatch("change");
+    const post = heldPromptPost(f);
+    const pending = f.submit("prepare", "all");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(post.posted(), true, "the POST is in flight");
+    assert.equal(f.run("Boolean(node.__h3Extender.enhancementReservation)"), true,
+        "the prompt-only submission still holds its reservation");
+    assert.deepEqual(f.inFlightKeys(), [],
+        "no registry record exists before the POST response");
+
+    // The host reports the prompt-only pass's terminal failure before the response arrives.
+    // The event names the Extender and a prompt id the registry has never seen.
+    f.emit("execution_error", {
+        node_id: Number(EXTENDER_ID),
+        prompt_id: "prompt-early-terminal",
+        exception_message: "stand-in render boundary",
+    });
+
+    assert.equal(f.run("node.__h3Extender.seedAdmissions.length"), 1,
+        "the render's admission is still outstanding");
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21],
+        "the queued render's rolled seeds are untouched");
+
+    // The response binds that same prompt id; the pass settles, and the render's admission
+    // must survive that settle too (it is not the prompt-only pass's to consume).
+    post.release("prompt-early-terminal");
+    assert.equal(await pending, true, "the accepted submission still completes");
+    assert.deepEqual(f.inFlightKeys(), ["prompt-early-terminal"]);
+    f.emit("execution_error", {
+        node_id: Number(EXTENDER_ID),
+        prompt_id: "prompt-early-terminal",
+        exception_message: "stand-in render boundary",
+    });
+    assert.deepEqual(f.inFlightKeys(), [], "the recorded terminal event releases the pass");
+    assert.equal(f.run("node.__h3Extender.seedAdmissions.length"), 1,
+        "the render's admission survives the prompt-only settle");
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21],
+        "the render's rolled seeds are still the ones it submitted");
 });
 
 test("a response that arrives before the payload settles in the same reviewable state", async () => {

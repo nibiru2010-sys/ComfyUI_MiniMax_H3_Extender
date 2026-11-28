@@ -209,6 +209,14 @@ Observations:
 - Checks: **PASS** (12/12 pass).
 - Failed checks: []
 
+**What "12/12 PASS" does not claim.** The headline is about the twelve boolean checks above; it is not a claim of a clean end-to-end render. Three recorded observations belong beside the headline, and they are explained in "Limitations and non-claims":
+
+- **Two `execution_error` entries in the recorded host history.** Each graph's C5 leg records one entry with `status_str: "error"`, `completed: false` and `message_kinds: execution_cached|execution_error|execution_start` (review-first `seq: 2`, automatic `seq: 2`). It is the recording stand-in's render boundary — the stand-in classes cannot sample or export — not a failure of the approval submission itself; C5's boolean covers the submission carrying the approval and making no further provider call.
+- **`enhancement_message_after: "Prompt enhancement stopped: 'dict' object has no attribute 'encode'"`** appears in the Review-first graph's C4 `automatic` sub-observation (phase "late", where `status_text_before` and `status_text_after` are the same value); the Automatic graph's C4 phase is "early" and its message is empty. This is again the stand-in render boundary, not a check failure.
+- **`mode_reselected_before_manual: true` on the Automatic-authored graph (O4).** That run selects Review first through the graph's own Mode control before the Manual legs, because Manual actions are Review-first only. O4's PASS is about the graph loading in its authored mode with no load-time mode loss and about the Manual controls' state on load; it does not claim the title's "no mode reselect before the Manual click" for the Automatic graph. The Review-first graph's O4 records `mode_reselected_before_manual: false`.
+
+None of these observations contradicts any check's boolean, so the acceptance stands as recorded: 12/12 on the twelve checks, with the stand-in render boundary and the Automatic-graph mode reselection declared as above.
+
 
 ## Cleanup verification
 
