@@ -10,10 +10,12 @@ one clip never invalidates any other clip merely because of timeline position.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 SEQUENCE_MODE = "ref2va_independent"
@@ -580,19 +582,194 @@ def _stable_standalone_audio_clip_plan(clips, ref_audios, manifest):
     time this independent timeline sees it. Existing pins are never shifted by
     reordering/insertion; newly introduced clips use the normal current-timeline
     offset as their initial value.
+
+    The pinning rule itself lives in ``pin_audio_plan`` so an enabled-mode
+    prepare pass can resolve the exact same plan without persisting it.
     """
     from . import extender as e
 
-    base_plan = e._build_standalone_audio_clip_plan(clips, ref_audios)
     raw_pins = manifest.get("independent_audio_offsets") if isinstance(manifest, dict) else None
-    pins = raw_pins if isinstance(raw_pins, dict) else {}
+    return pin_audio_plan(
+        e._build_standalone_audio_clip_plan(clips, ref_audios), clips, raw_pins
+    )
+
+
+# --- Shared per-clip conditioning seam -------------------------------------
+#
+# The request builder and the render loop must agree on exactly which
+# references, reference-video soundtracks and standalone-audio slots a clip
+# conditions on, and on a versioned digest of that conditioning, so a computed
+# checkpoint can only be reused for the inputs that produced it. Everything
+# below is pure: it takes plain values (dicts/lists/decoded AUDIO mappings) and
+# never writes, decodes, logs a user path or mutates its inputs.
+
+PROVENANCE_VERSION = 1
+ENHANCED_MARKER = "enhanced"
+PROVENANCE_KEY = "render_provenance"
+PROVENANCE_VERSION_KEY = "render_provenance_version"
+
+
+def _canonical_json_bytes(value) -> bytes:
+    """Serialize ``value`` as canonical (sorted-key, compact, UTF-8) JSON bytes."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class SlotAssignment:
+    """Effective logical reference/audio slots for one clip after the overlay.
+
+    Consumed by attribute (``assignment.audio_slots`` and friends), so the
+    request builder, the media accounting and the render loop cannot disagree.
+    """
+
+    picture_slots: tuple = ()
+    video_slots: tuple = ()
+    audio_slots: tuple = ()
+    local_audio_slots: tuple = ()
+    soundtrack_slots: tuple = ()
+    local_visual: bool = False
+    video_fps_hints: tuple = ()
+
+
+def resolve_clip_slot_assignment(
+    *,
+    refs,
+    ref_videos,
+    ref_video_audios,
+    local_refs,
+    standalone_audio_slots,
+    clip_index,
+    fps=None,
+) -> SlotAssignment:
+    """Resolve one clip's effective logical reference slots without decoding.
+
+    Mirrors the render loop's overlay exactly: a clip-local picture/video at
+    logical slot *n* replaces the shared value at that slot (it never becomes a
+    second slot), a clip-local video forces that slot's FPS hint (reported in
+    ``video_fps_hints`` when ``fps`` is supplied) and suppresses the paired
+    shared soundtrack, and a clip-local AUDIO adds or replaces its slot with a
+    pinned 0.0 offset.
+
+    ``soundtrack_slots`` records the shared reference-video soundtracks that
+    survive the overlay and therefore still feed conditioning through
+    ``_prepare_shared_refs(ref_video_audios=...)``. ``clip_index`` is accepted
+    so every call site passes the clip it resolves; this resolver emits no
+    log lines (the override warnings stay in the render path).
+    """
+    local = local_refs if isinstance(local_refs, dict) else {}
+
+    active_picture_slots = {
+        slot for slot, value in enumerate(refs or [], start=1) if value is not None
+    }
+    active_video_slots = {
+        slot for slot, value in enumerate(ref_videos or [], start=1) if value is not None
+    }
+    shared_soundtrack_slots = {
+        slot
+        for slot, value in enumerate(ref_video_audios or [], start=1)
+        if value is not None
+    }
+
+    local_audio_slots = set()
+    video_fps_hints = []
+    local_visual = False
+
+    for item in local.get("images") or []:
+        active_picture_slots.add(int(item["slot"]))
+        local_visual = True
+
+    for item in local.get("videos") or []:
+        slot = int(item["slot"])
+        active_video_slots.add(slot)
+        # A clip-local video replaces the shared soundtrack at its own slot; a
+        # soundtrack that no active video carries never feeds conditioning.
+        shared_soundtrack_slots.discard(slot)
+        local_visual = True
+        if fps is not None:
+            video_fps_hints.append((slot, float(fps)))
+
+    for item in local.get("audios") or []:
+        local_audio_slots.add(int(item["slot"]))
+
+    audio_slots = {int(slot) for slot in (standalone_audio_slots or [])} | local_audio_slots
+
+    return SlotAssignment(
+        picture_slots=tuple(sorted(active_picture_slots)),
+        video_slots=tuple(sorted(active_video_slots)),
+        audio_slots=tuple(sorted(audio_slots)),
+        local_audio_slots=tuple(sorted(local_audio_slots)),
+        soundtrack_slots=tuple(sorted(shared_soundtrack_slots & active_video_slots)),
+        local_visual=bool(local_visual),
+        video_fps_hints=tuple(sorted(video_fps_hints)),
+    )
+
+
+def clip_media_accounting(assignment) -> dict:
+    """Common per-clip media accounting: pictures + videos + fixed audios.
+
+    ``mixed`` is exactly ``_reference_count(clip_refs) +
+    active_clip_video_count + selected_ref_audio_count`` for the same overlay:
+    a clip-local reference replaces a slot instead of adding one.
+    """
+    pictures = len(assignment.picture_slots)
+    videos = len(assignment.video_slots)
+    audios = len(assignment.audio_slots)
+    return {
+        "pictures": pictures,
+        "videos": videos,
+        "audios": audios,
+        "mixed": pictures + videos + audios,
+    }
+
+
+def assert_clip_media_limit(clip_index, accounting, max_items) -> None:
+    """Raise the existing user-facing mixed-reference error for one clip.
+
+    ``clip_index`` is zero-based, like the render loop's ``enumerate`` index,
+    so the message keeps naming the user's 1-based clip number.
+    """
+    mixed = int(accounting.get("mixed", 0))
+    if mixed > int(max_items):
+        raise ValueError(
+            f"MiniMax H3 Extender: Clip {int(clip_index) + 1} has {mixed} mixed references; "
+            f"MiniMax H3 supports at most {int(max_items)}."
+        )
+
+
+def preflight_enabled_media(clips, assignments, max_items) -> None:
+    """Assert the media limit for every non-Validated clip before any work.
+
+    ``assignments`` holds one resolved ``SlotAssignment`` per clip in clip
+    order; each is measured with the same ``clip_media_accounting`` the render
+    loop uses. Validated clips hard-skip before the render loop's own check, so
+    they are skipped here too. The first overflowing clip raises; nothing is
+    sampled and nothing is written.
+    """
+    for index, clip in enumerate(clips or []):
+        if bool((clip or {}).get("validated", False)):
+            continue
+        assert_clip_media_limit(
+            index, clip_media_accounting(assignments[index]), max_items
+        )
+
+
+def pin_audio_plan(base_plan, clips, pins):
+    """Pin standalone-audio offsets to stable clip ids (pure core of the plan).
+
+    Existing per-clip pins win, missing slots take the base plan's
+    current-timeline offset, and obsolete slot pins are trimmed. The third
+    value reports whether persisting ``pins`` would change anything.
+    """
+    raw_pins = pins
     pins = {
         str(clip_id): {
             str(slot): float(offset)
             for slot, offset in (slot_map.items() if isinstance(slot_map, dict) else [])
             if str(slot).isdigit()
         }
-        for clip_id, slot_map in pins.items()
+        for clip_id, slot_map in (raw_pins if isinstance(raw_pins, dict) else {}).items()
         if str(clip_id)
     }
 
@@ -626,6 +803,274 @@ def _stable_standalone_audio_clip_plan(clips, ref_audios, manifest):
             changed = True
         out.append((selected, list(slots), resolved))
     return out, pins, changed
+
+
+def readonly_audio_plan(base_plan, clips, manifest):
+    """Resolve the pinned audio plan without persisting anything.
+
+    Returns ``pin_audio_plan``'s exact three-tuple, so the third value still
+    reports whether the renderer's persistence would change anything while
+    nothing is written. The returned plan equals the plan the renderer computes
+    on the next run, because the values it would pin are exactly the
+    current-timeline offsets.
+    """
+    raw_pins = manifest.get("independent_audio_offsets") if isinstance(manifest, dict) else None
+    return pin_audio_plan(base_plan, clips, raw_pins)
+
+
+def effective_audio_identity(audio) -> str | None:
+    """Content identity of one decoded AUDIO value, or ``None`` when unknown.
+
+    Coerces the waveform to a contiguous CPU float32 array and hashes a
+    versioned header (dtype, shape, sample rate) followed by the raw sample
+    bytes. ``None`` (an *unknown* identity, never a substituted constant) is
+    returned for a value that is not an AUDIO mapping, a missing waveform, or
+    samples that cannot be produced.
+    """
+    get = getattr(audio, "get", None)
+    if not callable(get):
+        return None
+    waveform = get("waveform")
+    if waveform is None:
+        return None
+    try:
+        sample_rate = int(get("sample_rate"))
+    except (TypeError, ValueError):
+        return None
+
+    try:
+        tensor = waveform
+        to = getattr(tensor, "to", None)
+        if callable(to):
+            tensor = to("cpu")
+        contiguous = getattr(tensor, "contiguous", None)
+        if callable(contiguous):
+            tensor = contiguous()
+        numpy = getattr(tensor, "numpy", None)
+        if not callable(numpy):
+            return None
+        array = numpy()
+        astype = getattr(array, "astype", None)
+        if callable(astype):
+            array = astype("float32")
+        shape = [int(dim) for dim in getattr(array, "shape", ())]
+        dtype = str(getattr(array, "dtype", "float32"))
+        tobytes = getattr(array, "tobytes", None)
+        if not callable(tobytes):
+            return None
+        samples = bytes(tobytes())
+    except Exception:
+        return None
+
+    header = _canonical_json_bytes(
+        {
+            "v": PROVENANCE_VERSION,
+            "dtype": dtype,
+            "shape": shape,
+            "sample_rate": sample_rate,
+        }
+    )
+    digest = hashlib.sha256()
+    digest.update(header)
+    digest.update(samples)
+    return digest.hexdigest()
+
+
+def shared_video_signature(video) -> str | None:
+    """Structural + sampled-frame identity of one shared reference video.
+
+    A shared reference video has no cheap full-content digest (H3 downsamples
+    long references inside ``MAX_REF_VIDEO_FRAMES``), so this hashes the
+    versioned shape/dtype/frame count plus the raw bytes of the first, middle
+    and last frame. ``None`` means the frames could not be read, which makes the
+    caller deny reuse instead of assuming equality.
+    """
+    try:
+        shape = getattr(video, "shape", None)
+        if shape is None:
+            return None
+        shape = [int(dim) for dim in shape]
+        dtype = getattr(video, "dtype", None)
+        if dtype is None:
+            return None
+        dtype = str(dtype)
+        frames = shape[0] if shape else 0
+    except Exception:
+        return None
+    if frames < 1:
+        return None
+
+    samples = []
+    for index in (0, frames // 2, frames - 1):
+        try:
+            frame = video[index]
+            numpy = getattr(frame, "numpy", None)
+            if callable(numpy):
+                frame = numpy()
+            tobytes = getattr(frame, "tobytes", None)
+            if not callable(tobytes):
+                return None
+            digest = hashlib.sha256(bytes(tobytes())).hexdigest()
+        except Exception:
+            return None
+        samples.append([int(index), digest])
+
+    return hashlib.sha256(
+        _canonical_json_bytes(
+            {
+                "v": PROVENANCE_VERSION,
+                "shape": shape,
+                "dtype": dtype,
+                "frames": frames,
+                "samples": samples,
+            }
+        )
+    ).hexdigest()
+
+
+def clip_render_provenance(
+    *,
+    applied_prompt,
+    frame_count,
+    assignment,
+    picture_identities,
+    video_identities,
+    audio_offsets,
+    audio_identities,
+    soundtrack_identities,
+) -> str | None:
+    """Versioned digest of everything the sampler conditions on for one clip.
+
+    Covers the applied prompt, the effective frame count, the picture/video
+    content signatures, the surviving reference-video soundtracks and the fixed
+    standalone-audio slots with their pinned offsets and content identities.
+    ``None`` means at least one participating identity is unavailable, so the
+    caller must deny reuse rather than compare an unknown with a constant.
+    """
+    try:
+        pictures_by_slot = dict(picture_identities or {})
+        videos_by_slot = dict(video_identities or {})
+        soundtracks_by_slot = dict(soundtrack_identities or {})
+        audios_by_slot = dict(audio_identities or {})
+        offsets_by_slot = dict(audio_offsets or {})
+    except (TypeError, ValueError):
+        return None
+
+    try:
+        frames = int(frame_count)
+    except (TypeError, ValueError):
+        return None
+
+    pictures = []
+    for slot in assignment.picture_slots:
+        identity = pictures_by_slot.get(slot)
+        if not identity:
+            return None
+        pictures.append([int(slot), str(identity)])
+
+    videos = []
+    for slot in assignment.video_slots:
+        identity = videos_by_slot.get(slot)
+        if not identity:
+            return None
+        videos.append([int(slot), str(identity)])
+
+    soundtracks = []
+    for slot in assignment.soundtrack_slots:
+        identity = soundtracks_by_slot.get(slot)
+        if not identity:
+            return None
+        soundtracks.append([int(slot), str(identity)])
+
+    audios = []
+    for slot in assignment.audio_slots:
+        identity = audios_by_slot.get(slot)
+        if not identity:
+            return None
+        try:
+            # A slot absent from the plan is a clip-local override, which the
+            # renderer pins at offset 0.0.
+            offset = float(offsets_by_slot.get(slot, 0.0))
+        except (TypeError, ValueError):
+            return None
+        audios.append([int(slot), offset, str(identity)])
+
+    return hashlib.sha256(
+        _canonical_json_bytes(
+            {
+                "v": PROVENANCE_VERSION,
+                "prompt": applied_prompt,
+                "frames": frames,
+                "pictures": pictures,
+                "videos": videos,
+                "soundtracks": soundtracks,
+                "audios": audios,
+            }
+        )
+    ).hexdigest()
+
+
+def provenance_matches(descriptor, current_provenance) -> bool:
+    """True only for a complete current-version provenance record that matches."""
+    if not isinstance(descriptor, dict):
+        return False
+    try:
+        version = int(descriptor.get(PROVENANCE_VERSION_KEY, -1))
+    except (TypeError, ValueError):
+        return False
+    if version != PROVENANCE_VERSION:
+        return False
+    recorded = descriptor.get(PROVENANCE_KEY)
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    if not isinstance(current_provenance, str) or not current_provenance:
+        return False
+    return recorded == current_provenance
+
+
+def computed_reuse_decision(descriptor, *, current_provenance, enhancement_active):
+    """The single computed-checkpoint reuse gate.
+
+    Returns ``(allowed, reason)`` with the closed reason vocabulary
+    ``legacy-unmarked``, ``provenance-match``, ``provenance-mismatch``,
+    ``provenance-missing`` and ``provenance-unknown``. It never consults the
+    proposal identity, so a newly locked clip or a coverage expansion cannot
+    invalidate a peer's checkpoint.
+    """
+    descriptor = descriptor if isinstance(descriptor, dict) else {}
+    if not bool(descriptor.get(ENHANCED_MARKER, False)):
+        if enhancement_active:
+            # An enabled render cannot trust a checkpoint that records no
+            # provenance for the prompt it was rendered from.
+            return False, "provenance-missing"
+        # Off keeps the existing hard-reuse of every legacy checkpoint.
+        return True, "legacy-unmarked"
+
+    if not isinstance(current_provenance, str) or not current_provenance:
+        return False, "provenance-unknown"
+    if provenance_matches(descriptor, current_provenance):
+        return True, "provenance-match"
+
+    try:
+        version_ok = (
+            int(descriptor.get(PROVENANCE_VERSION_KEY, -1)) == PROVENANCE_VERSION
+        )
+    except (TypeError, ValueError):
+        version_ok = False
+    recorded = descriptor.get(PROVENANCE_KEY)
+    if not version_ok or not isinstance(recorded, str) or not recorded:
+        return False, "provenance-missing"
+    return False, "provenance-mismatch"
+
+
+def provenance_fields(digest) -> dict:
+    """Segment-descriptor fields recording one clip's render provenance."""
+    return {
+        ENHANCED_MARKER: True,
+        PROVENANCE_VERSION_KEY: PROVENANCE_VERSION,
+        PROVENANCE_KEY: digest,
+    }
+
 
 def run(
     extender_instance,
