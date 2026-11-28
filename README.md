@@ -64,13 +64,14 @@ Enabling Automatic or Review first is an explicit online consent. When a new pro
 - your configured enhancement system prompt,
 - the model name,
 - a per-clip manifest (clip ids, clip card names, clip durations and which reference slots each clip uses),
-- the reference images selected for the scene.
+- for every picture slot a clip uses, the label of the attached image that slot conditions on (for example `Picture 1=image_1, Picture 3=image_2`),
+- the reference images selected for the scene, each preceded by its own label (`image_1`, `image_2`, …).
 
-**Reference video frames, reference audio (including audio content identifiers) and generated media are never transmitted.** The request carries no file paths and no project data. Images are sent only while an enabled mode needs a new proposal.
+**Reference video frames, reference audio (including audio content identifiers) and generated media are never transmitted.** The request carries no file paths and no project data. Images are sent only while an enabled mode needs a new proposal. Images are identified on the wire only by those opaque ordinal labels: no filename, path or asset identity is sent, and each clip's manifest line maps its picture slots to the labels of the images actually attached for it, so two clips that share a logical slot but use different local images are unambiguous.
 
 #### Configuration (server-side)
 
-- **API key** — the `OPENAI_API_KEY` environment variable on the machine running ComfyUI. It is read only when a request is actually sent, so Prepare, reuse, approval and Off never touch it.
+- **API key** — the `OPENAI_API_KEY` environment variable on the machine running ComfyUI. It is read only at the moment a request is actually sent, so a pass that sends nothing never touches it: Off, an approval match, a stale rejection, and a Review-first Queue that reuses a cached proposal all read no key. A Review-first Queue that has to prepare a **new** proposal does send that one request and reads the key for it.
 - **Model name** — the node's `enhancement_model` input, normally wired from the `LLMModelPicker` node's `model` output (or typed there directly).
 - **System prompt** — the node's `enhancement_system_prompt` input, optionally wired from the Prompt Library.
 - **Destination** — fixed to `https://router.requesty.ai/v1` in server code.
@@ -95,7 +96,7 @@ Standalone audio selection and its pinned offsets are always derived from the cl
 1. **Queue** → the proposal is prepared (or reused from the local record when nothing relevant changed) and shown in the read-only preview. The node stops silently: nothing is sampled, nothing is exported, and the run is not reported as an error.
 2. **Approve and generate** → the proposal identity is attached to exactly one queued submission and cleared immediately afterwards. An approval is **one-shot**: an ordinary Queue never carries one and a saved graph never stores one.
 3. If something the proposal depends on changes between prepare and approval — the brief, the system prompt, the model, a proposal-affecting reference, the clip set, or the Refresh revision — the next Queue reports *stale* together with the changed categories and renders nothing. Queue once to prepare an updated proposal, then approve again.
-4. If a queued pass stops before it returns a status — a configuration or preflight error (for example a missing key or an unsupported combination) or a Kill/Interrupt — the strip never stays on *Preparing…* or *Generating…*. An error is reported as one bounded status line, with credential-like text removed; an interrupt returns Review first to its prepared prompts when a proposal exists, and otherwise the strip returns to *Queue to prepare prompts*.
+4. If a queued pass stops before it returns a status — a configuration or preflight error (for example a missing key or an unsupported combination) or a Kill/Interrupt — the strip never stays on *Preparing…* or *Generating…*. An error is reported as one bounded status line, with credential-like text removed. An interrupt returns Review first to its prepared prompts when a proposal exists; otherwise the strip returns to *Queue to prepare prompts* and the notice names where the pass actually stopped: before the prompts were ready (Review first, before a proposal existed) or before the render finished (Automatic, or an approved render, where the prompts had already been applied).
 
 #### Switching back to Off
 

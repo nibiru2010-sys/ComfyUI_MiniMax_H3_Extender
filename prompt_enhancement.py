@@ -446,13 +446,18 @@ def merge_coverage(proposal, new_entries) -> Proposal:
 # approval comparison
 # --------------------------------------------------------------------------------------
 def approval_matches(proposal, approval) -> bool:
-    """Constant-form comparison of the opaque proposal identity."""
+    """Constant-form comparison of the opaque proposal identity.
+
+    Both sides must be a 64-hex digest.  ``hmac.compare_digest`` raises ``TypeError`` for a
+    string carrying non-ASCII characters, so a hand-edited widget value or a corrupted
+    record can only ever be a miss here, never a raise.
+    """
     if proposal is None:
         return False
     expected = getattr(proposal, "identity", "")
-    if not isinstance(expected, str) or not expected:
+    if not _is_digest(expected):
         return False
-    if not isinstance(approval, str) or not approval:
+    if not _is_digest(approval):
         return False
     return hmac.compare_digest(expected, approval)
 
@@ -620,9 +625,10 @@ def read_proposal(cache_root, owner) -> Proposal | None:
     """Read the newest record for ``owner``; every hostile input reads back as None.
 
     A missing record, unreadable bytes, invalid JSON, an unknown ``schema_version``,
-    a wrong shape (including a missing or malformed ``components`` mapping or a value
-    that is not a 64-hex digest for one of ``COMPONENT_KEYS``) and an oversized record
-    all return ``None``.  This never raises into the node.
+    a wrong shape (including a missing or malformed ``components`` mapping, a value that is
+    not a 64-hex digest for one of ``COMPONENT_KEYS``, or a stored identity that is not a
+    digest at all) and an oversized record all return ``None``.  This never raises into the
+    node.
     """
     path = proposal_root(cache_root) / (record_stem(owner) + _RECORD_SUFFIX)
     try:
@@ -654,6 +660,11 @@ def _proposal_from_payload(payload) -> Proposal | None:
     if not isinstance(base, str) or not base:
         return None
     if not isinstance(identity, str) or not identity:
+        return None
+    # A stored identity is only comparable as a digest: ``hmac.compare_digest`` raises
+    # ``TypeError`` for a string carrying non-ASCII characters, and this reader promises
+    # that every hostile input reads back as ``None`` instead of raising into the node.
+    if not _is_digest(identity):
         return None
     if not isinstance(raw_entries, (list, tuple)):
         return None

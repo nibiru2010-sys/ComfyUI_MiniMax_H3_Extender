@@ -58,10 +58,15 @@ Request protocol (spec "Request JSON is requested in-message and strictly valida
   - the system message is exactly the user-supplied system prompt; **no** hardcoded creative
     prompt is added;
   - the text part carries the brief, the per-clip manifest (clip id, sanitized label, duration,
-    assigned picture/video slots, fixed selected audio slots marked as fixed), the requested clip
-    ids, and a plain-language instruction to answer with one JSON object
-    `{"prompts": [{"clip_id": ..., "prompt": ...}]}` — a JSON *schema/mode* is never requested, so
-    provider-side schema support is not assumed;
+    assigned picture/video slots, the picture-slot → attached-image mapping, fixed selected audio
+    slots marked as fixed), the requested clip ids, and a plain-language instruction to answer with
+    one JSON object `{"prompts": [{"clip_id": ..., "prompt": ...}]}` — a JSON *schema/mode* is never
+    requested, so provider-side schema support is not assumed;
+  - each attached image is labelled with an opaque ordinal (`image_1`, `image_2`, …) assigned in
+    deduplicated payload order; the manifest line names the label for every picture slot the clip
+    uses, and each image is preceded by a short `text` part carrying the same label, so the model
+    can never confuse one clip's slot with another clip's image. Labels are ordinals — never a
+    filename, path or asset identity — and their bytes count toward `MAX_REQUEST_BYTES`;
   - image parts are `{"type": "image_url", "image_url": {"url": "data:<mime>;base64,<payload>"}}`
     for `scene.images` only — deduplicated by `asset_id`, capped at
     `max_request_images(len(scene.clips))` (never at a per-request total of nine);

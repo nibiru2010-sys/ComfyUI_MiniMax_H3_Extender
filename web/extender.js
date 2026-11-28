@@ -8622,6 +8622,10 @@ const ENHANCEMENT_INTERRUPTED_MESSAGE =
     "Interrupted before the prompts were ready. Queue to try again.";
 const ENHANCEMENT_INTERRUPTED_READY_MESSAGE =
     "Interrupted before the render finished. The prepared prompts are still available.";
+// Automatic applies the prompts in the same execution, so an interrupt there stopped the
+// render, not the preparation: saying "before the prompts were ready" would misstate it.
+const ENHANCEMENT_INTERRUPTED_RENDER_MESSAGE =
+    "Interrupted before the render finished. Queue to try again.";
 
 // One bounded status line: control characters and whitespace runs collapse, and
 // credential-looking tokens are never echoed even inside a host error string.
@@ -8655,6 +8659,8 @@ function settleEnhancementRuntime(runtime, kind, detail) {
     const enhancement = enhancementRuntimeState(runtime);
     const status = String(enhancement.status || "idle");
     if (status !== "preparing" && status !== "generating") return false;
+    // `generating` means the prompts were already applied and the render was in flight.
+    const rendering = status === "generating";
     // The submission this claim belongs to is over, whatever its outcome.
     enhancement.submission = "";
     enhancement.applied = false;
@@ -8668,7 +8674,7 @@ function settleEnhancementRuntime(runtime, kind, detail) {
         enhancement.status = keepProposal ? "ready" : "idle";
         enhancement.message = keepProposal
             ? ENHANCEMENT_INTERRUPTED_READY_MESSAGE
-            : ENHANCEMENT_INTERRUPTED_MESSAGE;
+            : (rendering ? ENHANCEMENT_INTERRUPTED_RENDER_MESSAGE : ENHANCEMENT_INTERRUPTED_MESSAGE);
         return true;
     }
     enhancement.status = "error";

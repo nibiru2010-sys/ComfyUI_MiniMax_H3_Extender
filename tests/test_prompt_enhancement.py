@@ -619,6 +619,10 @@ def test_approval_matches_only_the_exact_identity():
     assert pe.approval_matches(proposal, other_identity) is False
     assert pe.approval_matches(proposal, "") is False
     assert pe.approval_matches(proposal, None) is False
+    # A hostile, non-ASCII approval (a hand-edited widget value) is a miss, never a
+    # ``TypeError`` from ``hmac.compare_digest``.
+    assert pe.approval_matches(proposal, "\u00fc" * 64) is False
+    assert pe.approval_matches(proposal, proposal.identity + "\u00fc") is False
     assert pe.approval_matches(None, proposal.identity) is False
     assert pe.approval_matches(None, None) is False
 
@@ -1032,6 +1036,7 @@ def test_read_proposal_returns_none_for_a_missing_record(tmp_path):
         "schema-version-99",
         "list-payload",
         "none-identity",
+        "non-ascii-identity",
         "mismatched-identity",
         "missing-components",
         "non-digest-component",
@@ -1056,6 +1061,11 @@ def test_read_proposal_tolerates_hostile_input(tmp_path, hostile):
             payload = [payload]
         elif hostile == "none-identity":
             payload["identity"] = None
+        elif hostile == "non-ascii-identity":
+            # A record hand-edited or encoding-corrupted to hold non-ASCII text:
+            # `hmac.compare_digest` raises TypeError for it, so the reader must reject it by
+            # digest shape before comparing instead of raising into the node.
+            payload["identity"] = "\u00fc" * 64
         elif hostile == "mismatched-identity":
             # A well-formed digest that is not the digest of this base plus these entries.
             payload["identity"] = "b" * 64

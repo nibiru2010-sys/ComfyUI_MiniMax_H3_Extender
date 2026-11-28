@@ -5443,36 +5443,39 @@ def _enhancement_cache_fields(manifest):
 
     A blocked prepare/stale/error pass never runs the renderer, so without these the frontend
     would reset every card's computed/validated state from an empty set.  The values come from
-    the cache manifest the enabled path already reads (``ref2va_independent.cache_state``),
-    and the field names are exactly the renderer payload's ``cached_clip_ids``,
-    ``validated_clip_ids``, ``computed_indices`` and ``computed_clip_ids``, so the frontend
-    needs no special case for an enhancement-only payload.  ``computed_clip_ids`` stays empty
-    for the same reason the Ref2VA renderer leaves it empty: the frontend consumes
-    ``computed_indices`` for this path.
+    the cache manifest the enabled path already reads (``ref2va_independent.cache_state``), and
+    both the field names and their semantics mirror the renderer payload exactly
+    (``ref2va_independent.py:1896-1906``): ``cached_clip_ids`` is every segment's clip id,
+    ``validated_clip_ids`` the validated segments, ``computed_clip_ids`` the sorted clip ids of
+    the segments that are computed and **not** validated (``computed_ids``), and
+    ``computed_indices`` stays empty.  That is the renderer's own split for this supported path:
+    Ref2VA Motion OFF is random-access, so it sends the per-clip id set and an empty index list,
+    and the frontend reads the id set for the card badge and the per-clip discard control.
+    Sending an empty ``computed_clip_ids`` here would erase both while those checkpoints still
+    exist.
     """
     segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
     if not isinstance(segments, (list, tuple)):
         segments = ()
     cached_clip_ids = []
     validated_clip_ids = []
-    computed_indices = []
-    for index, segment in enumerate(segments):
+    computed_clip_ids = []
+    for segment in segments:
         if not isinstance(segment, Mapping):
             continue
         clip_id = str(segment.get("clip_id") or "")
         if not clip_id:
             continue
         cached_clip_ids.append(clip_id)
-        validated = bool(segment.get("validated", False))
-        if validated:
+        if bool(segment.get("validated", False)):
             validated_clip_ids.append(clip_id)
-        if bool(segment.get("computed", False)) and not validated:
-            computed_indices.append(index)
+        elif bool(segment.get("computed", False)):
+            computed_clip_ids.append(clip_id)
     return {
         "cached_clip_ids": cached_clip_ids,
         "validated_clip_ids": validated_clip_ids,
-        "computed_indices": computed_indices,
-        "computed_clip_ids": [],
+        "computed_indices": [],
+        "computed_clip_ids": sorted(computed_clip_ids),
     }
 
 

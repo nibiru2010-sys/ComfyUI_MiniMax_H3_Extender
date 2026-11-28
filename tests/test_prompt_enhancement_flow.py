@@ -477,6 +477,41 @@ def requested_ids_from_body(body):
     raise AssertionError("the request body carried no requested-clip-ids line")
 
 
+def picture_image_map(body):
+    """``clip id -> {logical picture slot: attached-image label}`` from the manifest lines."""
+    payload = json.loads(body.decode("utf-8"))
+    parts = payload["messages"][1]["content"]
+    text = next(part["text"] for part in parts if part.get("type") == "text")
+    mapping = {}
+    for line in text.splitlines():
+        if not line.startswith("- clip_id="):
+            continue
+        clip_id = line.split("clip_id=", 1)[1].split(" ", 1)[0]
+        field = line.split(" picture_images=", 1)[1].split(" video_slots=", 1)[0]
+        mapping[clip_id] = (
+            {}
+            if field == "none"
+            else {
+                int(slot): label
+                for slot, label in re.findall(r"Picture (\d+)=(\S+?)(?:,|$)", field)
+            }
+        )
+    return mapping
+
+
+def attached_image_labels(body):
+    """The ordered ``image_N`` labels travelling immediately before each image part."""
+    payload = json.loads(body.decode("utf-8"))
+    labels = []
+    for part in payload["messages"][1]["content"]:
+        if part.get("type") != "text":
+            continue
+        match = re.fullmatch(r"Attached image (image_\d+):", part["text"])
+        if match:
+            labels.append(match.group(1))
+    return labels
+
+
 def chat_answer(prompts):
     content = json.dumps(
         {"prompts": [{"clip_id": clip_id, "prompt": prompt} for clip_id, prompt in prompts]}
@@ -854,9 +889,11 @@ def test_prepare_blocks_rendering_and_delivers_the_ui_payload(tmp_path):
 def test_blocked_payload_carries_the_cache_derived_id_sets(tmp_path):
     """F2: a prepare/stale/error pass must not wipe the frontend's per-clip cache state.
 
-    The blocked payload carries the four cache-derived fields the renderer's own payload
-    uses, so ``onExecuted`` keeps every card's computed/validated state without a special
-    case for an enhancement-only payload.
+    The blocked payload carries the cache-derived fields the renderer's own payload uses, with
+    the renderer's own semantics (``ref2va_independent.py:1896-1906``): the cached and
+    validated id sets, the real ``computed_clip_ids`` (computed and not validated), and an
+    empty ``computed_indices`` because Ref2VA Motion OFF is random-access.  An empty
+    ``computed_clip_ids`` here would erase every COMPUTED badge and its ↻ discard control.
     """
     scene = Scene(tmp_path, four_clips(validated=(2,)), refs=("alpha",))
     manifest = {
@@ -871,8 +908,8 @@ def test_blocked_payload_carries_the_cache_derived_id_sets(tmp_path):
     assert state["enhancement_status"] == "ready"
     assert state["cached_clip_ids"] == ["clip1", "clip2", "clip3"]
     assert state["validated_clip_ids"] == ["clip2"]
-    assert state["computed_indices"] == [0, 2]
-    assert state["computed_clip_ids"] == []
+    assert state["computed_clip_ids"] == ["clip1", "clip3"]
+    assert state["computed_indices"] == []
     assert state["cached_count"] == 3
     assert state["validated_count"] == 1
 
@@ -888,10 +925,88 @@ def test_blocked_payload_carries_the_cache_derived_id_sets(tmp_path):
     assert stale_state["enhancement_status"] == "stale"
     assert stale_state["cached_clip_ids"] == ["clip1", "clip2", "clip3"]
     assert stale_state["validated_clip_ids"] == ["clip2"]
-    assert stale_state["computed_indices"] == [0, 2]
-    assert stale_state["computed_clip_ids"] == []
+    assert stale_state["computed_clip_ids"] == ["clip1", "clip3"]
+    assert stale_state["computed_indices"] == []
     assert len(scene.transport.calls) == 1
     assert scene.renderer.calls == []
+
+
+def test_the_blocked_payload_mirrors_the_renderers_own_cache_fields(tmp_path):
+    """F2: the blocked payload's cache fields equal the renderer payload's for one manifest.
+
+    The reference is the renderer's state export (``ref2va_independent.py:1880-1910``), so the
+    frontend needs no special case for an enhancement-only payload.  Both sides are derived
+    from the same manifest: two computed-and-unvalidated clips, one validated clip.
+    """
+    manifest = {
+        "segments": [
+            {"clip_id": "clip1", "computed": True, "validated": False},
+            {"clip_id": "clip2", "computed": True, "validated": True},
+            {"clip_id": "clip3", "computed": True, "validated": False},
+        ]
+    }
+    # The renderer's own expression of the same state (`ref2va_independent.py:1903-1906`).
+    renderer_fields = {
+        "cached_clip_ids": sorted(r2.cached_ids(manifest)),
+        "validated_clip_ids": sorted(
+            str(segment.get("clip_id"))
+            for segment in manifest["segments"]
+            if bool(segment.get("validated", False))
+        ),
+        "computed_clip_ids": sorted(r2.computed_ids(manifest)),
+        "computed_indices": [],
+    }
+    blocked_fields = NS["_enhancement_cache_fields"](manifest)
+    assert blocked_fields == renderer_fields
+    # The exclusion the schema is about: a validated clip is never also computed.
+    assert r2.computed_ids(manifest) == {"clip1", "clip3"}
+    assert renderer_fields["computed_clip_ids"] == ["clip1", "clip3"]
+
+
+def test_extend_enhanced_names_each_picture_slot_of_each_clip(tmp_path):
+    """F1 at the production composition level: the wiring, not only the payload builder.
+
+    Two clips share logical Picture 1 and hold different local images at logical Picture 3 -
+    the AC2 counterexample.  This drives the real ``_extend_enhanced`` path, so dropping
+    ``picture_assets`` from ``_enhancement_scene_request`` degrades every slot to
+    ``unattached`` and turns this test red.
+    """
+    scene = Scene(
+        tmp_path,
+        [
+            make_clip("clip1", local=local_refs(images=((3, "local-a"),))),
+            make_clip("clip2", local=local_refs(images=((3, "local-b"),))),
+        ],
+        refs=("shared",),
+    )
+    prepared = scene.call(mode="review_first")
+    assert len(scene.transport.calls) == 1
+    assert scene.state(prepared)["enhancement_status"] == "ready"
+    # One distinct image per effective slot identity: shared, local-a, local-b.
+    assert scene.image_loads == [content_id(label) for label in ("shared", "local-a", "local-b")]
+
+    body = scene.transport.calls[0]["body"]
+    mapping = picture_image_map(body)
+    assert set(mapping) == {"clip1", "clip2"}
+    assert set(mapping["clip1"]) == {1, 3}
+    assert set(mapping["clip2"]) == {1, 3}
+    # A shared slot resolves to one label, and the different local images at the same
+    # logical slot resolve to different labels.
+    assert mapping["clip1"][1] == mapping["clip2"][1]
+    assert mapping["clip1"][3] != mapping["clip2"][3]
+    assert "unattached" not in mapping["clip1"].values()
+    assert "unattached" not in mapping["clip2"].values()
+
+    labels = attached_image_labels(body)
+    assert labels == ["image_1", "image_2", "image_3"]
+    assert set(mapping["clip1"].values()) | set(mapping["clip2"].values()) <= set(labels)
+
+    # Opaque ordinals only: no content identity, filename or path reaches the wire.
+    text = body.decode("utf-8")
+    for forbidden in ("shared", "local-a", "local-b"):
+        assert content_id(forbidden) not in text
+    for forbidden in ("shared.png", "local-a.png", "local-b.png"):
+        assert forbidden not in text
 
 
 def test_a_pass_that_sends_no_request_reads_no_reference_bytes(tmp_path):

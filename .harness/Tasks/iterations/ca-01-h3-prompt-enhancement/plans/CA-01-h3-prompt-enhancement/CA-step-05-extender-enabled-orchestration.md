@@ -68,11 +68,17 @@ for `ref2va_independent`; `pe` is stdlib-only so the import is safe).
      per request — F08); `loader(asset_id) -> bytes` is injected (the production caller passes a
      `_ref_path`-based reading). No video or audio payload is loaded.
    - `_enhancement_scene_request(*, brief, system_prompt, model, facts, images)` →
-     `pe.SceneRequest`.
-   - `_enhancement_base_state(*, clips, cached_count=0, validated_count=0, status="") -> dict` — the
+     `pe.SceneRequest`; it passes each clip's resolved picture identities as `picture_assets`,
+     index-aligned with its `picture_slots`.
+   - `_enhancement_cache_fields(manifest) -> dict` — derives the read-only, cache-performing id sets
+     the renderer's payload uses (`cached_clip_ids`, `validated_clip_ids`, `computed_clip_ids` for
+     computed-and-not-validated clips, `computed_indices`) so a blocked pass reports the same cache
+     picture the renderer would.
+   - `_enhancement_base_state(*, clips, cached_count=0, validated_count=0, status="", manifest=None) -> dict` — the
      read-only payload base: `generation_mode: "ref2va"`, `motion_context: False`, `clips_json` from
      `_state_json(clips, "", "ref2va", motion_context=False)` (no continuation fields: a
-     prepare/stale pass never renders or exports), the counts, `generated: []`, and no
+     prepare/stale pass never renders or exports), the counts, the cache-derived id sets from
+     `_enhancement_cache_fields(manifest)`, `generated: []`, and no
      `resume_nonce`, so the frontend never advances seeds for a blocked pass.
 
 5. **Preflight.** `_enhancement_preflight(*, clips, assignments, max_items)` — calls
@@ -83,7 +89,7 @@ for `ref2va_independent`; `pe` is stdlib-only so the import is safe).
 
 6. **Proposal lifecycle (the three-row table, executed).**
    `_resolve_enhancement_execution(*, mode, approval, brief, system_prompt, model, refresh_revision,
-   clips, facts, scene, cache_root, owner, accounting_check, transport=None, env=None) -> dict`
+   clips, facts, scene_factory, cache_root, owner, accounting_check, transport=None, env=None) -> dict`
    returns one of:
    - `{"kind": "off"}` — mode is Off: returns before any record read, credential read, or request
      (so Off cannot regress the original path).
@@ -104,7 +110,7 @@ for `ref2va_independent`; `pe` is stdlib-only so the import is safe).
       drop coverage and make the next Queue issue a paid supplemental request for prompts the user
       already paid for (spec table "Same record, same identity"; AC3 "a retry/resume with an unchanged
       base makes no further call"). Branches:
-      - `supplement` → one `pe.request_proposal(scene, verdict["requested_ids"], transport=..., env=...)`,
+      - `supplement` → one `pe.request_proposal(scene_factory(), verdict["requested_ids"], transport=..., env=...)`,
         `pe.validate_entries(..., accounting_check=accounting_check)`,
         `pe.merge_coverage(record, entries)`, `pe.write_proposal(...)`; earlier entries stay
         byte-identical.
@@ -248,8 +254,11 @@ for `ref2va_independent`; `pe` is stdlib-only so the import is safe).
      5. `_enhancement_preflight(clips=clips, assignments=assignments,
         max_items=MAX_MIXED_REF_ITEMS)`, which calls `_ref2va_preflight_media` and re-raises its
         `ValueError` as `pe.PreflightError`.
-     6. `facts = _enhancement_slot_facts(...)`, `images = _enhancement_request_images(facts,
-        loader=image_loader)`, `scene = _enhancement_scene_request(...)`.
+     6. `facts = _enhancement_slot_facts(...)`, then `scene_factory =
+        _enhancement_scene_factory(...)`, a zero-argument builder that loads the reference images and
+        builds the scene request. It is invoked only inside `request_entries`, so a pass that sends
+        no request reads no reference bytes and a missing reference cannot fail a zero-call pass; the
+        credential is still read only after the body is built and bounded.
      7. `decision = _resolve_enhancement_execution(...)` with an `accounting_check` closure that
         re-runs `_ref2va_assert_media_limit(clip_index, _ref2va_media_accounting(assignment),
         MAX_MIXED_REF_ITEMS)` over the execution copy for **every** clip (the spec's post-validation

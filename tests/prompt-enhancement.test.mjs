@@ -157,6 +157,9 @@ async function fixture(options = {}) {
     // Ref2VA Motion OFF is the random-access path whose card badges and Validated
     // guard read the explicit per-clip id sets.
     const motionContext = options.motionContext ?? true;
+    // The cache the server reads. `computed` mirrors the server's derivation: computed and
+    // not validated, which is exactly what `computed_clip_ids` carries on the wire.
+    const cache = options.cache || {};
     const listeners = {};
     let extension;
 
@@ -342,14 +345,36 @@ async function fixture(options = {}) {
                 }],
             });
         },
-        readyPayload() {
+        // The six cache-derived fields every blocked (prepare/stale/error) payload carries,
+        // with the server's own field names and values (`_enhancement_cache_fields`).
+        cacheFields() {
+            return {
+                cached_count: (cache.cached || []).length,
+                validated_count: (cache.validated || []).length,
+                cached_clip_ids: [...(cache.cached || [])],
+                validated_clip_ids: [...(cache.validated || [])],
+                computed_clip_ids: [...(cache.computed || [])],
+                computed_indices: [],
+            };
+        },
+        readyPayload(extra = {}) {
             this.complete({
+                ...this.cacheFields(),
                 enhancement_mode: enhancementMode === "off" ? "review_first" : enhancementMode,
                 enhancement_status: "ready",
                 enhancement_identity: IDENTITY,
                 enhancement_entries: ENTRIES,
                 enhancement_message: "",
+                ...extra,
             });
+        },
+        // The per-clip ↻ discard control that only a COMPUTED card carries.
+        findReroll() {
+            let found = null;
+            walk(runtime().cards, (element) => {
+                if (!found && element.tagName === "BUTTON" && element.textContent === "↻") found = element;
+            });
+            return found;
         },
         findPrompt(label) {
             let found = null;
@@ -605,40 +630,41 @@ test("an approval restored from a saved graph is blanked before any Queue", asyn
 
 // ---------------------------------------------------------------- F2 cache state
 
-test("a ready payload preserves the per-clip cache state, so a Validated toggle is accepted", async () => {
-    // Random access (Ref2VA Motion OFF): the card badges and the Validated guard
-    // read the explicit cached/computed id sets.
-    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
-
-    // A renderer pass reports the authoritative sets for two computed clips.
-    f.complete({
-        cached_count: 2,
-        validated_count: 0,
-        cached_clip_ids: ["clip_1", "clip_2"],
-        validated_clip_ids: [],
-        computed_clip_ids: ["clip_1", "clip_2"],
-        computed_indices: [],
-        generated: [],
+test("a blocked prepare payload carries the cache sets, so a computed checkpoint survives it", async () => {
+    // The F2 scenario: Full Batch leaves two computed, unvalidated checkpoints, then the
+    // user Queues in Review first. Random access (Ref2VA Motion OFF) is the supported path,
+    // so the card badge, the per-clip ↻ discard control and the Validated guard all read the
+    // explicit cached/computed id sets.
+    const f = await fixture({
+        enhancementMode: "review_first",
+        motionContext: false,
+        cache: { cached: ["clip_1", "clip_2"], computed: ["clip_1", "clip_2"] },
     });
+
+    // A renderer pass reports the authoritative sets for the two computed clips.
+    f.complete({ ...f.cacheFields(), generated: [] });
     assert.deepEqual(Array.from(f.runtime().cachedClipIds).sort(), ["clip_1", "clip_2"]);
     assert.deepEqual(Array.from(f.runtime().computedClipIds).sort(), ["clip_1", "clip_2"]);
     assert.ok(textOf(f.runtime().cards).includes("● COMPUTED"), "the computed badge is rendered");
+    assert.ok(f.findReroll(), "a computed card carries its ↻ discard control");
 
-    // A Review-first Prepare payload carries no cache-derived fields at all.
+    // The Review-first Prepare payload the server actually sends for that cache: the same
+    // six cache-derived fields, `computed_indices` empty, plus the ready proposal.
     f.readyPayload();
     assert.equal(f.enhancement().status, "ready");
     assert.deepEqual(
         Array.from(f.runtime().cachedClipIds).sort(),
         ["clip_1", "clip_2"],
-        "a prepare payload never empties the cached ids",
+        "a prepare payload keeps the cached ids",
     );
     assert.deepEqual(
         Array.from(f.runtime().computedClipIds).sort(),
         ["clip_1", "clip_2"],
-        "a prepare payload never empties the computed ids",
+        "a prepare payload keeps the computed ids",
     );
     assert.deepEqual(Array.from(f.runtime().validatedClipIds), []);
     assert.ok(textOf(f.runtime().cards).includes("● COMPUTED"), "the badge survives the prepare");
+    assert.ok(f.findReroll(), "the per-clip ↻ discard control survives the prepare");
 
     // Marking a clip Validated is a natural action while reviewing prompts, and the
     // cache it relies on still exists.
@@ -669,6 +695,24 @@ test("a ready payload preserves the per-clip cache state, so a Validated toggle 
     assert.deepEqual(Array.from(f.runtime().cachedClipIds), []);
     assert.deepEqual(Array.from(f.runtime().computedClipIds), []);
     assert.deepEqual(Array.from(f.runtime().validatedClipIds), []);
+
+    // The delivered fields are the payload's authority, not something the frontend only
+    // happens to remember: a node that has never seen a renderer payload shows exactly the
+    // cache state the blocked payload reports. A payload that omitted the fields, or sent an
+    // empty `computed_clip_ids`, fails here.
+    const fresh = await fixture({
+        enhancementMode: "review_first",
+        motionContext: false,
+        cache: { cached: ["clip_1", "clip_2"], computed: ["clip_1", "clip_2"] },
+    });
+    assert.equal(fresh.runtime().cachedClipIds.size, 0);
+    assert.equal(fresh.runtime().computedClipIds.size, 0);
+    fresh.readyPayload();
+    assert.deepEqual(Array.from(fresh.runtime().cachedClipIds).sort(), ["clip_1", "clip_2"]);
+    assert.deepEqual(Array.from(fresh.runtime().computedClipIds).sort(), ["clip_1", "clip_2"]);
+    assert.deepEqual(Array.from(fresh.runtime().computedIndices), []);
+    assert.ok(textOf(fresh.runtime().cards).includes("● COMPUTED"), "the payload alone renders the badge");
+    assert.ok(fresh.findReroll(), "the payload alone renders the ↻ discard control");
 });
 
 // ---------------------------------------------------------------- AC4/F22 one-shot approval
@@ -968,6 +1012,9 @@ test("an interrupt never leaves a false in-progress claim", async () => {
     assert.equal(f.byNav(APPROVE).disabled, false);
     assert.ok(f.statusText().length <= 320);
     assert.ok(f.noticeText().length > 0, "the interrupt is reported");
+    // The prompts were applied before the interrupt, so the notice names the render.
+    assert.ok(f.noticeText().includes("Interrupted before the render finished"));
+    assert.ok(f.noticeText().includes("still available"));
 
     // Interrupted before a first proposal: back to the idle entry state.
     const preparing = await fixture({ enhancementMode: "review_first" });
@@ -977,6 +1024,9 @@ test("an interrupt never leaves a false in-progress claim", async () => {
     preparing.emit("execution_interrupted");
     assert.equal(preparing.enhancement().status, "idle");
     assert.equal(preparing.statusText(), "Queue to prepare prompts");
+    // A genuinely pre-proposal interrupt stopped before the prompts existed.
+    assert.ok(preparing.noticeText().includes("before the prompts were ready"));
+    assert.equal(preparing.noticeText().includes("before the render finished"), false);
 
     // Automatic ignores the approval, so it returns to the idle entry state too.
     const automatic = await fixture({ enhancementMode: "automatic" });
@@ -986,6 +1036,11 @@ test("an interrupt never leaves a false in-progress claim", async () => {
     automatic.emit("execution_interrupted");
     assert.equal(automatic.enhancement().status, "idle");
     assert.equal(automatic.byNav(APPROVE).disabled, true);
+    // Automatic applies the prompts inside the same execution, so the interrupt stopped the
+    // render: the notice must not claim the prompts were not ready.
+    assert.ok(automatic.noticeText().includes("Interrupted before the render finished"));
+    assert.equal(automatic.noticeText().includes("before the prompts were ready"), false);
+    assert.ok(automatic.noticeText().includes("Queue to try again"));
 });
 
 test("Approve is disabled outside Review first, where an approval is ignored", async () => {

@@ -43,7 +43,10 @@ Data model (frozen dataclasses; the exact field set is the contract other steps 
 
 - `class RequestClip`: `clip_id: str`, `label: str` (sanitized display name, never a path),
   `duration_seconds: float`, `picture_slots: tuple[int, ...]`, `video_slots: tuple[int, ...]`,
-  `audio_slots: tuple[int, ...]`.
+  `audio_slots: tuple[int, ...]`, `picture_assets: tuple[str, ...] = ()` (index-aligned with
+  `picture_slots`: the resolved content identity of the image each picture slot uses for that clip,
+  never a filename or path — the association the request needs so two clips can share one slot yet
+  point at different images).
 - `class RequestImage`: `asset_id: str` (content identity, never a filename/path),
   `display_name: str` (sanitized `image_1.png`-style), `mime: str`, `data: bytes`.
 - `class SceneRequest`: `system_prompt: str`, `brief: str`, `model: str`,
