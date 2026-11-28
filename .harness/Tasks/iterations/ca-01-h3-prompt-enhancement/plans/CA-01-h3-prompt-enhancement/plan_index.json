@@ -1,0 +1,119 @@
+{
+  "plan_id": "CA-01-h3-prompt-enhancement",
+  "spec_id": "CA-01",
+  "iteration": "ca-01-h3-prompt-enhancement",
+  "project_name": "ComfyUI MiniMax H3 Extender",
+  "project_initials": "CA",
+  "github_issue": "#1",
+  "created_at": "2026-11-28",
+  "status": "draft",
+  "notes": "Planned against the APPROVED spec specs/CA-01-specs.md at sha256:90eb0aeef9fd688f4c26a63d38edc21251f6f5dc14bd0b89bafdde2c27b9e864 (Round 3, APPROVED-WITH-MINOR) on product pin b1ddb527eaabfbb315b0e1196f8227222a549e6f (branch ca-01-h3-prompt-enhancement, worktree tip b8d23a4 = pin + the separate tests/test_project_autosave.py prerequisite fix). N6 is carried as sketch-only and deferred: this plan authors NO sketch work. Mapping to spec Implementation Order: order 1 = steps 01+02+03; order 2 = steps 04+05; order 3 = step 06; order 4 = docs step 07 plus the workflow's brokered Stage-5.5/Stage-7 gate receipts (gate receipts are workflow evidence, not plan steps). Test-module decomposition: the spec's Files-to-Create names tests/test_prompt_enhancement.py as the enhancement-module suite; that remains the contract/provider suite. Two further modules are added because each is a different execution boundary with a different fake seam and a different owning step, so every wave owns a disjoint file: tests/test_prompt_enhancement_render.py (renderer resolver/accounting/provenance + the run() render seam, steps 02 and 04) and tests/test_prompt_enhancement_flow.py (extender node orchestration, step 05). This is plan-level decomposition, not scope change: no new product behavior is added beyond the approved spec. Test-run scope (both independent units in scope): Python affected unit = every fork Python test module under tests/ (brokered pytest, PYTHONUTF8=1, --confcutdir tests -p no:cacheprovider, lanes -m \"not quarantine and not veryslow and not doc_contract\" -n 6 --dist worksteal AND -m \"veryslow and not quarantine\", the VerySlow lane legitimately empty and recorded as a governed zero-lane receipt); JavaScript affected unit = every tracked tests/*.test.mjs (brokered node --test with explicit file discovery). No existing test is retired, weakened, skipped, quarantined or excluded; pyproject.toml stays without a [tool.pytest.ini_options] section (no marker registration is introduced, so no --strict-markers interaction and no marker-registry change).",
+  "parallel_safety": "checked: no two same-wave steps share a file. Contention map: prompt_enhancement.py -> [01, 03]; tests/test_prompt_enhancement.py -> [01, 03]; ref2va_independent.py -> [02, 04]; tests/test_prompt_enhancement_render.py -> [02, 04]; extender.py -> [05]; tests/test_prompt_enhancement_flow.py -> [05]; web/extender.js -> [06]; tests/prompt-enhancement.test.mjs -> [06]; README.md -> [07]; CHANGES.md -> [07]. Every multi-step file is serialized by an explicit depends_on edge. Waves: W1 = {01, 02} (disjoint); W2 = {03 (dep 01, same file + behavior), 04 (dep 02, same file + behavior)}; W3 = {05 (dep 01, 02, 03, 04)}; W4 = {06 (dep 05, behavior: BE-FE contract)}; W5 = {07 (dep 05, 06, behavior: documents delivered behavior)}.",
+  "steps": [
+    {
+      "number": 1,
+      "id": "CA01-01",
+      "file": "CA-step-01-prompt-enhancement-contract.md",
+      "description": "Create prompt_enhancement.py contract core: mode enum, typed errors, scene/request+proposal data model, immutable base fingerprint, persisted per-component digests, coverage and proposal identity, coverage-expansion merge, digest-derived approval comparison with sanitized change categories, the empty-request zero-call rule, bounded atomic owner-scoped proposal record store. Create tests/test_prompt_enhancement.py.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement.py"
+      ],
+      "depends_on": [],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 2,
+      "id": "CA01-02",
+      "file": "CA-step-02-ref2va-shared-conditioning-seam.md",
+      "description": "Extract the shared per-clip conditioning seam in ref2va_independent.py: one effective-reference slot resolver, the common per-clip media accounting (pictures after local overlay + videos + fixed selected audio, local presence not double counted), the existing-limit assertion and the enabled-mode preflight, a read-only card-derived standalone-audio plan, the named shared-video signature helper, the versioned per-clip render-provenance digest including effective decoded audio content identity, and the rewritten audio-plan wrapper's legacy-parity oracle. Create tests/test_prompt_enhancement_render.py.",
+      "touches": [
+        "ref2va_independent.py",
+        "tests/test_prompt_enhancement_render.py"
+      ],
+      "depends_on": [],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 3,
+      "id": "CA01-03",
+      "file": "CA-step-03-provider-adapter-and-validation.md",
+      "description": "Extend prompt_enhancement.py with the server-side provider adapter (stdlib transport seam, fixed https://router.requesty.ai/v1 destination, OPENAI_API_KEY read only when a call is needed, bounded bytes/time and a per-generation image count (nine per generation, not per request), no retry, bounded sanitized errors), the in-message JSON request protocol and deterministic payload builder, strict response parsing/validation including tag-vs-fixed-audio-slot rejection and a per-clip accounting re-check callback, and the execution-copy prompt application helper. Extend tests/test_prompt_enhancement.py.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement.py"
+      ],
+      "depends_on": [
+        1
+      ],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 4,
+      "id": "CA01-04",
+      "file": "CA-step-04-ref2va-enabled-render-seam.md",
+      "description": "Integrate the seam into ref2va_independent.run(): accept applied-prompt overrides that never overwrite card text, resolve references through the shared resolver before the computed-reuse decision, gate computed reuse on complete current-version provenance (enabled modes always; Off only for checkpoints carrying the enhanced marker, leaving legacy unmarked checkpoints on the existing hard-reuse), discard only the mismatching clip through the existing independent-cache path, and record provenance + the enhanced marker on the sampled segment. Extend tests/test_prompt_enhancement_render.py with the run()-level render-spy scenarios.",
+      "touches": [
+        "ref2va_independent.py",
+        "tests/test_prompt_enhancement_render.py"
+      ],
+      "depends_on": [
+        2
+      ],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 5,
+      "id": "CA01-05",
+      "file": "CA-step-05-extender-enabled-orchestration.md",
+      "description": "Extender node surface and enabled-mode orchestration in extender.py: appended optional inputs/widgets (node identity, socket order and output order unchanged), the unsupported-combination configuration gate before key read/network/sampling, shared scene resolution + enabled-mode media preflight, the proposal resolution/approval/stale/coverage lifecycle over the bounded record with stale categories derived from its persisted component digests and a full/supplement-only write predicate, the empty-eligible zero-call rule, one module-level enabled-mode orchestrator with a single guarded call site in extend() carrying the complete run() render-input mapping from extend()'s named parameters, bound-name-only call-site expressions, silent ExecutionBlocker(None) prepare/stale outputs carrying the UI payload, Automatic apply to an execution copy, and the handoff into the independent renderer. Create tests/test_prompt_enhancement_flow.py.",
+      "touches": [
+        "extender.py",
+        "tests/test_prompt_enhancement_flow.py"
+      ],
+      "depends_on": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 6,
+      "id": "CA01-06",
+      "file": "CA-step-06-frontend-enhancement-region.md",
+      "description": "Add the prompt-enhancement region to web/extender.js inside the existing timeline DOM widget: mode combobox, brief textbox, View prompt, Refresh and Approve-and-generate controls with stable data-ai-nav ids, a polite status region, the idle/preparing/ready/generating/done/changed/stale/error lifecycle, review-only read-only prompt preview, Automatic applied-prompt view, one-shot enhancement_approval submission whose widget is cleared in a finally on the awaited submission outcome, prepare-only submissions that do not burn seeds, and any-to-Off clearing. Create tests/prompt-enhancement.test.mjs.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-enhancement.test.mjs"
+      ],
+      "depends_on": [
+        5
+      ],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 7,
+      "id": "CA01-07",
+      "file": "CA-step-07-docs-and-attribution.md",
+      "description": "Document the delivered behavior and attribution: README.md prompt-enhancement section (modes, online disclosure, server-side key/model contract, fixed destination, limits, Off behavior, safe deployment without replacing the installed pack in place) and a new CHANGES.md recording modified upstream files and new files while preserving upstream notices.",
+      "touches": [
+        "README.md",
+        "CHANGES.md"
+      ],
+      "depends_on": [
+        5,
+        6
+      ],
+      "complexity": "low",
+      "status": "pending"
+    }
+  ]
+}
