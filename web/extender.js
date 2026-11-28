@@ -72,8 +72,9 @@ function uiMinHeightForState(state) {
     // the DOM widget upward into the native widgets in Nodes 2.0.
     const refineExtra = state?.refine_enabled ? 66 : 0;
     // The prompt-enhancement strip is always mounted (collapsed to its summary), so
-    // its flow height is reserved here and taken back from the card row where
-    // render()/syncDomHeight() size the cards: the card row stays byte-identical.
+    // its flow height is reserved here; render()/syncDomHeight() take it back from the
+    // card row. The card row keeps its behaviour, but at an unchanged node height it
+    // is this much shorter.
     const enhancementExtra = ENHANCEMENT_PANEL_HEIGHT;
     return Math.max(
         UI_MIN_HEIGHT,
@@ -7437,13 +7438,17 @@ function paintEnhancementRegion(node, runtime) {
         runtime.enhancementStatusSpan.textContent = enhancementStatusLabel(runtime);
     }
     if (runtime.enhancementApproveButton) {
+        // Only Review first consumes an approval; Automatic resolves the proposal and
+        // renders in the same execution, so an enabled Approve there would be ignored.
         const canApprove = status === "ready"
-            && mode !== "off"
+            && mode === "review_first"
             && Boolean(String(enhancement.identity || ""));
         runtime.enhancementApproveButton.disabled = !canApprove;
         runtime.enhancementApproveButton.title = canApprove
             ? "Submit this proposal exactly once and render it"
-            : "Queue in Review first to prepare prompts before approving";
+            : (mode === "review_first"
+                ? "Queue in Review first to prepare prompts before approving"
+                : "Switch to Review first to review and approve prompts");
     }
     if (runtime.enhancementNotice) {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
@@ -7492,7 +7497,8 @@ async function submitEnhancementApproval(node, runtime) {
     if (!runtime) return false;
     const enhancement = enhancementRuntimeState(runtime);
     if (String(enhancement.status || "") !== "ready") return false;
-    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    // Automatic ignores an approval, so the action refuses exactly like the control.
+    if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
     const identity = String(enhancement.identity || "");
     if (!identity) return false;
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
@@ -8604,6 +8610,90 @@ function clearTransientRenderingState(statusText = null) {
     }
 }
 
+// Prompt enhancement terminal settle (F3).
+//
+// A configuration or preflight failure is raised as `execution_error` and carries no
+// h3_extender_state payload, and Kill raises `execution_interrupted`; neither reaches
+// onExecuted. The transient-rendering cleanup above deliberately leaves runtime state
+// alone, so without this the enhancement region would keep claiming progress forever.
+const ENHANCEMENT_EXECUTION_ERROR_FALLBACK =
+    "Prompt enhancement stopped on a server error. Queue to try again.";
+const ENHANCEMENT_INTERRUPTED_MESSAGE =
+    "Interrupted before the prompts were ready. Queue to try again.";
+const ENHANCEMENT_INTERRUPTED_READY_MESSAGE =
+    "Interrupted before the render finished. The prepared prompts are still available.";
+
+// One bounded status line: control characters and whitespace runs collapse, and
+// credential-looking tokens are never echoed even inside a host error string.
+function sanitizeEnhancementExecutionText(value, limit) {
+    const oneLine = String(value ?? "")
+        .replace(/[\u0000-\u001f\u007f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (!oneLine) return "";
+    const redacted = oneLine
+        .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/gi, "***")
+        .replace(/\bBearer\s+\S{8,}/gi, "***");
+    return capEnhancementText(redacted, limit);
+}
+
+function enhancementExecutionErrorMessage(detail) {
+    const text = sanitizeEnhancementExecutionText(
+        detail?.exception_message ?? detail?.message,
+        ENHANCEMENT_MESSAGE_LIMIT - 30,
+    );
+    if (!text) return ENHANCEMENT_EXECUTION_ERROR_FALLBACK;
+    return capEnhancementText(
+        `Prompt enhancement stopped: ${text}`,
+        ENHANCEMENT_MESSAGE_LIMIT,
+    );
+}
+
+// Only an in-flight region is settled. A payload-driven ready/done/stale/error state
+// is already authoritative and a later terminal event must not rewrite it.
+function settleEnhancementRuntime(runtime, kind, detail) {
+    const enhancement = enhancementRuntimeState(runtime);
+    const status = String(enhancement.status || "idle");
+    if (status !== "preparing" && status !== "generating") return false;
+    // The submission this claim belongs to is over, whatever its outcome.
+    enhancement.submission = "";
+    enhancement.applied = false;
+    enhancement.superseded = false;
+    if (kind === "interrupted") {
+        // A prepared proposal survives an interrupt, so Review first stays approvable;
+        // every other case returns to the idle entry state instead of a false claim.
+        const keepProposal = normalizeEnhancementMode(enhancement.mode) === "review_first"
+            && Boolean(String(enhancement.identity || ""))
+            && (Array.isArray(enhancement.entries) ? enhancement.entries.length : 0) > 0;
+        enhancement.status = keepProposal ? "ready" : "idle";
+        enhancement.message = keepProposal
+            ? ENHANCEMENT_INTERRUPTED_READY_MESSAGE
+            : ENHANCEMENT_INTERRUPTED_MESSAGE;
+        return true;
+    }
+    enhancement.status = "error";
+    enhancement.message = enhancementExecutionErrorMessage(detail);
+    return true;
+}
+
+// When the event names a node, only that Extender is settled; an event without a
+// resolvable owner falls back to every Extender with an in-flight enhancement pass.
+function settleEnhancementAfterExecution(kind, detail) {
+    const graph = app?.graph;
+    if (!graph) return;
+    const target = findExtenderNodeByExecutionId(detail?.node_id ?? detail?.node);
+    const candidates = target ? [target] : (graph._nodes || []);
+    for (const node of candidates) {
+        if (!(node?.comfyClass === TARGET || node?.type === TARGET)) continue;
+        const runtime = node.__h3Extender;
+        if (!runtime) continue;
+        if (!settleEnhancementRuntime(runtime, kind, detail)) continue;
+        render(node, runtime);
+        paintEnhancementRegion(node, runtime);
+        node.graph?.setDirtyCanvas(true, true);
+    }
+}
+
 app.registerExtension({
     name: "MiniMaxH3.Extender",
 
@@ -8655,11 +8745,15 @@ app.registerExtension({
 
         // Official ComfyUI terminal execution events. In particular, pressing
         // Kill/Interrupt raises execution_interrupted and bypasses onExecuted.
+        // A configuration or preflight failure arrives as execution_error with no
+        // enhancement payload, so both events also settle an in-flight region.
         api.addEventListener("execution_interrupted", () => {
             clearTransientRenderingState("Rendering interrupted");
+            settleEnhancementAfterExecution("interrupted");
         });
-        api.addEventListener("execution_error", () => {
+        api.addEventListener("execution_error", (event) => {
             clearTransientRenderingState("Execution stopped by error");
+            settleEnhancementAfterExecution("error", event?.detail);
         });
         // Defensive cleanup: a successful prompt should never leave a stale
         // rendering highlight even if another frontend/backend change prevents
@@ -8844,24 +8938,36 @@ app.registerExtension({
             // fixed seed needs the resumable nonce added after an interruption.
             let persistExecutionState = generated.length > 0;
 
-            runtime.cachedCount = Number(info.cached_count || 0);
-            runtime.validatedCount = Number(info.validated_count || 0);
-            runtime.cachedClipIds = new Set(Array.isArray(info.cached_clip_ids) ? info.cached_clip_ids.map(String) : []);
-            runtime.validatedClipIds = new Set(Array.isArray(info.validated_clip_ids) ? info.validated_clip_ids.map(String) : []);
-            if (String(runtime.state?.generation_mode || "ref2va") === "ref2va" && runtime.state?.motion_context !== false) {
-                const returnedOrder = Array.isArray(info.cached_clip_ids) ? info.cached_clip_ids.map(String) : [];
+            // A renderer pass reports its authoritative cache/validation state. A
+            // prepare/stale/error (enhancement-only) pass reports none of these fields,
+            // so a missing one must preserve the current card/cache state instead of
+            // emptying it: otherwise every card loses its COMPUTED/VALIDATED badge and
+            // a Validated toggle is refused for a cache that still exists.
+            const hasField = (key) => Object.prototype.hasOwnProperty.call(info, key);
+            if (hasField("cached_count")) runtime.cachedCount = Number(info.cached_count || 0);
+            if (hasField("validated_count")) runtime.validatedCount = Number(info.validated_count || 0);
+            if (Array.isArray(info.cached_clip_ids)) {
+                runtime.cachedClipIds = new Set(info.cached_clip_ids.map(String));
+            }
+            if (Array.isArray(info.validated_clip_ids)) {
+                runtime.validatedClipIds = new Set(info.validated_clip_ids.map(String));
+            }
+            if (Array.isArray(info.cached_clip_ids)
+                && String(runtime.state?.generation_mode || "ref2va") === "ref2va"
+                && runtime.state?.motion_context !== false) {
+                const returnedOrder = info.cached_clip_ids.map(String);
                 runtime.state.causal_lineage = returnedOrder.length
                     ? returnedOrder
                     : (runtime.state.clips || []).slice(0, Number(info.cached_count || 0)).map((clip) => String(clip.id));
             }
-            runtime.computedIndices = new Set(
-                Array.isArray(info.computed_indices)
-                    ? info.computed_indices.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value >= 0)
-                    : []
-            );
-            runtime.computedClipIds = new Set(
-                Array.isArray(info.computed_clip_ids) ? info.computed_clip_ids.map(String) : []
-            );
+            if (Array.isArray(info.computed_indices)) {
+                runtime.computedIndices = new Set(
+                    info.computed_indices.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value >= 0)
+                );
+            }
+            if (Array.isArray(info.computed_clip_ids)) {
+                runtime.computedClipIds = new Set(info.computed_clip_ids.map(String));
+            }
             runtime.checkpointActive = Boolean(info.checkpoint_active);
             runtime.checkpointInterrupted = Boolean(info.checkpoint_interrupted);
             runtime.checkpointSnapshotCount = Number(info.checkpoint_snapshot_count || 0);

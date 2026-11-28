@@ -130,7 +130,13 @@ class ValidationError(EnhancementError):
 # --------------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class RequestClip:
-    """One clip as the provider request sees it: no paths, no media bytes."""
+    """One clip as the provider request sees it: no paths, no media bytes.
+
+    ``picture_assets`` is aligned index-wise with ``picture_slots`` and carries the content
+    identity of the attached image each slot conditions on.  That association is what makes
+    the request unambiguous: two clips may use the same logical slot for different local
+    images, and the manifest must be able to name which attached image each slot resolves to.
+    """
 
     clip_id: str
     label: str
@@ -138,6 +144,7 @@ class RequestClip:
     picture_slots: tuple[int, ...]
     video_slots: tuple[int, ...]
     audio_slots: tuple[int, ...]
+    picture_assets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -669,6 +676,13 @@ def _proposal_from_payload(payload) -> Proposal | None:
         if not _is_digest(value):
             return None
         components[key] = value
+    # The stored identity is never trusted: recomputing it from the base fingerprint and the
+    # ordered entries makes the record self-verifying.  A record whose identity does not
+    # match its own contents (a corrupted or older-format file) is unusable, so it is treated
+    # exactly like a missing record instead of covering entries that identity never covered.
+    expected_identity = proposal_identity(base_fingerprint=base, entries=entries)
+    if not hmac.compare_digest(expected_identity, identity):
+        return None
     return Proposal(
         schema_version=PROPOSAL_SCHEMA_VERSION,
         base_fingerprint=base,
@@ -740,6 +754,11 @@ _PROVIDER_ERROR_MAX_CHARS = 300
 _PROVIDER_DETAIL_READ_BYTES = 2048
 _LABEL_MAX_CHARS = 64
 _LABEL_FALLBACK = "Clip"
+# Opaque, ordinal attached-image labels: ``image_1``, ``image_2``, ...  A label is derived
+# from the position of the image payload in the request, so it can never be a user filename,
+# a path or a content identity.
+_IMAGE_LABEL_PREFIX = "image_"
+_UNATTACHED_IMAGE_LABEL = "unattached"
 _REQUEST_TEXT_OVERHEAD = 1024
 _REQUEST_PART_OVERHEAD = 96
 _DEFAULT_IMAGE_MIME = "image/png"
@@ -1010,6 +1029,7 @@ def _clip_fields(clip) -> dict:
             "label": clip.get("label") if clip.get("label") is not None else clip.get("name"),
             "duration": clip.get("duration_seconds", clip.get("duration", _DEFAULT_DURATION)),
             "pictures": tuple(clip.get("picture_slots") or ()),
+            "picture_assets": tuple(clip.get("picture_assets") or ()),
             "videos": tuple(clip.get("video_slots") or ()),
             "audio": tuple(clip.get("audio_slots") or ()),
             "validated": bool(clip.get("validated", False)),
@@ -1019,26 +1039,52 @@ def _clip_fields(clip) -> dict:
         "label": getattr(clip, "label", None),
         "duration": getattr(clip, "duration_seconds", _DEFAULT_DURATION),
         "pictures": tuple(getattr(clip, "picture_slots", ()) or ()),
+        "picture_assets": tuple(getattr(clip, "picture_assets", ()) or ()),
         "videos": tuple(getattr(clip, "video_slots", ()) or ()),
         "audio": tuple(getattr(clip, "audio_slots", ()) or ()),
         "validated": bool(getattr(clip, "validated", False)),
     }
 
 
-def _manifest_line(clip) -> str:
+def _picture_pairs(fields) -> list:
+    """Aligned ``(logical slot, picture asset identity)`` pairs for one clip."""
+    raw_assets = tuple(fields.get("picture_assets") or ())
+    pairs = []
+    for index, slot in enumerate(fields.get("pictures") or ()):
+        try:
+            number = int(slot)
+        except (TypeError, ValueError):
+            continue
+        asset = _text(raw_assets[index]) if index < len(raw_assets) else ""
+        pairs.append((number, asset))
+    return pairs
+
+
+def _manifest_line(clip, labels) -> str:
     fields = _clip_fields(clip)
+    pictures = ", ".join(
+        f"Picture {slot}={labels.get(asset) or _UNATTACHED_IMAGE_LABEL}"
+        for slot, asset in _picture_pairs(fields)
+    )
     return (
         f"- clip_id={fields['clip_id']}"
         f" label={_display_label(fields['label'] or fields['clip_id'])}"
         f" duration_seconds={_format_seconds(fields['duration'])}"
         f" picture_slots={_slot_list(fields['pictures'])}"
+        f" picture_images={pictures or 'none'}"
         f" video_slots={_slot_list(fields['videos'])}"
         f" audio_slots_fixed={_slot_list(fields['audio'])}"
     )
 
 
-def _request_text(scene, clips, requested, image_count: int) -> str:
-    """The plain-language user message: brief, per-clip manifest, requested ids, rules."""
+def _request_text(scene, clips, requested, labelled_images) -> str:
+    """The plain-language user message: brief, per-clip manifest, requested ids, rules.
+
+    ``labelled_images`` is the ordered ``(label, image)`` list that is attached to this
+    message.  Every clip's manifest line names, for each picture slot it uses, the label of
+    the attached image that slot resolves to, and each image part carries that same label.
+    """
+    labels = _label_map(labelled_images)
     lines = [
         "Prepare one prompt per requested clip for a synthetic video-sequence renderer.",
         "",
@@ -1047,7 +1093,7 @@ def _request_text(scene, clips, requested, image_count: int) -> str:
         "",
         "Scene clips (stable clip ids and the fixed conditioning slots of each clip):",
     ]
-    lines.extend(_manifest_line(clip) for clip in clips)
+    lines.extend(_manifest_line(clip, labels) for clip in clips)
     lines.extend(
         [
             "",
@@ -1058,12 +1104,18 @@ def _request_text(scene, clips, requested, image_count: int) -> str:
             "the clip's picture_slots, <Video N> only one of its video_slots, and <Audio N> only",
             "one of its audio_slots_fixed. The audio selection is fixed: generated text can never",
             "add, remove or renumber audio tags beyond those slots.",
+            "A clip's picture_images entry names the attached image that its picture slot",
+            "conditions on: <Picture N> in a clip's prompt refers to exactly that image and to",
+            "no other clip's image, even when two clips share the same logical slot number.",
         ]
     )
-    if image_count:
+    if labelled_images:
         lines.append("")
         lines.append(
-            f"Attached images: {image_count} (one per distinct picture reference, in scene order)."
+            f"Attached images: {len(labelled_images)} (one per distinct picture reference, in"
+            " this order): "
+            + ", ".join(label for label, _image in labelled_images)
+            + ". Each label appears immediately before its image."
         )
     lines.append("")
     lines.extend(
@@ -1095,6 +1147,29 @@ def _distinct_images(images) -> list:
     return distinct
 
 
+def _labelled_images(images) -> list:
+    """``(opaque label, image)`` pairs in payload order; the label is a plain ordinal."""
+    return [
+        (f"{_IMAGE_LABEL_PREFIX}{index}", image)
+        for index, image in enumerate(images or (), start=1)
+    ]
+
+
+def _label_map(labelled_images) -> dict:
+    """``picture asset identity -> opaque label`` for the attached images."""
+    labels = {}
+    for label, image in labelled_images or ():
+        asset_id = _text(getattr(image, "asset_id", ""))
+        if asset_id and asset_id not in labels:
+            labels[asset_id] = label
+    return labels
+
+
+def _attached_label_text(label) -> str:
+    """The label part that travels immediately before one attached image."""
+    return "Attached image " + _text(label) + ":"
+
+
 def _image_data_url(image) -> str:
     """A ``data:`` URL for one image; the identity is never transmitted."""
     mime = _text(getattr(image, "mime", "")).strip()
@@ -1112,10 +1187,13 @@ def build_request_body(scene, requested_ids) -> bytes:
     """The canonical UTF-8 request body: one system message and one user message.
 
     Carries only the promised inputs - the user's system text, the brief, the per-clip
-    slot manifest and the deduplicated image payloads.  Video bytes, audio bytes, audio
-    identities or digests, local names and paths, project keys and the credential are
-    never serialized.  Both request bounds (image count, byte size) are enforced here,
-    before any call; nothing is ever silently truncated.
+    slot manifest and the deduplicated image payloads.  Each manifest line names, for every
+    picture slot, the opaque label of the attached image that slot resolves to, and each
+    image part is preceded by that same label, so the association is unambiguous without
+    transmitting a filename, path or content identity.  Video bytes, audio bytes, audio
+    identities or digests, local names and paths, project keys and the credential are never
+    serialized.  Both request bounds (image count, byte size) are enforced here, before any
+    call; nothing is ever silently truncated.
     """
     clips = tuple(getattr(scene, "clips", ()) or ())
     requested = [_text(item) for item in (requested_ids or ())]
@@ -1127,7 +1205,8 @@ def build_request_body(scene, requested_ids) -> bytes:
             f"The scene needs {len(images)} distinct images, but one request can carry at "
             f"most {limit} ({MAX_IMAGES_PER_GENERATION} per clip for {len(clips)} clips).",
         )
-    text = _request_text(scene, clips, requested, len(images))
+    labelled = _labelled_images(images)
+    text = _request_text(scene, clips, requested, labelled)
     parts = [{"type": "text", "text": text}]
     total = len(text.encode("utf-8")) + _REQUEST_TEXT_OVERHEAD
     if total > MAX_REQUEST_BYTES:
@@ -1135,15 +1214,17 @@ def build_request_body(scene, requested_ids) -> bytes:
             "payload",
             f"The prompt-enhancement request would exceed the {MAX_REQUEST_BYTES}-byte limit.",
         )
-    for image in images:
+    for label, image in labelled:
         data_url = _image_data_url(image)
-        total += len(data_url) + _REQUEST_PART_OVERHEAD
+        label_text = _attached_label_text(label)
+        total += len(label_text.encode("utf-8")) + len(data_url) + _REQUEST_PART_OVERHEAD
         if total > MAX_REQUEST_BYTES:
             raise EnhancementError(
                 "payload",
                 f"The prompt-enhancement request would exceed the {MAX_REQUEST_BYTES}-byte "
                 "limit; reduce the number or size of the selected images.",
             )
+        parts.append({"type": "text", "text": label_text})
         parts.append({"type": "image_url", "image_url": {"url": data_url}})
     payload = {
         "model": _text(getattr(scene, "model", "")),

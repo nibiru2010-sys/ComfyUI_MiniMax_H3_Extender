@@ -10,6 +10,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import sys
 import urllib.error
 from pathlib import Path
@@ -218,6 +219,7 @@ def test_data_model_is_frozen_with_the_contract_fields():
             "picture_slots",
             "video_slots",
             "audio_slots",
+            "picture_assets",
         ),
         pe.RequestImage: ("asset_id", "display_name", "mime", "data"),
         pe.SceneRequest: ("system_prompt", "brief", "model", "clips", "images"),
@@ -1030,6 +1032,7 @@ def test_read_proposal_returns_none_for_a_missing_record(tmp_path):
         "schema-version-99",
         "list-payload",
         "none-identity",
+        "mismatched-identity",
         "missing-components",
         "non-digest-component",
         "not-a-mapping-component",
@@ -1053,6 +1056,9 @@ def test_read_proposal_tolerates_hostile_input(tmp_path, hostile):
             payload = [payload]
         elif hostile == "none-identity":
             payload["identity"] = None
+        elif hostile == "mismatched-identity":
+            # A well-formed digest that is not the digest of this base plus these entries.
+            payload["identity"] = "b" * 64
         elif hostile == "missing-components":
             payload.pop("components")
         elif hostile == "non-digest-component":
@@ -1076,6 +1082,34 @@ def test_read_proposal_rejects_unknown_schema_and_shapes(tmp_path):
     payload["schema_version"] = True
     _write_raw(tmp_path, payload)
     assert pe.read_proposal(tmp_path, OWNER) is None
+
+
+def test_read_proposal_recomputes_the_identity_instead_of_trusting_it(tmp_path):
+    """F7: the record is self-verifying, so a matching stored identity is never enough."""
+    payload = _payload_from_disk(tmp_path)
+    self_consistent = pe.read_proposal(tmp_path, OWNER)
+    assert self_consistent is not None
+
+    tampered = copy.deepcopy(payload)
+    tampered["entries"] = [
+        {"clip_id": "clip_1", "prompt": "a different synthetic prompt"},
+        {"clip_id": "clip_2", "prompt": "another different synthetic prompt"},
+    ]
+    assert tampered["identity"] == payload["identity"]
+    _write_raw(tmp_path, tampered)
+    assert pe.read_proposal(tmp_path, OWNER) is None
+
+    # An extra entry the stored identity never covered is unusable in the same way.
+    tampered = copy.deepcopy(payload)
+    tampered["entries"] = list(payload["entries"]) + [
+        {"clip_id": "clip_3", "prompt": "an appended synthetic prompt"}
+    ]
+    _write_raw(tmp_path, tampered)
+    assert pe.read_proposal(tmp_path, OWNER) is None
+
+    # The untouched, self-consistent record still reads back.
+    _write_raw(tmp_path, payload)
+    assert pe.read_proposal(tmp_path, OWNER) == self_consistent
 
 
 def test_read_proposal_rejects_an_oversized_record(tmp_path):
@@ -1277,6 +1311,7 @@ def _request_clip(
     label="Synthetic clip",
     duration=4.0,
     pictures=(1,),
+    assets=None,
     videos=(),
     audio=(1,),
 ):
@@ -1287,6 +1322,7 @@ def _request_clip(
         picture_slots=tuple(pictures),
         video_slots=tuple(videos),
         audio_slots=tuple(audio),
+        picture_assets=tuple(assets or ()),
     )
 
 
@@ -1356,8 +1392,24 @@ def _payload_scene():
     """Two clips sharing picture slot 3, independent audio selections, deduped images."""
     return _request_scene(
         clips=(
-            _request_clip("clip_1", label="Opening", duration=4.0, pictures=(1, 3), videos=(1,), audio=(1,)),
-            _request_clip("clip_2", label="Middle", duration=5.5, pictures=(3,), videos=(), audio=(1, 2)),
+            _request_clip(
+                "clip_1",
+                label="Opening",
+                duration=4.0,
+                pictures=(1, 3),
+                assets=("asset-shared", "sha256:" + "a" * 64),
+                videos=(1,),
+                audio=(1,),
+            ),
+            _request_clip(
+                "clip_2",
+                label="Middle",
+                duration=5.5,
+                pictures=(3,),
+                assets=("asset-shared",),
+                videos=(),
+                audio=(1, 2),
+            ),
         ),
         images=(
             _request_image("asset-shared", data=b"synthetic-shared-image", name="pictures/alpha.png"),
@@ -1570,6 +1622,114 @@ def test_request_payload_deduplicates_images_by_asset_id():
     )
     parts = [part for part in _parts(pe.build_request_body(same_bytes, ("clip_1",))) if part["type"] == "image_url"]
     assert len(parts) == 2
+
+
+# The AC2 counterexample: two clips share logical Picture 1 (one image) but hold
+# different local images at logical Picture 3.  The request must therefore name, per clip
+# and per picture slot, exactly which attached image that slot resolves to.
+SHARED_ASSET = "asset-shared-picture-one"
+LOCAL_ASSET_A = "asset-local-clip-a-picture-three"
+LOCAL_ASSET_B = "asset-local-clip-b-picture-three"
+
+
+def _two_clip_local_picture_scene():
+    return _request_scene(
+        clips=(
+            _request_clip(
+                "clip_a",
+                label="Opening",
+                pictures=(1, 3),
+                assets=(SHARED_ASSET, LOCAL_ASSET_A),
+                audio=(1,),
+            ),
+            _request_clip(
+                "clip_b",
+                label="Middle",
+                pictures=(1, 3),
+                assets=(SHARED_ASSET, LOCAL_ASSET_B),
+                audio=(1,),
+            ),
+        ),
+        images=(
+            _request_image(SHARED_ASSET, data=b"synthetic-shared", name="pictures/shared.png"),
+            _request_image(LOCAL_ASSET_A, data=b"synthetic-local-a", name="private/clip-a.png"),
+            _request_image(LOCAL_ASSET_B, data=b"synthetic-local-b", name="private/clip-b.png"),
+        ),
+    )
+
+
+def _manifest_clip_lines(body):
+    """``clip_id -> manifest line`` from the request's own text part."""
+    parts = _parts(body)
+    text = next(part["text"] for part in parts if part.get("type") == "text")
+    lines = {}
+    for line in text.splitlines():
+        if line.startswith("- clip_id="):
+            clip_id = line.split("clip_id=", 1)[1].split(" ", 1)[0]
+            lines[clip_id] = line
+    return lines
+
+
+def _slot_image_map(line):
+    """``{picture slot: attached-image label}`` for one manifest line."""
+    field = line.split(" picture_images=", 1)[1].split(" video_slots=", 1)[0]
+    return {
+        int(slot): label for slot, label in re.findall(r"Picture (\d+)=(\S+?)(?:,|$)", field)
+    }
+
+
+def _attached_image_labels(body):
+    """``(label, data URL)`` for each attached image, in attachment order."""
+    found = []
+    pending = None
+    for part in _parts(body):
+        if part.get("type") == "text":
+            match = re.fullmatch(r"Attached image (image_\d+):", part["text"])
+            if match:
+                pending = match.group(1)
+        elif part.get("type") == "image_url":
+            found.append((pending, part["image_url"]["url"]))
+            pending = None
+    return found
+
+
+def test_two_clips_with_different_local_picture_images_map_unambiguously():
+    scene = _two_clip_local_picture_scene()
+    body = pe.build_request_body(scene, ("clip_a", "clip_b"))
+    text = body.decode("utf-8")
+    lines = _manifest_clip_lines(body)
+    assert set(lines) == {"clip_a", "clip_b"}
+    # The counterexample: without a slot -> attached-image association these two lines are
+    # byte-identical, and the three image parts carry no label at all.
+    assert lines["clip_a"] != lines["clip_b"]
+
+    mapping_a = _slot_image_map(lines["clip_a"])
+    mapping_b = _slot_image_map(lines["clip_b"])
+    assert set(mapping_a) == {1, 3}
+    assert set(mapping_b) == {1, 3}
+    # A shared slot resolves to one label; differing local slots to different labels.
+    assert mapping_a[1] == mapping_b[1]
+    assert mapping_a[3] != mapping_b[3]
+
+    attached = _attached_image_labels(body)
+    labels = [label for label, _url in attached]
+    assert labels == ["image_1", "image_2", "image_3"]
+    assert len({url for _label, url in attached}) == 3
+    # The manifest only ever names labels that are actually attached, in this order.
+    assert set(mapping_a.values()) | set(mapping_b.values()) <= set(labels)
+    # Labels are opaque ordinals: no user filename, path or asset identity travels.
+    for label in labels:
+        assert re.fullmatch(r"image_\d+", label)
+    for forbidden in (
+        "clip-a.png",
+        "clip-b.png",
+        "shared.png",
+        "private/",
+        SHARED_ASSET,
+        LOCAL_ASSET_A,
+        LOCAL_ASSET_B,
+    ):
+        assert forbidden not in text
 
 
 def test_request_payload_is_deterministic():

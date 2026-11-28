@@ -194,8 +194,10 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_request_images",
     "_enhancement_load_ref_bytes",
     "_enhancement_scene_request",
+    "_enhancement_scene_factory",
     "_enhancement_preflight",
     "_enhancement_accounting_check",
+    "_enhancement_cache_fields",
     "_enhancement_base_state",
     "_enhancement_clip_labels",
     "_enhancement_payload",
@@ -631,6 +633,7 @@ class Scene:
         self.transport = RecordingTransport()
         self.renderer = RenderSpy()
         self.ref_pack_imports = NS["_send_extender_ref_pack_import"]
+        self.image_loads = []
 
     # -- assertions helpers ----------------------------------------------------------
     def record_path(self):
@@ -643,6 +646,7 @@ class Scene:
         return result["ui"]["h3_extender_state"][0]
 
     def image_loader(self, asset_id):
+        self.image_loads.append(asset_id)
         return b"synthetic-png-bytes-" + asset_id.encode("ascii")[:8]
 
     # -- the one call site -----------------------------------------------------------
@@ -845,6 +849,97 @@ def test_prepare_blocks_rendering_and_delivers_the_ui_payload(tmp_path):
     assert scene.renderer.calls == []
     assert len(scene.transport.calls) == 1
     assert scene.transport.calls[0]["ids"] == ["clip1", "clip2"]
+
+
+def test_blocked_payload_carries_the_cache_derived_id_sets(tmp_path):
+    """F2: a prepare/stale/error pass must not wipe the frontend's per-clip cache state.
+
+    The blocked payload carries the four cache-derived fields the renderer's own payload
+    uses, so ``onExecuted`` keeps every card's computed/validated state without a special
+    case for an enhancement-only payload.
+    """
+    scene = Scene(tmp_path, four_clips(validated=(2,)), refs=("alpha",))
+    manifest = {
+        "segments": [
+            {"clip_id": "clip1", "computed": True, "validated": False},
+            {"clip_id": "clip2", "computed": True, "validated": True},
+            {"clip_id": "clip3", "computed": True, "validated": False},
+        ]
+    }
+    prepared = scene.call(mode="review_first", manifest=manifest)
+    state = scene.state(prepared)
+    assert state["enhancement_status"] == "ready"
+    assert state["cached_clip_ids"] == ["clip1", "clip2", "clip3"]
+    assert state["validated_clip_ids"] == ["clip2"]
+    assert state["computed_indices"] == [0, 2]
+    assert state["computed_clip_ids"] == []
+    assert state["cached_count"] == 3
+    assert state["validated_count"] == 1
+
+    # The stale pass is a blocked pass too: same cache-derived fields, zero calls.
+    identity = state["enhancement_identity"]
+    stale = scene.call(
+        mode="review_first",
+        manifest=manifest,
+        approval=identity,
+        brief="An edited synthetic brief.",
+    )
+    stale_state = scene.state(stale)
+    assert stale_state["enhancement_status"] == "stale"
+    assert stale_state["cached_clip_ids"] == ["clip1", "clip2", "clip3"]
+    assert stale_state["validated_clip_ids"] == ["clip2"]
+    assert stale_state["computed_indices"] == [0, 2]
+    assert stale_state["computed_clip_ids"] == []
+    assert len(scene.transport.calls) == 1
+    assert scene.renderer.calls == []
+
+
+def test_a_pass_that_sends_no_request_reads_no_reference_bytes(tmp_path):
+    """F6: reference images are loaded lazily, only when a request is actually sent."""
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha", "beta"))
+    assert scene.image_loads == []
+
+    prepared = scene.call(mode="review_first")
+    assert len(scene.transport.calls) == 1
+    assert len(scene.image_loads) == 2
+    identity = scene.state(prepared)["enhancement_identity"]
+
+    def unavailable(asset_id):
+        raise FileNotFoundError(asset_id)
+
+    scene.image_loader = unavailable
+    scene.image_loads = []
+
+    # Zero-call reuse: the same base returns the cached proposal and reads no bytes.
+    reused = scene.call(mode="review_first")
+    assert len(scene.transport.calls) == 1
+    assert scene.state(reused)["enhancement_identity"] == identity
+    assert scene.image_loads == []
+
+    # An approval renders the reviewed entries: still no request, still no image I/O.
+    rendered = scene.call(mode="review_first", approval=identity)
+    assert len(scene.transport.calls) == 1
+    assert len(scene.renderer.calls) == 1
+    assert scene.state(rendered)["enhancement_status"] == "done"
+    assert scene.image_loads == []
+
+    # A stale approval is a zero-call, zero-render, zero-I/O pass as well.
+    stale = scene.call(mode="review_first", approval=identity, brief="An edited synthetic brief.")
+    assert scene.state(stale)["enhancement_status"] == "stale"
+    assert len(scene.transport.calls) == 1
+    assert scene.renderer.calls == scene.renderer.calls[:1]
+    assert scene.image_loads == []
+
+    # A pass that does need a request still fails on the unavailable reference, and it fails
+    # before the credential is read (the raising environment proves the ordering).
+    with pytest.raises(pe.EnhancementError) as info:
+        scene.call(
+            mode="review_first",
+            brief="Another edited synthetic brief.",
+            env=RaisingEnv(),
+        )
+    assert info.value.category == "media"
+    assert scene.transport.calls == scene.transport.calls[:1]
 
 
 # --------------------------------------------------------------------------------------
@@ -1249,7 +1344,7 @@ def test_post_validation_preflight_error_raises_instead_of_a_silent_error(tmp_pa
             refresh_revision=0,
             clips=clips,
             facts=facts,
-            scene=scene_request,
+            scene_factory=lambda: scene_request,
             cache_root=scene.cache,
             owner=OWNER,
             accounting_check=_enhancement_accounting_check([assignment], MAX_MIXED_REF_ITEMS),
@@ -1290,7 +1385,7 @@ def test_disabled_state_is_a_no_op(tmp_path):
         refresh_revision=3,
         clips=[make_clip("clip1")],
         facts=[],
-        scene=None,
+        scene_factory=None,
         cache_root=cache,
         owner=OWNER,
         accounting_check=None,

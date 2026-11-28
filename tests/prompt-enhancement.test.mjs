@@ -154,6 +154,10 @@ async function fixture(options = {}) {
     const clips = options.clips || [clip("clip_1"), clip("clip_2")];
     const enhancementMode = options.enhancementMode || "off";
     const initialApproval = options.approval || "";
+    // Ref2VA Motion OFF is the random-access path whose card badges and Validated
+    // guard read the explicit per-clip id sets.
+    const motionContext = options.motionContext ?? true;
+    const listeners = {};
     let extension;
 
     const app = {
@@ -164,15 +168,20 @@ async function fixture(options = {}) {
     };
     const context = vm.createContext({
         app,
+        // ComfyUI delivers its terminal execution events through api.addEventListener,
+        // and the page-hide capture installed by setup() touches window.
         api: {
             apiURL(value) {
                 return value;
             },
-            addEventListener() {},
+            addEventListener(type, handler) {
+                (listeners[type] ||= []).push(handler);
+            },
             async fetchApi() {
                 return { ok: false, json: async () => ({}) };
             },
         },
+        window: { addEventListener() {} },
         document: makeDocument(),
         requestAnimationFrame() {},
         setTimeout,
@@ -205,14 +214,14 @@ async function fixture(options = {}) {
                     value: JSON.stringify({
                         version: 2,
                         generation_mode: "ref2va",
-                        motion_context: true,
+                        motion_context: motionContext,
                         clips,
                         mode_clips: { ref2va: clips, fl2va: [clip("inactive")] },
                     }),
                 },
                 { name: "refs_json", value: "{}" },
                 { name: "generation_mode", value: "ref2va" },
-                { name: "motion_context", value: true },
+                { name: "motion_context", value: motionContext },
                 { name: "enhancement_mode", value: enhancementMode },
                 { name: "scene_brief", value: "" },
                 { name: "enhancement_system_prompt", value: "" },
@@ -232,6 +241,9 @@ async function fixture(options = {}) {
     const node = new Node();
     context.node = node;
     vm.runInContext("buildUi(node); updateHidden(node, node.__h3Extender)", context, { filename: "fixture" });
+    // The terminal execution listeners live in the extension's setup() hook, exactly
+    // as they do in ComfyUI. Registering them does nothing until an event arrives.
+    extension.setup();
 
     const widget = (name) => node.widgets.find((entry) => entry.name === name);
     const jsonWidget = widget("clips_json");
@@ -301,6 +313,18 @@ async function fixture(options = {}) {
         },
         setEnhancement(patch) {
             Object.assign(enhancement(), patch);
+        },
+        // Publish the node on the real app graph so the extension's terminal-event
+        // handlers can find it the way ComfyUI's do.
+        attachGraph(id = 7) {
+            node.id = id;
+            node.comfyClass = "MiniMaxH3Extender";
+            app.graph = { _nodes: [node], setDirtyCanvas() {} };
+            return id;
+        },
+        // Deliver one ComfyUI websocket event to the registered listeners.
+        emit(type, detail) {
+            for (const handler of listeners[type] || []) handler({ type, detail });
         },
         // ComfyUI's own Queue: records the approval carrier value at queue time.
         queue() {
@@ -579,6 +603,74 @@ test("an approval restored from a saved graph is blanked before any Queue", asyn
     assert.equal(f.enhancement().submission, "");
 });
 
+// ---------------------------------------------------------------- F2 cache state
+
+test("a ready payload preserves the per-clip cache state, so a Validated toggle is accepted", async () => {
+    // Random access (Ref2VA Motion OFF): the card badges and the Validated guard
+    // read the explicit cached/computed id sets.
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+
+    // A renderer pass reports the authoritative sets for two computed clips.
+    f.complete({
+        cached_count: 2,
+        validated_count: 0,
+        cached_clip_ids: ["clip_1", "clip_2"],
+        validated_clip_ids: [],
+        computed_clip_ids: ["clip_1", "clip_2"],
+        computed_indices: [],
+        generated: [],
+    });
+    assert.deepEqual(Array.from(f.runtime().cachedClipIds).sort(), ["clip_1", "clip_2"]);
+    assert.deepEqual(Array.from(f.runtime().computedClipIds).sort(), ["clip_1", "clip_2"]);
+    assert.ok(textOf(f.runtime().cards).includes("● COMPUTED"), "the computed badge is rendered");
+
+    // A Review-first Prepare payload carries no cache-derived fields at all.
+    f.readyPayload();
+    assert.equal(f.enhancement().status, "ready");
+    assert.deepEqual(
+        Array.from(f.runtime().cachedClipIds).sort(),
+        ["clip_1", "clip_2"],
+        "a prepare payload never empties the cached ids",
+    );
+    assert.deepEqual(
+        Array.from(f.runtime().computedClipIds).sort(),
+        ["clip_1", "clip_2"],
+        "a prepare payload never empties the computed ids",
+    );
+    assert.deepEqual(Array.from(f.runtime().validatedClipIds), []);
+    assert.ok(textOf(f.runtime().cards).includes("● COMPUTED"), "the badge survives the prepare");
+
+    // Marking a clip Validated is a natural action while reviewing prompts, and the
+    // cache it relies on still exists.
+    const validated = f.findCheckboxes()[0];
+    validated.checked = true;
+    await Promise.all(validated.dispatch("change"));
+
+    assert.equal(f.state().clips[0].validated, true, "the Validated toggle is accepted");
+    assert.equal(
+        String(f.runtime().statusText).includes("cache does not exist yet"),
+        false,
+        "no false cache refusal",
+    );
+    assert.ok(textOf(f.runtime().cards).includes("VALIDATED"), "the card is marked Validated");
+    assert.equal(f.enhancement().status, "ready", "a covered clip's Validated toggle keeps the proposal");
+
+    // A genuine renderer pass still applies its sets as before: absence is skipped,
+    // an explicit array stays authoritative (here a fresh run with no cached clips).
+    f.complete({
+        cached_count: 0,
+        validated_count: 0,
+        cached_clip_ids: [],
+        validated_clip_ids: [],
+        computed_clip_ids: [],
+        computed_indices: [],
+        generated: [],
+    });
+    assert.deepEqual(Array.from(f.runtime().cachedClipIds), []);
+    assert.deepEqual(Array.from(f.runtime().computedClipIds), []);
+    assert.deepEqual(Array.from(f.runtime().validatedClipIds), []);
+});
+
 // ---------------------------------------------------------------- AC4/F22 one-shot approval
 
 for (const hostOrder of ["afterQueued inside the submission", "afterQueued after the submission"]) {
@@ -827,6 +919,89 @@ test("an error payload shows a bounded message and disables Approve", async () =
     assert.equal(f.enhancement().status, "error");
     assert.equal(f.statusText(), "Provider rejected the request (400).");
     assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.widget("enhancement_approval").value, "");
+});
+
+// ---------------------------------------------------------------- F3 terminal events
+
+test("an execution error settles an in-flight enhancement region instead of leaving it preparing", async () => {
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.attachGraph();
+
+    f.queue();
+    assert.equal(f.enhancement().status, "preparing");
+    assert.equal(f.statusText(), "Preparing prompts…");
+
+    // A configuration/preflight failure arrives as execution_error, with no
+    // h3_extender_state payload at all.
+    const credential = "sk-live-1234567890abcdef";
+    f.emit("execution_error", {
+        node_id: 7,
+        exception_message: `Prompt enhancement needs OPENAI_API_KEY. ${"detail ".repeat(120)}${credential}`,
+    });
+
+    assert.equal(f.enhancement().status, "error", "the region leaves the in-progress claim");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    const text = f.statusText();
+    assert.ok(text.length > 0);
+    assert.ok(text.length <= 320, "the message is bounded");
+    assert.ok(text.includes("OPENAI_API_KEY"), "the server's readable reason is kept");
+    assert.equal(text.includes(credential), false, "credential-like text is redacted");
+    assert.equal(/\s{2,}/.test(text), false, "one line, no whitespace dump");
+
+    // The region is not stuck: Queue prepares again.
+    f.queue();
+    assert.equal(f.enhancement().status, "preparing");
+});
+
+test("an interrupt never leaves a false in-progress claim", async () => {
+    // Review first: a prepared proposal survives, so the region is approvable again.
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.attachGraph();
+    f.readyPayload();
+    f.app.queuePrompt = () => Promise.resolve(true);
+    await f.approve();
+    assert.equal(f.enhancement().status, "generating");
+
+    f.emit("execution_interrupted");
+    assert.equal(f.enhancement().status, "ready");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.ok(f.statusText().length <= 320);
+    assert.ok(f.noticeText().length > 0, "the interrupt is reported");
+
+    // Interrupted before a first proposal: back to the idle entry state.
+    const preparing = await fixture({ enhancementMode: "review_first" });
+    preparing.attachGraph();
+    preparing.queue();
+    assert.equal(preparing.enhancement().status, "preparing");
+    preparing.emit("execution_interrupted");
+    assert.equal(preparing.enhancement().status, "idle");
+    assert.equal(preparing.statusText(), "Queue to prepare prompts");
+
+    // Automatic ignores the approval, so it returns to the idle entry state too.
+    const automatic = await fixture({ enhancementMode: "automatic" });
+    automatic.attachGraph();
+    automatic.queue();
+    assert.equal(automatic.enhancement().status, "generating");
+    automatic.emit("execution_interrupted");
+    assert.equal(automatic.enhancement().status, "idle");
+    assert.equal(automatic.byNav(APPROVE).disabled, true);
+});
+
+test("Approve is disabled outside Review first, where an approval is ignored", async () => {
+    const f = await fixture({ enhancementMode: "review_first" });
+    f.stubRender();
+    f.readyPayload();
+    assert.equal(f.byNav(APPROVE).disabled, false);
+
+    const select = f.byNav(MODE);
+    select.value = "automatic";
+    select.dispatch("change");
+
+    assert.equal(f.enhancement().mode, "automatic");
+    assert.equal(f.byNav(APPROVE).disabled, true, "Automatic never reads an approval");
+    // The action refuses as well, not only the button.
+    assert.equal(await f.approve(), false);
     assert.equal(f.widget("enhancement_approval").value, "");
 });
 

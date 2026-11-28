@@ -5351,19 +5351,27 @@ def _enhancement_load_ref_bytes(asset_id):
 
 
 def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
-    """The immutable request scene, built from resolved values only (no path, no media id)."""
+    """The immutable request scene, built from resolved values only (no path, no media id).
+
+    Each clip carries its picture slots **and** the content identity of the image each slot
+    resolves to, so the request manifest can name which attached image a slot uses even when
+    two clips hold different local pictures at the same logical slot.  The identity itself
+    never reaches the wire: the payload builder turns it into an opaque ordinal label.
+    """
     clips = []
     for fact in facts or ():
         data = fact if isinstance(fact, Mapping) else {}
         clip_id = str(data.get("id") or "")
+        pictures = tuple(data.get("pictures") or ())
         clips.append(
             pe.RequestClip(
                 clip_id=clip_id,
                 label=str(data.get("name") or "") or clip_id,
                 duration_seconds=float(data.get("duration") or 0.0),
-                picture_slots=tuple(int(slot) for slot, _identity in (data.get("pictures") or ())),
+                picture_slots=tuple(int(slot) for slot, _identity in pictures),
                 video_slots=tuple(int(slot) for slot, _identity in (data.get("videos") or ())),
                 audio_slots=tuple(int(slot) for slot in (data.get("audio_slots") or ())),
+                picture_assets=tuple(str(identity or "") for _slot, identity in pictures),
             )
         )
     return pe.SceneRequest(
@@ -5373,6 +5381,28 @@ def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
         clips=tuple(clips),
         images=tuple(images or ()),
     )
+
+
+def _enhancement_scene_factory(*, brief, system_prompt, model, facts, loader):
+    """A zero-argument scene builder: reference image bytes are read only on demand.
+
+    A pass that performs no request (zero-call reuse, an approved render, a stale approval)
+    never calls the returned builder, so it performs no reference-image I/O and a missing
+    file cannot fail a pass that would not have used it.  When a request *is* needed the
+    bytes are read here, before the request is built and therefore before the credential is
+    read, so a locally rejected scene still never touches the key.
+    """
+
+    def build_scene():
+        return _enhancement_scene_request(
+            brief=brief,
+            system_prompt=system_prompt,
+            model=model,
+            facts=facts,
+            images=_enhancement_request_images(facts, loader=loader),
+        )
+
+    return build_scene
 
 
 def _enhancement_preflight(*, clips, assignments, max_items):
@@ -5408,14 +5438,54 @@ def _enhancement_accounting_check(assignments, max_items):
     return _check
 
 
-def _enhancement_base_state(*, clips, cached_count=0, validated_count=0, status=""):
+def _enhancement_cache_fields(manifest):
+    """The cache-derived clip-id sets the renderer's own payload carries, same field names.
+
+    A blocked prepare/stale/error pass never runs the renderer, so without these the frontend
+    would reset every card's computed/validated state from an empty set.  The values come from
+    the cache manifest the enabled path already reads (``ref2va_independent.cache_state``),
+    and the field names are exactly the renderer payload's ``cached_clip_ids``,
+    ``validated_clip_ids``, ``computed_indices`` and ``computed_clip_ids``, so the frontend
+    needs no special case for an enhancement-only payload.  ``computed_clip_ids`` stays empty
+    for the same reason the Ref2VA renderer leaves it empty: the frontend consumes
+    ``computed_indices`` for this path.
+    """
+    segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
+    if not isinstance(segments, (list, tuple)):
+        segments = ()
+    cached_clip_ids = []
+    validated_clip_ids = []
+    computed_indices = []
+    for index, segment in enumerate(segments):
+        if not isinstance(segment, Mapping):
+            continue
+        clip_id = str(segment.get("clip_id") or "")
+        if not clip_id:
+            continue
+        cached_clip_ids.append(clip_id)
+        validated = bool(segment.get("validated", False))
+        if validated:
+            validated_clip_ids.append(clip_id)
+        if bool(segment.get("computed", False)) and not validated:
+            computed_indices.append(index)
+    return {
+        "cached_clip_ids": cached_clip_ids,
+        "validated_clip_ids": validated_clip_ids,
+        "computed_indices": computed_indices,
+        "computed_clip_ids": [],
+    }
+
+
+def _enhancement_base_state(*, clips, manifest=None, cached_count=0, validated_count=0, status=""):
     """The read-only UI payload base for a blocked (prepare/stale/error) pass.
 
     No renderer ran, so there is nothing generated and no ``resume_nonce``: the frontend
     must never advance seeds for a blocked pass.  The serialized clips stay card
-    authoritative - enhanced prompts are an execution copy, never written back.
+    authoritative - enhanced prompts are an execution copy, never written back.  The
+    cache-derived id sets are carried so a blocked pass cannot wipe the card cache state the
+    renderer's payload would have preserved.
     """
-    return {
+    state = {
         "generation_mode": "ref2va",
         "motion_context": False,
         "clips_json": _state_json(clips, "", "ref2va", motion_context=False),
@@ -5426,6 +5496,8 @@ def _enhancement_base_state(*, clips, cached_count=0, validated_count=0, status=
         "build": BUILD,
         "status": str(status or ""),
     }
+    state.update(_enhancement_cache_fields(manifest))
+    return state
 
 
 def _enhancement_clip_labels(clips):
@@ -5550,7 +5622,7 @@ def _resolve_enhancement_execution(
     refresh_revision,
     clips,
     facts,
-    scene,
+    scene_factory,
     cache_root,
     owner,
     accounting_check,
@@ -5563,6 +5635,8 @@ def _resolve_enhancement_execution(
     ``{"kind": "render", "payload": ..., "proposal": ..., "applied_prompts": {...}}``.  A
     record is written only when this execution produced a proposal (``full``/``supplement``);
     a ``reuse`` pass renders the cached entries and leaves the record byte-identical.
+    ``scene_factory`` is called at most once, and only when this pass really sends a request,
+    which is what keeps a zero-call pass free of reference-image I/O.
     """
     resolved_mode = _enhancement_mode(mode)
     if resolved_mode == pe.MODE_OFF:
@@ -5628,6 +5702,7 @@ def _resolve_enhancement_execution(
         }
 
     def request_entries(requested_ids):
+        scene = scene_factory()
         entries = pe.request_proposal(scene, requested_ids, transport=transport, env=env)
         return pe.validate_entries(
             entries,
@@ -5812,13 +5887,14 @@ def _extend_enhanced(
         standalone_audio_plan=standalone_audio_plan,
         assignments=assignments,
     )
-    images = _enhancement_request_images(facts, loader=image_loader)
-    scene = _enhancement_scene_request(
+    # The scene is built on demand: a pass that sends no request (zero-call reuse, an
+    # approved render, a stale approval) reads no reference bytes at all.
+    scene_factory = _enhancement_scene_factory(
         brief=brief,
         system_prompt=system_prompt,
         model=model,
         facts=facts,
-        images=images,
+        loader=image_loader,
     )
 
     decision = _resolve_enhancement_execution(
@@ -5830,7 +5906,7 @@ def _extend_enhanced(
         refresh_revision=refresh_revision,
         clips=clips,
         facts=facts,
-        scene=scene,
+        scene_factory=scene_factory,
         cache_root=cache_root,
         owner=owner,
         accounting_check=_enhancement_accounting_check(
@@ -5859,6 +5935,7 @@ def _extend_enhanced(
     segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
     base_state = _enhancement_base_state(
         clips=clips,
+        manifest=manifest,
         cached_count=len(segments) if isinstance(segments, (list, tuple)) else 0,
         validated_count=sum(
             1

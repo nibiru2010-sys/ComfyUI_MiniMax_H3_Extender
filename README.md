@@ -40,9 +40,11 @@ Prompt enhancement is **off by default** and changes nothing until you switch it
 
 The new **✦ PROMPT ENHANCEMENT** strip inside the node timeline owns the mode control, the scene brief, the read-only prompt preview, the Refresh button and the Approve button. The `enhancement_system_prompt` and `enhancement_model` inputs stay on the node itself so their links and workflow serialization keep working.
 
+The strip is always mounted, collapsed to its title and the current status. In **Off** the card row keeps its existing behaviour, controls and badges; the only visible change is the collapsed strip. The layout reserves the strip's collapsed height (33 px): the node's minimum height grows by that amount, and a node kept at its old height shows a card row that is 33 px shorter.
+
 #### Modes — what one Queue does
 
-- **Off** (default) — the original path, unchanged: no network access, no key read, no proposal lookup.
+- **Off** (default) — the original rendering path with its existing behaviour: no network access, no key read, no proposal lookup, and legacy checkpoints keep their existing hard reuse.
 - **Automatic** — prepares one prompt per unvalidated clip and renders the sequence in the same run with those prompts.
 - **Review first** — the first Queue only prepares and shows the proposed prompts. Nothing is sampled and no video is exported. **Approve and generate** is an explicit second action that renders exactly the reviewed prompts.
 
@@ -93,16 +95,25 @@ Standalone audio selection and its pinned offsets are always derived from the cl
 1. **Queue** → the proposal is prepared (or reused from the local record when nothing relevant changed) and shown in the read-only preview. The node stops silently: nothing is sampled, nothing is exported, and the run is not reported as an error.
 2. **Approve and generate** → the proposal identity is attached to exactly one queued submission and cleared immediately afterwards. An approval is **one-shot**: an ordinary Queue never carries one and a saved graph never stores one.
 3. If something the proposal depends on changes between prepare and approval — the brief, the system prompt, the model, a proposal-affecting reference, the clip set, or the Refresh revision — the next Queue reports *stale* together with the changed categories and renders nothing. Queue once to prepare an updated proposal, then approve again.
+4. If a queued pass stops before it returns a status — a configuration or preflight error (for example a missing key or an unsupported combination) or a Kill/Interrupt — the strip never stays on *Preparing…* or *Generating…*. An error is reported as one bounded status line, with credential-like text removed; an interrupt returns Review first to its prepared prompts when a proposal exists, and otherwise the strip returns to *Queue to prepare prompts*.
 
 #### Switching back to Off
 
-Off never uses the network and never reads the key. Existing cached clips are reused exactly as before. A clip that was rendered from enhanced prompts is re-rendered once from its card text — that clip only — and the status line says so. Clips you marked **Validated** stay locked.
+Off never uses the network and never reads the key. Existing cached clips are reused exactly as before. A computed checkpoint that carries the enhancement marker is reused only while its recorded provenance still matches the current card text and references; otherwise that clip alone is re-rendered from its card text and the status line says so. Clips you marked **Validated** stay locked.
 
 Prompt quality is not measured here: treat the proposed prompts as a starting draft to review, not as a guaranteed improvement.
 
 #### Safe deployment
 
-Do not install this fork over a working pack in place. Install it as a **separate custom-node folder** (for example alongside the original, under another folder name), or copy your existing folder aside as a backup first, so the original source, license and third-party notices stay intact. No new third-party dependency is added and no ComfyUI core file is modified.
+**Only one of the two packs may be enabled at a time.** This fork and the original pack register the same Python node class (`MiniMaxH3Extender`) and the same frontend extension name (`MiniMaxH3.Extender`). With both folders enabled, ComfyUI keeps only one node mapping and refuses the duplicate frontend extension, so one pack's JavaScript can run against the other pack's Python — the prompt-enhancement strip then goes missing or does not match the server contract.
+
+Safe switchover:
+
+1. Move the original pack **out of** ComfyUI's `custom_nodes` directory (for example into a backup folder next to, not inside, `custom_nodes`) before enabling this fork — or do the reverse when rolling back.
+2. Keep the moved folder as a backup. It is unmodified upstream source; the original license and third-party notices stay intact there.
+3. Enable only the fork's folder. To roll back, move this fork out of the tree first and move the original back in.
+
+Do not run both folders at once, and do not install this fork over a working pack in place. No new third-party dependency is added and no ComfyUI core file is modified.
 
 ---
 
