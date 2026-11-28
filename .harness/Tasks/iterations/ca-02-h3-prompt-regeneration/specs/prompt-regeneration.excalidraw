@@ -524,13 +524,13 @@
       "x": 620,
       "y": 467,
       "strokeColor": "#1e1e1e",
-      "text": "Clip 2        Regenerating…",
+      "text": "Clip 2        Regenerating - queued",
       "fontSize": 19,
       "fontFamily": 2,
       "layerId": "mwzwij4irzu4joee2bp",
       "createdAt": "2026-11-28T04:20:01.388Z",
-      "updatedAt": "2026-11-28T04:20:01.388Z",
-      "version": 1
+      "updatedAt": "2026-11-28T05:30:00.000Z",
+      "version": 2
     },
     {
       "id": "mwzwj4rnp926vqs4iat",
