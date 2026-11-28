@@ -3152,15 +3152,15 @@ const scrubSnapshot = (snapshot) => {
   step('baseline', { api_node_count: baselineApi.ids.length });
 
   // ---- the Mode control: the only writer of the resolved mode ------------------------
-  // The shipped examples author a mode, but this frontend resolves the widget to Off on
-  // load, so every leg below sets the mode through the graph's own Mode control first and
-  // records what was authored versus what the load produced.
+  // The shipped examples author a mode and the repaired seam restores it on load, so the
+  // first thing recorded is what the load produced: no leg below may write the mode before
+  // the Manual click unless the graph itself is authored Automatic.
   const modeSteps = [];
-  const selectMode = async (value) => {
-    const before = await snapshot(`mode_before_${value}`);
+  const selectMode = async (value, label = value) => {
+    const before = await snapshot(`mode_before_${label}`);
     await page.selectOption(MODE_SEL, value);
     await page.waitForTimeout(1200);
-    const after = await snapshot(`mode_after_${value}`);
+    const after = await snapshot(`mode_after_${label}`);
     modeSteps.push({
       requested: value,
       select_before: before.mode_select_value,
@@ -3175,9 +3175,13 @@ const scrubSnapshot = (snapshot) => {
   };
 
   // ---- Automatic leg: the Manual control must not be offered -------------------------
-  let automatic = null;
-  if (CFG.automatic_probe) {
-    const mode = await selectMode('automatic');
+  // A real click on Prepare while the graph is in Automatic, then the state of every Manual
+  // control. Run where the graph is authored Automatic (its natural state) and, for a
+  // Review-first graph, once after the Manual legs, so the refusal is still evidenced
+  // without ever reselecting the mode before the Manual click.
+  const probeAutomatic = async (label) => {
+    const mode = await selectMode('automatic', label);
+    const postsBeforeAutomatic = raw.posts.length;
     const clickResult = await page.evaluate((selector) => {
       const element = document.querySelector(selector);
       if (!element) return { present: false };
@@ -3194,8 +3198,9 @@ const scrubSnapshot = (snapshot) => {
       return state;
     }, PREPARE_SEL);
     await page.waitForTimeout(1800);
-    const after = await snapshot('automatic_after');
-    automatic = {
+    const after = await snapshot(`automatic_after_${label}`);
+    const result = {
+      phase: label,
       mode_select_value: mode.mode_select_value,
       enhancement_mode: mode.enhancement_mode,
       prepare: clickResult,
@@ -3207,9 +3212,15 @@ const scrubSnapshot = (snapshot) => {
         ? after.enhancement_runtime.message : null,
       approve_disabled: mode.approve.disabled,
       regenerate_all_disabled: mode.regenerate_all.disabled,
-      posts_observed_during_automatic: raw.posts.length,
+      posts_before_automatic: postsBeforeAutomatic,
+      posts_observed_during_automatic: raw.posts.length - postsBeforeAutomatic,
     };
-    step('automatic_probe', automatic);
+    step(`automatic_probe_${label}`, result);
+    return result;
+  };
+  let automatic = null;
+  if (CFG.automatic_probe) {
+    automatic = await probeAutomatic('early');
   }
 
   // ---- Review first: the one mode whose Queue consumes a proposal --------------------
@@ -3337,6 +3348,12 @@ const scrubSnapshot = (snapshot) => {
   }
 
   const final = await snapshot('final');
+  // A Review-first graph never had its mode written before the Manual click, so the
+  // Automatic refusal is taken here: a real Prepare click in Automatic on the same page,
+  // after the Manual legs, and the state of every Manual control.
+  if (CFG.automatic_probe_late) {
+    automatic = await probeAutomatic('late');
+  }
   // Read the host's own history entry for every accepted submission. The prompt id is used
   // in this process only to build the URL; the record keeps a digest.
   const history = [];
@@ -3381,6 +3398,17 @@ const scrubSnapshot = (snapshot) => {
   facts.resolved_mode_on_load = initial.enhancement_mode;
   facts.mode_loss_on_load = Boolean(
     CFG.authored_mode && initial.enhancement_mode !== CFG.authored_mode);
+  facts.mode_reselected_before_manual = Boolean(CFG.switch_to_review_first);
+  facts.load_state = {
+    mode_select_value: baseline.mode_select_value,
+    enhancement_mode: baseline.enhancement_mode,
+    prepare_disabled: baseline.prepare.disabled,
+    prepare_title: baseline.prepare.title,
+    approve_disabled: baseline.approve.disabled,
+    regenerate_all_disabled: baseline.regenerate_all.disabled,
+    status_text: baseline.status_text,
+    authored_mode: CFG.authored_mode || null,
+  };
   facts.baseline_api_ids = baselineApi.ids;
   facts.saved_graph = savedGraph;
   facts.approve = approve;
@@ -4171,11 +4199,12 @@ def _click_argv(base: Path, port: int) -> list[str]:
     ]
 
 
-def _click_driver_command() -> str:
+def _click_driver_command(record_stem: str = "") -> str:
+    suffix = f" --json-out ../live-evidence/{record_stem}.json" if record_stem else ""
     return (
         '"<comfy-install>/python_embeded/python.exe" '
         '"<worktree>/.harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/'
-        'host-composition/host-composition-probe.py" --mode click'
+        'host-composition/host-composition-probe.py" --mode click' + suffix
     )
 
 
@@ -4511,14 +4540,19 @@ def _click_graph_checks(*, payload: dict, legs: list[dict], cache: dict, sentine
     })
     observations.append({
         "id": "O4",
-        "observation": ("the shipped graph's authored enhancement mode survives the load "
-                        "(a precondition every Manual leg below has to restore through the "
-                        "graph's own Mode control)"),
-        "pass": not payload.get("mode_loss_on_load"),
+        "observation": ("the shipped graph loads in its authored enhancement mode with the "
+                        "Manual controls enabled and no mode reselect before the Manual click"),
+        "pass": bool(
+            not payload.get("mode_loss_on_load")
+            and (payload.get("authored_mode") != "review_first"
+                 or not payload.get("mode_reselected_before_manual"))
+        ),
         "detail": {
             "authored_mode": payload.get("authored_mode"),
             "resolved_mode_on_load": payload.get("resolved_mode_on_load"),
             "mode_loss_on_load": payload.get("mode_loss_on_load"),
+            "load_state": payload.get("load_state"),
+            "mode_reselected_before_manual": payload.get("mode_reselected_before_manual"),
             "prepare_disabled_on_load": (phase.get("initial") or {}).get("prepare"),
             "mode_selections": payload.get("mode_steps"),
         },
@@ -4530,6 +4564,7 @@ def render_click_markdown(record: dict) -> str:
     lines = [
         "# Host click-through acceptance — CA-02 (real Prepare / Approve clicks)",
         "",
+        f"- Record: `{record['record']}.json` / `{record['record']}.md`",
         f"- Recorded: {record['generated_utc']}",
         f"- Worktree commit: `{record['worktree_commit']}`",
         f"- Worktree status before the run: {record['worktree_status'] or 'clean'}",
@@ -4640,8 +4675,8 @@ def render_click_markdown(record: dict) -> str:
         ]
         for observation in graph["observations"]:
             detail = json.dumps(observation["detail"], ensure_ascii=False, sort_keys=True)
-            if len(detail) > 500:
-                detail = detail[:500] + "…"
+            if len(detail) > 900:
+                detail = detail[:900] + "…"
             lines.append(
                 f"| {observation['id']} — {observation['observation']} | "
                 f"{'PASS' if observation['pass'] else '**FAIL**'} | `{detail}` |")
@@ -4738,7 +4773,7 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
 
     scratch_root = Path(scratch)
     record: dict = {
-        "record": "host-click-acceptance",
+        "record": output_json.stem,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "worktree_commit": git("rev-parse", "HEAD"),
         "worktree_status": git("status", "--porcelain"),
@@ -4763,7 +4798,7 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
         "launch": {
             "in_process_argv": None,
             "equivalent_subprocess_command": None,
-            "driver_command": _click_driver_command(),
+            "driver_command": _click_driver_command(output_json.stem),
         },
         "boundary_substitutions": [
             {"boundary": "provider HTTP transport",
@@ -4801,7 +4836,7 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
         "defects": [],
         "limitations": [],
         "raw_output": "graphs[].raw",
-        "reproduction": _click_driver_command(),
+        "reproduction": _click_driver_command(output_json.stem),
     }
 
     host = None
@@ -4886,6 +4921,11 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
             cache_before = _cache_files(layout["pack_dir"] / "cache")
             timeline_before = len(host.timeline)
             calls_before = len(host.transport.calls)
+            authored_mode = str(
+                _authored_widgets(extender).get("enhancement_mode") or "")
+            # A graph authored Automatic is the natural place to evidence the refusal; a
+            # Review-first graph keeps its authored mode untouched until the Manual legs end.
+            automatic_authored = authored_mode == "automatic"
             config = {
                 "label": label,
                 "graph": str(path),
@@ -4897,10 +4937,10 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
                 "sentinel": sentinel,
                 "augment": True,
                 "augment_tag": 1 if label == "review_first" else 2,
-                "automatic_probe": True,
-                "switch_to_review_first": True,
-                "authored_mode": str(
-                    _authored_widgets(extender).get("enhancement_mode") or ""),
+                "automatic_probe": automatic_authored,
+                "switch_to_review_first": automatic_authored,
+                "automatic_probe_late": not automatic_authored,
+                "authored_mode": authored_mode,
                 "approve": True,
                 "timeouts": {"review_ms": 180000, "ready_ms": 180000, "approve_ms": 180000},
             }
@@ -5039,11 +5079,13 @@ def run_click_mode(scratch: Path, output_json: Path, requested_url: str) -> int:
         "Extender inputs. Everything else about the graphs is the shipped file.",
         "The clip prompt and the scene brief typed through the real cards are synthetic "
         "strings; only their lengths and digests are recorded, never their text.",
-        "Both shipped examples resolve their authored enhancement mode to `off` on load in "
-        "this pinned frontend, so the run first selects Automatic (for the refusal leg) and "
-        "then Review first through the graph's own Mode control before the Manual click. "
-        "Every click below is still a real click on the real control; the mode loss itself is "
-        "recorded as observation O4 and as a defect.",
+        "Both shipped examples load in their authored enhancement mode in this pinned "
+        "frontend (`review_first` and `automatic`), so the Review-first graph runs its whole "
+        "Manual sequence with no mode write at all and the Automatic refusal is taken after "
+        "it; the Automatic-authored graph records the refusal first and then selects Review "
+        "first through the graph's own Mode control, because Manual actions are Review-first "
+        "only. Every click is still a real click on the real control; the load state and any "
+        "mode write are recorded as observation O4.",
         "The Approve leg's render submission is observed at the request layer and in the "
         "host's own history entry; the stand-in boundary means a render cannot complete, and "
         "no render outcome is claimed.",
@@ -5104,7 +5146,8 @@ def main() -> int:
         output = Path(arguments.json_out) if arguments.json_out else HERE.parent / "live-evidence" / "tokenizer-tail-check.json"
         return run_tokenizer_mode(scratch, output)
     if arguments.mode == "click":
-        output = Path(arguments.json_out) if arguments.json_out else HERE.parent / "live-evidence" / "host-click-acceptance.json"
+        output = (Path(arguments.json_out).resolve() if arguments.json_out
+                  else HERE.parent / "live-evidence" / "host-click-acceptance.json")
         return run_click_mode(scratch, output, arguments.frontend_url)
     output = Path(arguments.json_out) if arguments.json_out else HERE.parent / "live-evidence" / "frontend-live-evidence.json"
     return run_frontend_mode(scratch, output)
