@@ -32,6 +32,80 @@ Simply enable **RelayVSR ×2** in Final Decode. No additional nodes required!
 
 ---
 
+### 🆕 Prompt enhancement — Automatic and Review first
+
+An optional prompt-enhancement pass. When it is enabled, the Extender asks an online model for one prompt per clip instead of rendering the card text verbatim. The generated prompts are used for that render only — they are never written back into the clip cards.
+
+Prompt enhancement is **off by default** and changes nothing until you switch it on.
+
+The new **✦ PROMPT ENHANCEMENT** strip inside the node timeline owns the mode control, the scene brief, the read-only prompt preview, the Refresh button and the Approve button. The `enhancement_system_prompt` and `enhancement_model` inputs stay on the node itself so their links and workflow serialization keep working.
+
+#### Modes — what one Queue does
+
+- **Off** (default) — the original path, unchanged: no network access, no key read, no proposal lookup.
+- **Automatic** — prepares one prompt per unvalidated clip and renders the sequence in the same run with those prompts.
+- **Review first** — the first Queue only prepares and shows the proposed prompts. Nothing is sampled and no video is exported. **Approve and generate** is an explicit second action that renders exactly the reviewed prompts.
+
+Re-queuing an unchanged scene reuses the cached proposal, so no second request is paid for. **↻ Refresh** asks for a fresh full proposal on the next Queue; the button only bumps a revision counter, it never calls anything itself.
+
+#### Supported path
+
+Prompt enhancement is available for **MODE: REF2VA** with **MOTION: OFF** and **run_mode = full_batch**, and with **no Prompt Pack connected**.
+
+Everything else is refused *before* any credential is read, any request is built or anything is sampled, with a readable configuration error naming the offending combination: **MODE: FL2VA**, **MOTION: ON**, `run_mode = clip_by_clip`, or a wired Prompt Pack.
+
+#### What is sent online
+
+Enabling Automatic or Review first is an explicit online consent. When a new proposal is actually needed, the Extender sends to the configured online model:
+
+- your scene brief,
+- your configured enhancement system prompt,
+- the model name,
+- a per-clip manifest (clip ids, clip card names, clip durations and which reference slots each clip uses),
+- the reference images selected for the scene.
+
+**Reference video frames, reference audio (including audio content identifiers) and generated media are never transmitted.** The request carries no file paths and no project data. Images are sent only while an enabled mode needs a new proposal.
+
+#### Configuration (server-side)
+
+- **API key** — the `OPENAI_API_KEY` environment variable on the machine running ComfyUI. It is read only when a request is actually sent, so Prepare, reuse, approval and Off never touch it.
+- **Model name** — the node's `enhancement_model` input, normally wired from the `LLMModelPicker` node's `model` output (or typed there directly).
+- **System prompt** — the node's `enhancement_system_prompt` input, optionally wired from the Prompt Library.
+- **Destination** — fixed to `https://router.requesty.ai/v1` in server code.
+
+There is **no base-URL input**, and the picker's `base_url` output is deliberately unused: a workflow can never pair its own URL with your server credential. A missing key or a missing model string produces a readable configuration error before anything is sent.
+
+#### Cost, caching and limits
+
+- **One request per new proposal.** If clips become eligible later (for example a clip you un-validate), a single supplemental request covers only the newly eligible clips and keeps the existing entries.
+- **No automatic retry.** A failed request is reported and nothing is re-sent; fix the cause and Queue again.
+- **Cached locally** in a bounded record under `cache/prompt_enhancement/`. Reuse, approval matching and stale rejection all resolve from that record and never contact the model.
+- **What the record holds:** the proposal fingerprint, the covered clips and one validated prompt per covered clip. It stores no image bytes, no credential and no raw provider response, and it does not store your brief or system prompt — only digests of them.
+- **Limits:** nine picture slots per generation, up to three reference videos and up to three standalone reference audio slots, plus the existing limit of **12** mixed-media items per clip. Every non-Validated clip is checked before anything is sent or sampled; an overflow reports the existing `Clip N has M mixed references` message.
+- **Returned prompts are validated locally** before they can be used: exactly one per requested clip, non-empty, at most 8000 characters, and every `<Picture N>` / `<Video N>` / `<Audio N>` tag must name a slot that clip actually uses.
+
+#### Audio selection stays yours
+
+Standalone audio selection and its pinned offsets are always derived from the clip cards. Generated text can never add, remove, renumber or re-time audio — a prompt naming an audio slot outside the clip's fixed selection is rejected instead of applied. Which reference-video soundtracks feed conditioning is fixed by the same slot resolution, so generated text cannot change it either.
+
+#### Approval lifecycle (Review first)
+
+1. **Queue** → the proposal is prepared (or reused from the local record when nothing relevant changed) and shown in the read-only preview. The node stops silently: nothing is sampled, nothing is exported, and the run is not reported as an error.
+2. **Approve and generate** → the proposal identity is attached to exactly one queued submission and cleared immediately afterwards. An approval is **one-shot**: an ordinary Queue never carries one and a saved graph never stores one.
+3. If something the proposal depends on changes between prepare and approval — the brief, the system prompt, the model, a proposal-affecting reference, the clip set, or the Refresh revision — the next Queue reports *stale* together with the changed categories and renders nothing. Queue once to prepare an updated proposal, then approve again.
+
+#### Switching back to Off
+
+Off never uses the network and never reads the key. Existing cached clips are reused exactly as before. A clip that was rendered from enhanced prompts is re-rendered once from its card text — that clip only — and the status line says so. Clips you marked **Validated** stay locked.
+
+Prompt quality is not measured here: treat the proposed prompts as a starting draft to review, not as a guaranteed improvement.
+
+#### Safe deployment
+
+Do not install this fork over a working pack in place. Install it as a **separate custom-node folder** (for example alongside the original, under another folder name), or copy your existing folder aside as a backup first, so the original source, license and third-party notices stay intact. No new third-party dependency is added and no ComfyUI core file is modified.
+
+---
+
 ### 🚀 New: v3.0.5 — Latent Refine / Upscale
 
 A new optional **Latent Refine / Upscale** mode is now available, inspired by the latent refine work introduced in **PR #83**.
@@ -434,6 +508,7 @@ Repeating these definitions at the beginning of each clip prompt helps MiniMax H
 - Clip-by-clip generation workflow
 - Full batch generation mode
 - Per-clip prompt
+- Optional online prompt enhancement (Automatic or Review first)
 - Per-clip seed
 - Seed modes:
   - Randomize
