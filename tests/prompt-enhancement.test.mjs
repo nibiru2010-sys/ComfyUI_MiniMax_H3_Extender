@@ -291,7 +291,7 @@ async function fixture(options = {}) {
                 { name: "generation_mode", value: "ref2va" },
                 { name: "motion_context", value: motionContext },
                 { name: "run_mode", value: runMode },
-                { name: "enhancement_mode", value: enhancementMode },
+                { name: "enhancement_mode", value: options.loadOrder ? "off" : enhancementMode },
                 { name: "scene_brief", value: "" },
                 { name: "enhancement_system_prompt", value: options.systemPrompt || "" },
                 { name: "enhancement_model", value: options.model || "" },
@@ -336,6 +336,22 @@ async function fixture(options = {}) {
     vm.runInContext("buildUi(node); updateHidden(node, node.__h3Extender)", context, { filename: "fixture" });
     // The node is a member of the live graph, exactly as ComfyUI keeps it.
     app.graph = { _nodes: [node, picker], setDirtyCanvas() {} };
+    if (options.loadOrder) {
+        // Replay the pinned frontend's configure/rebuild order (app-CfkZixD5.js,
+        // treeUtil-D09m-2r2.js): the node is constructed from its node-definition defaults,
+        // LGraphNode.configure() restores the saved `widgets_values` into the native widgets,
+        // the region repaints from the frontend's own structural notification, and only then
+        // do loadedGraphNode / afterConfigureGraph hydrate it.
+        const authored = node.widgets.map((entry) => (
+            entry.name === "enhancement_mode" ? enhancementMode : entry.value
+        ));
+        extension.beforeConfigureGraph();
+        node.widgets.forEach((entry, index) => { entry.value = authored[index]; });
+        node.onConnectionsChange?.(1, 0, true, { id: 1, origin_id: 6, origin_slot: 0 }, node.inputs?.[0] ?? null);
+        node.onConfigure?.({ widgets_values: authored, inputs: [] });
+        extension.loadedGraphNode(node);
+        extension.afterConfigureGraph();
+    }
     // The terminal execution listeners live in the extension's setup() hook, exactly
     // as they do in ComfyUI. Registering them does nothing until an event arrives.
     extension.setup();
@@ -857,6 +873,56 @@ test("mode transitions follow the native widget and any switch to Off clears the
     assert.equal(f.byNav(APPROVE).disabled, true);
     assert.deepEqual(Array.from(f.enhancement().appliedClipIds || []), []);
     assert.equal(f.statusText(), "Queue to prepare prompts");
+});
+
+// ---------------------------------------------------------------- authored mode survives a load
+
+// The host acceptance's O4: the shipped graphs are saved with `enhancement_mode` = Review
+// first / Automatic, yet a real load resolved the mode to Off and left every Manual control
+// disabled until the mode was reselected. The persisted native widget is the authority; a
+// configure/rebuild repaint must adopt it and must never write the region's own copy back.
+test("the authored enhancement mode survives the frontend's configure/rebuild order", async () => {
+    for (const authored of ["review_first", "automatic"]) {
+        const f = await fixture({ enhancementMode: authored, motionContext: false, loadOrder: true });
+        assert.equal(f.widget("enhancement_mode").value, authored,
+            `the native widget keeps the authored ${authored} after the load`);
+        assert.equal(f.byNav(MODE).value, authored,
+            `the Mode control renders the authored ${authored}`);
+        assert.equal(f.enhancement().mode, authored, `the region adopted the authored ${authored}`);
+        assert.equal(f.byNav(PREPARE).disabled, authored !== "review_first",
+            "the Manual controls follow the authored mode (Prepare only in Review first)");
+    }
+
+    // A graph deliberately saved as Off must still load as Off: the repair adopts the
+    // persisted value, it never forces a default.
+    const off = await fixture({ enhancementMode: "off", motionContext: false, loadOrder: true });
+    assert.equal(off.widget("enhancement_mode").value, "off");
+    assert.equal(off.byNav(MODE).value, "off");
+    assert.equal(off.enhancement().mode, "off");
+    assert.equal(off.byNav(PREPARE).disabled, true);
+});
+
+test("a region repaint adopts the persisted mode instead of writing its own copy back", async () => {
+    // A load/rebuild repaint runs while the runtime copy is still the construction default.
+    const loaded = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const select = loaded.byNav(MODE);
+    loaded.setEnhancement({ mode: "off" });
+    loaded.paint();
+    assert.equal(loaded.widget("enhancement_mode").value, "review_first",
+        "a stale runtime mode never overwrites the persisted widget");
+    assert.equal(loaded.enhancement().mode, "review_first", "the repaint adopts the persisted mode");
+    assert.equal(select.value, "review_first", "the Mode control renders the persisted mode");
+    assert.equal(loaded.byNav(PREPARE).disabled, false, "Review first offers Prepare");
+
+    // The other direction too: a persisted Off is never upgraded to a runtime default.
+    const offLoaded = await fixture({ enhancementMode: "off", motionContext: false });
+    offLoaded.setEnhancement({ mode: "review_first" });
+    offLoaded.paint();
+    assert.equal(offLoaded.widget("enhancement_mode").value, "off",
+        "the persisted Off is the authority, not the runtime copy");
+    assert.equal(offLoaded.enhancement().mode, "off");
+    assert.equal(offLoaded.byNav(MODE).value, "off");
+    assert.equal(offLoaded.byNav(PREPARE).disabled, true);
 });
 
 // ---------------------------------------------------------------- AC4 review-first prepare

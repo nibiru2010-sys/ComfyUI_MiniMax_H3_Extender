@@ -1,0 +1,3424 @@
+{
+  "record": "host-click-acceptance",
+  "generated_utc": "2026-11-28T22:24:15Z",
+  "worktree_commit": "20224e3d35a841c93656372c30e95fffa9a6bfc6",
+  "worktree_status": "M .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/host-composition-probe.py\n?? .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/live-evidence/host-click-acceptance.json\n?? .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/live-evidence/host-click-acceptance.md\n?? .harness/untracked-scratch/",
+  "environment_form": "one isolated in-process ComfyUI instance on a free loopback port, --cpu, whitelisted custom nodes, the real pinned frontend driven headlessly by system Chrome over CDP; the provider transport is a fake and the load/render boundary is a recording stand-in",
+  "host": {
+    "base_url": "http://127.0.0.1:8192",
+    "port": 8192,
+    "comfyui_version": "0.46.3",
+    "required_frontend_version": "1.59.6",
+    "frontend_installed": "1.59.6",
+    "python": "3.13.14",
+    "chrome": "158.0.8127.88",
+    "playwright": "1.64.1",
+    "node": "v24.11.0"
+  },
+  "launch": {
+    "in_process_argv": "main.py --cpu --listen 127.0.0.1 --port 8192 --base-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base --user-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\user --output-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\output --input-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\input --temp-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\temp --previews-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\previews --database-url sqlite:///<comfy-install>/agent-server/ca02-acceptance/host-base/config/probe.db --disable-all-custom-nodes --whitelist-custom-nodes ComfyUI_MiniMax_H3_Extender ComfyUI-VideoHelperSuite comfyui-nibiru-pack",
+    "equivalent_subprocess_command": "\"<comfy-install>/python_embeded/python.exe\" main.py --cpu --listen 127.0.0.1 --port 8192 --base-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base --user-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\user --output-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\output --input-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\input --temp-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\temp --previews-directory <comfy-install>\\agent-server\\ca02-acceptance\\host-base\\previews --database-url sqlite:///<comfy-install>/agent-server/ca02-acceptance/host-base/config/probe.db --disable-all-custom-nodes --whitelist-custom-nodes ComfyUI_MiniMax_H3_Extender ComfyUI-VideoHelperSuite comfyui-nibiru-pack",
+    "driver_command": "\"<comfy-install>/python_embeded/python.exe\" \"<worktree>/.harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/host-composition-probe.py\" --mode click"
+  },
+  "boundary_substitutions": [
+    {
+      "boundary": "provider HTTP transport",
+      "real": "prompt_enhancement.urllib_transport (urllib POST)",
+      "substitution": "in-process fake returning one canned answer per requested clip (1 clip id(s) served); no socket, no credential, no egress"
+    },
+    {
+      "boundary": "checkpoint / encoder / VAE / LoRA loaders",
+      "real": "UNETLoader, LoadLoraModel, CLIPLoader, VAELoader",
+      "substitution": "recording stand-ins returning synthetic handles"
+    },
+    {
+      "boundary": "video export",
+      "real": "VHS_VideoCombine",
+      "substitution": "recording stand-in writing no file"
+    },
+    {
+      "boundary": "reference media",
+      "real": "user reference video / reference pack",
+      "substitution": "PE_SyntheticRefVideo / PE_SyntheticRefPack synthetic sources"
+    }
+  ],
+  "dependency_set": {
+    "__init__.py": "861be3fa4267b556d80054af9ca416ee2dcae4630ef59bcfa075cb6e40ee552f",
+    "h3_prompt_sink.py": "38521a11a1994daeb855b7d1f0761c40b69063e6b5ad339f1da10543b0703683",
+    "extender.py": "ba18240fa129fe0723aaece29daa817eb266f0c15f0f462b888570ce3051202e",
+    "prompt_enhancement.py": "63b9b4d1695996175c673f59d55f288df7d60d5b957bb2db0725ae86ef94dc29",
+    "ref2va_independent.py": "d510acf75788ec8d2ceb1f6d93e3d0da33300eeaf782ae15d20fdd9181a8badc",
+    "web/extender.js": "02cacb6a5a60235b1c693381f42aedc9cce33089d5cbe6dbb10ddae2d37be284",
+    "Workflow/H3 PE test 1 - review first.json": "daf5abf4a43710cc5a8859ff4feade6fa8e96f16947aa88a052406cb6678cfa3",
+    "Workflow/H3 PE test 2 - automatic.json": "586942498ac5f14c956f4737c10c952f4f5af59927ce01f293a8ef673c7ab21f",
+    "installed comfyui-nibiru-pack/packs/llm_model_picker/__init__.py": "35e2c59cc217426b4796227e50820e8a3e28b539e6630fb4cb6e9740c2ca005c",
+    "installed comfy_extras/nodes_lora_stack.py": "47e5b20bc1b6be11be02469feaa4269509b19358963f2f3aae28f29e3f22f98a"
+  },
+  "asset_allowance": {
+    "folders": {
+      "diffusion_models": [
+        "example_ref2va_model.safetensors"
+      ],
+      "loras": [
+        "no additional LoRA"
+      ],
+      "text_encoders": [
+        "example_clip_model.safetensors"
+      ],
+      "vae": [
+        "example_video_vae.safetensors",
+        "example_audio_vae.safetensors"
+      ]
+    },
+    "added_at_read": {
+      "loras": [
+        "no additional LoRA"
+      ],
+      "text_encoders": [
+        "example_clip_model.safetensors"
+      ],
+      "vae": [
+        "example_audio_vae.safetensors",
+        "example_video_vae.safetensors"
+      ],
+      "diffusion_models": [
+        "example_ref2va_model.safetensors"
+      ]
+    },
+    "patched": true
+  },
+  "standin_hooks": [
+    {
+      "class_type": "UNETLoader",
+      "hook": "V1 load_unet() replaced in place",
+      "replaced_real_class": true,
+      "real_module": "nodes"
+    },
+    {
+      "class_type": "LoadLoraModel",
+      "hook": "V3 execute() replaced in place",
+      "replaced_real_class": true,
+      "real_module": "<comfy-host>\\comfy_extras\\nodes_lora_stack"
+    },
+    {
+      "class_type": "CLIPLoader",
+      "hook": "V1 load_clip() replaced in place",
+      "replaced_real_class": true,
+      "real_module": "nodes"
+    },
+    {
+      "class_type": "VAELoader",
+      "hook": "V1 load_vae() replaced in place",
+      "replaced_real_class": true,
+      "real_module": "nodes"
+    },
+    {
+      "class_type": "VHS_VideoCombine",
+      "hook": "V1 combine_video() replaced in place",
+      "replaced_real_class": true,
+      "real_module": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI-VideoHelperSuite.videohelpersuite.nodes"
+    },
+    {
+      "class_type": "PE_SyntheticRefVideo",
+      "hook": "new synthetic node class",
+      "replaced_real_class": false,
+      "real_module": null
+    },
+    {
+      "class_type": "PE_SyntheticRefPack",
+      "hook": "new synthetic node class",
+      "replaced_real_class": false,
+      "real_module": null
+    }
+  ],
+  "provider_transport": {
+    "call_count": 2,
+    "calls_per_leg": {
+      "review_first": [
+        1,
+        0
+      ],
+      "automatic": [
+        1
+      ]
+    },
+    "credential_scope": "a fake credential is set in this driver process only for the duration of the run and is never recorded"
+  },
+  "egress": {
+    "attempts": [
+      {
+        "t": 1795904663.3786352,
+        "address": "('router.requesty.ai', 443)"
+      }
+    ],
+    "all_blocked": true,
+    "guard": "socket.connect / create_connection allow loopback only; every non-loopback attempt is refused in-process"
+  },
+  "graphs": [
+    {
+      "label": "review_first",
+      "file": "H3 PE test 1 - review first.json",
+      "sha256": "daf5abf4a43710cc5a8859ff4feade6fa8e96f16947aa88a052406cb6678cfa3",
+      "clip_id": "clip_1",
+      "returned_text_length": 760,
+      "returned_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+      "legs": [
+        {
+          "index": 0,
+          "envelope": {
+            "kind": "envelope",
+            "targets": [
+              "h3_prompt_only_sink"
+            ],
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "node_ids": [
+              "1",
+              "10",
+              "12",
+              "13",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "h3_prompt_only_sink"
+            ],
+            "node_count": 13,
+            "extender_id": "7",
+            "carrier_kind": "prepare",
+            "carrier_length": 62,
+            "carrier_sha256": "0d80197c8dfd156eb90422acba713ab707dc2192fee4ae54b0f569eaea0a411c",
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_present": false,
+            "client_id_present": true,
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ]
+          },
+          "node_classes": [
+            "PE_SyntheticRefPack",
+            "PE_SyntheticRefVideo"
+          ],
+          "provider_calls": [
+            {
+              "call": 1,
+              "t": 1795904674.913326,
+              "url": "https://router.requesty.ai/v1/chat/completions",
+              "url_contains_fake_credential": false,
+              "authorization_header_present": true,
+              "request_body_sha256": "40bdc82d39f1a3299bed63cfcaccc37ae3157ca6b7ee2deb4458235830d0d5b0",
+              "request_body_bytes": 1725,
+              "request_part_count": 3,
+              "clip_ids_answered": [
+                "clip_1"
+              ],
+              "timeout": 120.0,
+              "response_status": 200,
+              "response_body_bytes": 888
+            }
+          ],
+          "provider_call_count": 1
+        },
+        {
+          "index": 1,
+          "envelope": {
+            "kind": "envelope",
+            "targets": null,
+            "sink_present": false,
+            "sink_class": null,
+            "node_ids": [
+              "1",
+              "10",
+              "12",
+              "13",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9"
+            ],
+            "node_count": 12,
+            "extender_id": "7",
+            "carrier_kind": "approval",
+            "carrier_length": 64,
+            "carrier_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_present": true,
+            "client_id_present": true,
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "prompt"
+            ]
+          },
+          "node_classes": [
+            "CLIPLoader",
+            "LoadLoraModel",
+            "UNETLoader",
+            "VAELoader"
+          ],
+          "provider_calls": [],
+          "provider_call_count": 0
+        }
+      ],
+      "cache": {
+        "cache_root": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI_MiniMax_H3_Extender\\cache",
+        "before": [],
+        "boundary": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "prompt_enhancement/7.json"
+        ],
+        "prompt_only_leg_new_files": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "prompt_enhancement/7.json"
+        ],
+        "new_files_after_prompt_only_boundary": [
+          "chain_extender_7_ref2va_independent.audio.h3cache",
+          "chain_extender_7_ref2va_independent.h3cache",
+          "chain_extender_7_ref2va_independent.json"
+        ],
+        "after": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "chain_extender_7_ref2va_independent.audio.h3cache",
+          "chain_extender_7_ref2va_independent.h3cache",
+          "chain_extender_7_ref2va_independent.json",
+          "prompt_enhancement/7.json"
+        ]
+      },
+      "checks": [
+        {
+          "id": "C1",
+          "check": "one real Prepare click produced exactly one POST /prompt whose partial_execution_targets is the sole sink; the saved graph and the posted workflow carry no carrier and no sink",
+          "pass": true,
+          "detail": {
+            "post_count_up_to_prepare": 1,
+            "post_count_total": 2,
+            "partial_execution_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "targets_are_the_single_sink": true,
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "added_node_ids": [
+              "h3_prompt_only_sink"
+            ],
+            "removed_node_ids": [],
+            "only_added_node_is_the_sink": true,
+            "prompt_node_count": 13,
+            "client_id_present": true,
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ],
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_value_length": 0,
+            "saved_graph_has_sink": false,
+            "saved_graph_carrier_value_length": 0,
+            "live_carrier_widget_value_length_after": 0,
+            "host_receipt_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "host_receipt_sink_present": true,
+            "host_receipt_carrier_length": 62,
+            "host_receipt_workflow_has_sink": false,
+            "host_receipt_workflow_carrier_present": false,
+            "browser_and_host_counts_agree": true,
+            "prompt_id_present": true,
+            "http_status": 200
+          }
+        },
+        {
+          "id": "C2",
+          "check": "exactly one fake provider call; the returned text appears in the clip's review block uncut and the authored prompt box is unchanged",
+          "pass": true,
+          "detail": {
+            "provider_calls_in_prompt_only_leg": 1,
+            "provider_calls_total": 1,
+            "provider_call_clip_ids": [
+              [
+                "clip_1"
+              ]
+            ],
+            "provider_call_url": "https://router.requesty.ai/v1/chat/completions",
+            "provider_call_authorization_header_present": true,
+            "review_block_present": true,
+            "review_text_length": 760,
+            "returned_text_length": 760,
+            "review_text_equals_returned_text": true,
+            "review_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+            "returned_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+            "review_label_state": "proposed",
+            "authored_prompt_box_matches_input": true,
+            "authored_prompt_box_length": 76,
+            "authored_input_length": 76,
+            "proposal_entry_prompt_lengths": [
+              760
+            ],
+            "proposal_identity_present": true,
+            "authoring_ok": true,
+            "authoring_matches_input": true
+          }
+        },
+        {
+          "id": "C3",
+          "check": "the prompt-only pass executes none of the hostile render-only stand-ins and writes no rendered cache; the linked video/pack sources do execute",
+          "pass": true,
+          "detail": {
+            "prompt_only_leg_executed_classes": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "hostile_render_only_executed": [],
+            "hostile_render_only_set": [
+              "UNETLoader",
+              "LoadLoraModel",
+              "CLIPLoader",
+              "VAELoader",
+              "VHS_VideoCombine"
+            ],
+            "linked_prompt_sources_executed": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "linked_prompt_source_set": [
+              "PE_SyntheticRefVideo",
+              "PE_SyntheticRefPack"
+            ],
+            "prompt_dependency_sources_executed": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "cache_root": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI_MiniMax_H3_Extender\\cache",
+            "cache_files_before_leg": [],
+            "cache_files_at_prompt_only_boundary": [
+              "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+              "prompt_enhancement/7.json"
+            ],
+            "prompt_only_leg_new_files": [
+              "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+              "prompt_enhancement/7.json"
+            ],
+            "rendered_cache_files_written": [],
+            "new_files_after_prompt_only_boundary": [
+              "chain_extender_7_ref2va_independent.audio.h3cache",
+              "chain_extender_7_ref2va_independent.h3cache",
+              "chain_extender_7_ref2va_independent.json"
+            ],
+            "standin_overrides_installed": [
+              {
+                "class_type": "UNETLoader",
+                "hook": "V1 load_unet() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "LoadLoraModel",
+                "hook": "V3 execute() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "<comfy-host>\\comfy_extras\\nodes_lora_stack"
+              },
+              {
+                "class_type": "CLIPLoader",
+                "hook": "V1 load_clip() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "VAELoader",
+                "hook": "V1 load_vae() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "VHS_VideoCombine",
+                "hook": "V1 combine_video() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI-VideoHelperSuite.videohelpersuite.nodes"
+              }
+            ]
+          }
+        },
+        {
+          "id": "C4",
+          "check": "a second click while the first pass is in flight produces zero additional POSTs; in Automatic mode the click is not offered",
+          "pass": true,
+          "detail": {
+            "posts_after_first_click": 1,
+            "second_click": {
+              "present": true,
+              "disabled_when_clicked": false,
+              "delivered": true
+            },
+            "third_click": {
+              "present": true,
+              "disabled_when_clicked": true,
+              "delivered": true
+            },
+            "post_count_total": 2,
+            "prepare_post_count": 1,
+            "automatic": {
+              "mode_select_value": "automatic",
+              "enhancement_mode": "automatic",
+              "prepare": {
+                "present": true,
+                "disabled": true,
+                "clicked_programmatically": true,
+                "dispatch_accepted": false
+              },
+              "prepare_title": "Switch Mode to Review first to prepare prompts",
+              "prepare_text": "Prepare prompts",
+              "status_text_before": "Queue to prepare prompts",
+              "status_text_after": "Queue to prepare prompts",
+              "enhancement_message_after": "",
+              "approve_disabled": true,
+              "regenerate_all_disabled": true,
+              "posts_observed_during_automatic": 0
+            },
+            "automatic_prepare_disabled": true,
+            "automatic_prepare_title": "Switch Mode to Review first to prepare prompts",
+            "automatic_posts_observed": 0,
+            "automatic_status_after": "Queue to prepare prompts",
+            "automatic_message_after": "",
+            "mode_switch": {
+              "from": "automatic",
+              "to": "review_first",
+              "enhancement_mode_widget": "review_first",
+              "prepare_disabled_after": false,
+              "approve_disabled_after": true,
+              "posts_observed_during_switch": 0
+            },
+            "double_click_zero_extra_posts": true,
+            "automatic_click_not_offered": true
+          }
+        },
+        {
+          "id": "C5",
+          "check": "Approve after Prepare produces exactly one render submission that carries the approval and makes zero further provider calls",
+          "pass": true,
+          "detail": {
+            "approve_offered": true,
+            "posts_delta": 1,
+            "submission_is_a_render_submission": true,
+            "carried_approval_kind": null,
+            "carried_approval_length": 64,
+            "carried_approval_equals_live_proposal_identity": true,
+            "carried_approval_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+            "proposal_identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+            "provider_calls_in_render_leg": 0,
+            "provider_calls_total": 1,
+            "host_receipt_render_carrier_kind": "approval",
+            "host_receipt_render_sink_present": false,
+            "host_receipt_render_carrier_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+            "carrier_widget_cleared_after_submission": true,
+            "review_unchanged_after_submission": true,
+            "status_before": "Prompts ready — review, then Approve and generate",
+            "status_after": "Prompt enhancement stopped: 'dict' object has no attribute 'encode'",
+            "render_leg_executed_classes": [
+              "CLIPLoader",
+              "LoadLoraModel",
+              "UNETLoader",
+              "VAELoader"
+            ],
+            "region_status_after_prompt_only": "ready",
+            "region_in_flight_after_prompt_only": 0,
+            "region_entry_count_after_prompt_only": 1,
+            "terminal_frame_overwritten_by_submission_tail": false,
+            "host_history": [
+              {
+                "seq": 1,
+                "prompt_id_sha256": "cd69040205efc224e3c8dcbac511fc3236dd71cf2b892fc6a740c3a05545a11e",
+                "fetched": true,
+                "status_str": "success",
+                "completed": true,
+                "message_count": 3,
+                "message_kinds": [
+                  "execution_cached",
+                  "execution_start",
+                  "execution_success"
+                ]
+              },
+              {
+                "seq": 2,
+                "prompt_id_sha256": "dcc48371d833f64a9132470bd2341db23ddd78b92f61b037ad4cbc97489c3cab",
+                "fetched": true,
+                "status_str": "error",
+                "completed": false,
+                "message_count": 3,
+                "message_kinds": [
+                  "execution_cached",
+                  "execution_error",
+                  "execution_start"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "C6",
+          "check": "O1: with the picker linked, the model indicator shows a linked state and never the guidance sentence",
+          "pass": true,
+          "detail": {
+            "indicator_state": "linked",
+            "indicator_text": "Linked · example-enhancement-model",
+            "indicator_title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model",
+            "indicator_state_after_actions": "linked",
+            "indicator_text_after_actions": "Linked · example-enhancement-model",
+            "guidance_sentence": "Link the LLMModelPicker model output to enhancement_model",
+            "shows_guidance_sentence": false,
+            "picker_model_widget": "",
+            "enhancement_model_input_linked": true
+          }
+        }
+      ],
+      "observations": [
+        {
+          "id": "O1",
+          "observation": "linked model indicator text, before and after the actions",
+          "pass": true,
+          "detail": {
+            "state": "linked",
+            "text": "Linked · example-enhancement-model",
+            "text_after_actions": "Linked · example-enhancement-model"
+          }
+        },
+        {
+          "id": "O2",
+          "observation": "frontend page/console errors and the resolved UI state",
+          "pass": true,
+          "detail": {
+            "page_errors": [],
+            "console_error_count": 6,
+            "console_error_samples": [
+              "Failed to load resource: the server responded with a status of 404 (Not Found)",
+              "Failed to load resource: the server responded with a status of 404 (Not Found)",
+              "Failed to load resource: the server responded with a status of 404 (Not Found)"
+            ],
+            "status_text_after_prepare": "Prompts ready — review, then Approve and generate",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime_after_prepare": {
+              "status": "ready",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "Prompt enhancement ready: 1 prompt(s). Review and approve to generate.",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            }
+          }
+        },
+        {
+          "id": "O3",
+          "observation": "synthetic-reference augmentation of the shipped graph",
+          "pass": true,
+          "detail": {
+            "added": [
+              "PE_SyntheticRefVideo",
+              "PE_SyntheticRefPack"
+            ],
+            "errors": [],
+            "input_indices": {
+              "ref_video_1": 33,
+              "ref_pack": 34
+            },
+            "tag": 1
+          }
+        },
+        {
+          "id": "O4",
+          "observation": "the shipped graph's authored enhancement mode survives the load (a precondition every Manual leg below has to restore through the graph's own Mode control)",
+          "pass": false,
+          "detail": {
+            "authored_mode": "review_first",
+            "resolved_mode_on_load": "off",
+            "mode_loss_on_load": true,
+            "prepare_disabled_on_load": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "mode_selections": [
+              {
+                "requested": "automatic",
+                "select_before": "off",
+                "select_after": "automatic",
+                "widget_after": "automatic",
+                "prepare_disabled_before": true,
+                "prepare_disabled_after": true,
+                "approve_disabled_after": true,
+                "posts_observed": 0
+              },
+              {
+                "requested": "review_first",
+                "select_before": "automatic",
+                "select_after": "review_first",
+                "widget_after": "review_first",
+                "prepare_disabled_before": true,
+                "prepare_disabled_after": false,
+                "approve_disabled_after": true,
+                "posts_observed": 0
+              }
+            ]
+          }
+        }
+      ],
+      "raw": {
+        "label": "review_first",
+        "browser_version": "158.0.8127.88",
+        "system": {
+          "comfyui_version": "0.46.3",
+          "required_frontend_version": "1.59.6",
+          "frontend_installed": "1.59.6",
+          "python_version": "3.13.14 (tags/v3.13.14:fd17997, Jun 10 2026, 13:03:48) [MSC v.1944 64 bit (AMD64)]"
+        },
+        "page_errors": [],
+        "console_errors": [
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        ],
+        "steps": [
+          {
+            "name": "loaded",
+            "detail": {
+              "clips": 1,
+              "mode": "off"
+            }
+          },
+          {
+            "name": "baseline",
+            "detail": {
+              "api_node_count": 12
+            }
+          },
+          {
+            "name": "automatic_probe",
+            "detail": {
+              "mode_select_value": "automatic",
+              "enhancement_mode": "automatic",
+              "prepare": {
+                "present": true,
+                "disabled": true,
+                "clicked_programmatically": true,
+                "dispatch_accepted": false
+              },
+              "prepare_title": "Switch Mode to Review first to prepare prompts",
+              "prepare_text": "Prepare prompts",
+              "status_text_before": "Queue to prepare prompts",
+              "status_text_after": "Queue to prepare prompts",
+              "enhancement_message_after": "",
+              "approve_disabled": true,
+              "regenerate_all_disabled": true,
+              "posts_observed_during_automatic": 0
+            }
+          },
+          {
+            "name": "mode_switch",
+            "detail": {
+              "from": "automatic",
+              "to": "review_first",
+              "enhancement_mode_widget": "review_first",
+              "prepare_disabled_after": false,
+              "approve_disabled_after": true,
+              "posts_observed_during_switch": 0
+            }
+          },
+          {
+            "name": "click",
+            "detail": {
+              "posts_after_first_click": 1,
+              "second_click": {
+                "present": true,
+                "disabled_when_clicked": false,
+                "delivered": true
+              },
+              "third_click": {
+                "present": true,
+                "disabled_when_clicked": true,
+                "delivered": true
+              }
+            }
+          },
+          {
+            "name": "approve",
+            "detail": {
+              "approve_offered": true,
+              "approve_disabled_before": false,
+              "posts_before": 1,
+              "posts_after": 2,
+              "posts_delta": 1,
+              "status_before": "Prompts ready — review, then Approve and generate",
+              "status_after": "Prompt enhancement stopped: 'dict' object has no attribute 'encode'",
+              "carrier_widget_value_length_after": 0,
+              "review_unchanged_after_submission": true,
+              "review_text_length_after": 760
+            }
+          }
+        ],
+        "phase": {
+          "initial": {
+            "phase": "initial",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 0
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 0,
+            "carrier_widget_value_length": 0
+          },
+          "authored": {
+            "phase": "authored",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "baseline": {
+            "phase": "baseline",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "pre_click": {
+            "phase": "pre_click",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": false,
+              "title": "Request a fresh full proposal for the whole timeline",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Prepare and review a current proposal before approving",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "A complete current proposal is required before regenerating",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "after_prepare": {
+            "phase": "after_prepare",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": false,
+              "title": "Request a fresh full proposal for the whole timeline",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": false,
+              "title": "Submit this proposal exactly once and render it",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": false,
+              "title": "Request a fresh proposal for every clip from the current one",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 760,
+                "text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+                "label_state": "proposed",
+                "label_text": "Proposed"
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Prompts ready — review, then Approve and generate",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "ready",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "Prompt enhancement ready: 1 prompt(s). Review and approve to generate.",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "final": {
+            "phase": "final",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": false,
+              "title": "Request a fresh full proposal for the whole timeline",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Prepare and review a current proposal before approving",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "A complete current proposal is required before regenerating",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 760,
+                "text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+                "label_state": "proposed",
+                "label_text": "Proposed"
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Prompt enhancement stopped: 'dict' object has no attribute 'encode'",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "error",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "Prompt enhancement stopped: 'dict' object has no attribute 'encode'",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          }
+        },
+        "authored_inputs": {
+          "clip_id": "clip_1",
+          "clip_prompt": {
+            "ok": true,
+            "value_length": 76,
+            "matches": true
+          },
+          "brief": {
+            "ok": true,
+            "value_length": 62,
+            "matches": true
+          },
+          "clip_prompt_box_matches_input": true,
+          "brief_widget_matches_input": true
+        },
+        "augment": {
+          "added": [
+            "PE_SyntheticRefVideo",
+            "PE_SyntheticRefPack"
+          ],
+          "errors": [],
+          "input_indices": {
+            "ref_video_1": 33,
+            "ref_pack": 34
+          },
+          "tag": 1
+        },
+        "automatic": {
+          "mode_select_value": "automatic",
+          "enhancement_mode": "automatic",
+          "prepare": {
+            "present": true,
+            "disabled": true,
+            "clicked_programmatically": true,
+            "dispatch_accepted": false
+          },
+          "prepare_title": "Switch Mode to Review first to prepare prompts",
+          "prepare_text": "Prepare prompts",
+          "status_text_before": "Queue to prepare prompts",
+          "status_text_after": "Queue to prepare prompts",
+          "enhancement_message_after": "",
+          "approve_disabled": true,
+          "regenerate_all_disabled": true,
+          "posts_observed_during_automatic": 0
+        },
+        "mode_switch": {
+          "from": "automatic",
+          "to": "review_first",
+          "enhancement_mode_widget": "review_first",
+          "prepare_disabled_after": false,
+          "approve_disabled_after": true,
+          "posts_observed_during_switch": 0
+        },
+        "mode_steps": [
+          {
+            "requested": "automatic",
+            "select_before": "off",
+            "select_after": "automatic",
+            "widget_after": "automatic",
+            "prepare_disabled_before": true,
+            "prepare_disabled_after": true,
+            "approve_disabled_after": true,
+            "posts_observed": 0
+          },
+          {
+            "requested": "review_first",
+            "select_before": "automatic",
+            "select_after": "review_first",
+            "widget_after": "review_first",
+            "prepare_disabled_before": true,
+            "prepare_disabled_after": false,
+            "approve_disabled_after": true,
+            "posts_observed": 0
+          }
+        ],
+        "dialogs": [
+          {
+            "open_overlays": 1,
+            "button_labels": [
+              "Popular",
+              "",
+              "All",
+              "Node graph",
+              "App",
+              "Model Filter",
+              "Tasks",
+              "Runs on",
+              "Popular",
+              "Filters",
+              "Model Filter",
+              "Tasks",
+              "Runs on",
+              "Popular",
+              "",
+              "",
+              "",
+              "",
+              "Partner API",
+              "",
+              "Partner API",
+              "",
+              "Partner API",
+              "+1",
+              "",
+              "Partner API",
+              "",
+              "",
+              "+1",
+              "",
+              "Partner API",
+              "",
+              "Partner API",
+              "+1",
+              "",
+              "Partner API"
+            ],
+            "text_length": 1658,
+            "label": "after-load",
+            "open_overlays_after_escape": 0
+          }
+        ],
+        "authored_mode": "review_first",
+        "resolved_mode_on_load": "off",
+        "mode_loss_on_load": true,
+        "baseline_api_ids": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "12",
+          "13"
+        ],
+        "saved_graph": {
+          "has_sink": false,
+          "carrier_value_length": 0,
+          "node_count": 13
+        },
+        "approve": {
+          "approve_offered": true,
+          "approve_disabled_before": false,
+          "posts_before": 1,
+          "posts_after": 2,
+          "posts_delta": 1,
+          "status_before": "Prompts ready — review, then Approve and generate",
+          "status_after": "Prompt enhancement stopped: 'dict' object has no attribute 'encode'",
+          "carrier_widget_value_length_after": 0,
+          "review_unchanged_after_submission": true,
+          "review_text_length_after": 760
+        },
+        "review": {
+          "clip_id": "clip_1",
+          "seen": true,
+          "length": 760,
+          "matches_returned_text": true,
+          "sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+          "label_state": "proposed",
+          "authored_prompt_box_matches_input": true,
+          "authored_prompt_box_length": 76
+        },
+        "responses": [
+          {
+            "seq": 1,
+            "status": 200,
+            "prompt_id_present": true,
+            "prompt_id_sha256": "cd69040205efc224e3c8dcbac511fc3236dd71cf2b892fc6a740c3a05545a11e",
+            "node_error_count": 0,
+            "error_type": null,
+            "error_message": null
+          },
+          {
+            "seq": 2,
+            "status": 200,
+            "prompt_id_present": true,
+            "prompt_id_sha256": "dcc48371d833f64a9132470bd2341db23ddd78b92f61b037ad4cbc97489c3cab",
+            "node_error_count": 0,
+            "error_type": null,
+            "error_message": null
+          }
+        ],
+        "history": [
+          {
+            "seq": 1,
+            "prompt_id_sha256": "cd69040205efc224e3c8dcbac511fc3236dd71cf2b892fc6a740c3a05545a11e",
+            "fetched": true,
+            "status_str": "success",
+            "completed": true,
+            "message_count": 3,
+            "message_kinds": [
+              "execution_cached",
+              "execution_start",
+              "execution_success"
+            ]
+          },
+          {
+            "seq": 2,
+            "prompt_id_sha256": "dcc48371d833f64a9132470bd2341db23ddd78b92f61b037ad4cbc97489c3cab",
+            "fetched": true,
+            "status_str": "error",
+            "completed": false,
+            "message_count": 3,
+            "message_kinds": [
+              "execution_cached",
+              "execution_error",
+              "execution_start"
+            ]
+          }
+        ],
+        "post_summaries": [
+          {
+            "seq": 1,
+            "path": "/api/prompt",
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ],
+            "partial_execution_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "client_id_present": true,
+            "prompt_node_count": 13,
+            "prompt_node_ids": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10",
+              "12",
+              "13",
+              "h3_prompt_only_sink"
+            ],
+            "prompt_sha256": "a1e658ddbcacb97a2ef21b593751bd532c01a826ff70dd4d589c5e3a58bee736",
+            "loader_input_keys": {
+              "1": [
+                "unet_name",
+                "weight_dtype"
+              ],
+              "2": [
+                "loras.0.enabled",
+                "loras.0.lora_name",
+                "loras.0.strength",
+                "model"
+              ],
+              "3": [
+                "clip_name",
+                "device",
+                "type"
+              ],
+              "4": [
+                "vae_name"
+              ],
+              "5": [
+                "vae_name"
+              ],
+              "6": [
+                "base_url",
+                "model",
+                "vision_only"
+              ]
+            },
+            "added_node_ids": [
+              "h3_prompt_only_sink"
+            ],
+            "removed_node_ids": [],
+            "only_added_is_the_sink": true,
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "approval": {
+              "present": true,
+              "length": 62,
+              "sha256": "0d80197c8dfd156eb90422acba713ab707dc2192fee4ae54b0f569eaea0a411c",
+              "equals_live_proposal_identity": false,
+              "kind": "prepare"
+            },
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_value_length": 0
+          },
+          {
+            "seq": 2,
+            "path": "/api/prompt",
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "prompt"
+            ],
+            "partial_execution_targets": null,
+            "client_id_present": true,
+            "prompt_node_count": 12,
+            "prompt_node_ids": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10",
+              "12",
+              "13"
+            ],
+            "prompt_sha256": "42b11763213271ccf108b8cce69f33c2b5f3c6a9844553f6bc57243d1ca70b17",
+            "loader_input_keys": {
+              "1": [
+                "unet_name",
+                "weight_dtype"
+              ],
+              "2": [
+                "loras.0.enabled",
+                "loras.0.lora_name",
+                "loras.0.strength",
+                "model"
+              ],
+              "3": [
+                "clip_name",
+                "device",
+                "type"
+              ],
+              "4": [
+                "vae_name"
+              ],
+              "5": [
+                "vae_name"
+              ],
+              "6": [
+                "base_url",
+                "model",
+                "vision_only"
+              ]
+            },
+            "added_node_ids": [],
+            "removed_node_ids": [],
+            "only_added_is_the_sink": false,
+            "sink_present": false,
+            "sink_class": null,
+            "approval": {
+              "present": true,
+              "length": 64,
+              "sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "equals_live_proposal_identity": true,
+              "kind": null
+            },
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_value_length": 64
+          }
+        ],
+        "proposal_identity_present": true,
+        "proposal_identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+        "raw_bodies_dropped": true,
+        "provider_calls_all": [
+          {
+            "call": 1,
+            "t": 1795904674.913326,
+            "url": "https://router.requesty.ai/v1/chat/completions",
+            "url_contains_fake_credential": false,
+            "authorization_header_present": true,
+            "request_body_sha256": "40bdc82d39f1a3299bed63cfcaccc37ae3157ca6b7ee2deb4458235830d0d5b0",
+            "request_body_bytes": 1725,
+            "request_part_count": 3,
+            "clip_ids_answered": [
+              "clip_1"
+            ],
+            "timeout": 120.0,
+            "response_status": 200,
+            "response_body_bytes": 888
+          }
+        ]
+      }
+    },
+    {
+      "label": "automatic",
+      "file": "H3 PE test 2 - automatic.json",
+      "sha256": "586942498ac5f14c956f4737c10c952f4f5af59927ce01f293a8ef673c7ab21f",
+      "clip_id": "clip_1",
+      "returned_text_length": 760,
+      "returned_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+      "legs": [
+        {
+          "index": 0,
+          "envelope": {
+            "kind": "envelope",
+            "targets": [
+              "h3_prompt_only_sink"
+            ],
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "node_ids": [
+              "1",
+              "10",
+              "12",
+              "13",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "h3_prompt_only_sink"
+            ],
+            "node_count": 13,
+            "extender_id": "7",
+            "carrier_kind": "prepare",
+            "carrier_length": 62,
+            "carrier_sha256": "efcb130d03fbf7c7b83786449b993e3d18e46f370ebfe6cb248d3848f75c91e4",
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_present": false,
+            "client_id_present": true,
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ]
+          },
+          "node_classes": [
+            "PE_SyntheticRefPack",
+            "PE_SyntheticRefVideo"
+          ],
+          "provider_calls": [
+            {
+              "call": 2,
+              "t": 1795904688.3052108,
+              "url": "https://router.requesty.ai/v1/chat/completions",
+              "url_contains_fake_credential": false,
+              "authorization_header_present": true,
+              "request_body_sha256": "40bdc82d39f1a3299bed63cfcaccc37ae3157ca6b7ee2deb4458235830d0d5b0",
+              "request_body_bytes": 1725,
+              "request_part_count": 3,
+              "clip_ids_answered": [
+                "clip_1"
+              ],
+              "timeout": 120.0,
+              "response_status": 200,
+              "response_body_bytes": 888
+            }
+          ],
+          "provider_call_count": 1
+        }
+      ],
+      "cache": {
+        "cache_root": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI_MiniMax_H3_Extender\\cache",
+        "before": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "chain_extender_7_ref2va_independent.audio.h3cache",
+          "chain_extender_7_ref2va_independent.h3cache",
+          "chain_extender_7_ref2va_independent.json"
+        ],
+        "boundary": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "chain_extender_7_ref2va_independent.audio.h3cache",
+          "chain_extender_7_ref2va_independent.h3cache",
+          "chain_extender_7_ref2va_independent.json",
+          "prompt_enhancement/7.json"
+        ],
+        "prompt_only_leg_new_files": [
+          "prompt_enhancement/7.json"
+        ],
+        "new_files_after_prompt_only_boundary": [],
+        "after": [
+          "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+          "chain_extender_7_ref2va_independent.audio.h3cache",
+          "chain_extender_7_ref2va_independent.h3cache",
+          "chain_extender_7_ref2va_independent.json",
+          "prompt_enhancement/7.json"
+        ]
+      },
+      "checks": [
+        {
+          "id": "C1",
+          "check": "one real Prepare click produced exactly one POST /prompt whose partial_execution_targets is the sole sink; the saved graph and the posted workflow carry no carrier and no sink",
+          "pass": true,
+          "detail": {
+            "post_count_up_to_prepare": 1,
+            "post_count_total": 1,
+            "partial_execution_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "targets_are_the_single_sink": true,
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "added_node_ids": [
+              "h3_prompt_only_sink"
+            ],
+            "removed_node_ids": [],
+            "only_added_node_is_the_sink": true,
+            "prompt_node_count": 13,
+            "client_id_present": true,
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ],
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_value_length": 0,
+            "saved_graph_has_sink": false,
+            "saved_graph_carrier_value_length": 0,
+            "live_carrier_widget_value_length_after": 0,
+            "host_receipt_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "host_receipt_sink_present": true,
+            "host_receipt_carrier_length": 62,
+            "host_receipt_workflow_has_sink": false,
+            "host_receipt_workflow_carrier_present": false,
+            "browser_and_host_counts_agree": true,
+            "prompt_id_present": true,
+            "http_status": 200
+          }
+        },
+        {
+          "id": "C2",
+          "check": "exactly one fake provider call; the returned text appears in the clip's review block uncut and the authored prompt box is unchanged",
+          "pass": true,
+          "detail": {
+            "provider_calls_in_prompt_only_leg": 1,
+            "provider_calls_total": 1,
+            "provider_call_clip_ids": [
+              [
+                "clip_1"
+              ]
+            ],
+            "provider_call_url": "https://router.requesty.ai/v1/chat/completions",
+            "provider_call_authorization_header_present": true,
+            "review_block_present": true,
+            "review_text_length": 760,
+            "returned_text_length": 760,
+            "review_text_equals_returned_text": true,
+            "review_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+            "returned_text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+            "review_label_state": "proposed",
+            "authored_prompt_box_matches_input": true,
+            "authored_prompt_box_length": 76,
+            "authored_input_length": 76,
+            "proposal_entry_prompt_lengths": [
+              760
+            ],
+            "proposal_identity_present": true,
+            "authoring_ok": true,
+            "authoring_matches_input": true
+          }
+        },
+        {
+          "id": "C3",
+          "check": "the prompt-only pass executes none of the hostile render-only stand-ins and writes no rendered cache; the linked video/pack sources do execute",
+          "pass": true,
+          "detail": {
+            "prompt_only_leg_executed_classes": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "hostile_render_only_executed": [],
+            "hostile_render_only_set": [
+              "UNETLoader",
+              "LoadLoraModel",
+              "CLIPLoader",
+              "VAELoader",
+              "VHS_VideoCombine"
+            ],
+            "linked_prompt_sources_executed": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "linked_prompt_source_set": [
+              "PE_SyntheticRefVideo",
+              "PE_SyntheticRefPack"
+            ],
+            "prompt_dependency_sources_executed": [
+              "PE_SyntheticRefPack",
+              "PE_SyntheticRefVideo"
+            ],
+            "cache_root": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI_MiniMax_H3_Extender\\cache",
+            "cache_files_before_leg": [
+              "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+              "chain_extender_7_ref2va_independent.audio.h3cache",
+              "chain_extender_7_ref2va_independent.h3cache",
+              "chain_extender_7_ref2va_independent.json"
+            ],
+            "cache_files_at_prompt_only_boundary": [
+              "_refs/656e6d5713e7008230b9d2047232da3abb6306b4941b6020e68328fdfb691b37.png",
+              "chain_extender_7_ref2va_independent.audio.h3cache",
+              "chain_extender_7_ref2va_independent.h3cache",
+              "chain_extender_7_ref2va_independent.json",
+              "prompt_enhancement/7.json"
+            ],
+            "prompt_only_leg_new_files": [
+              "prompt_enhancement/7.json"
+            ],
+            "rendered_cache_files_written": [],
+            "new_files_after_prompt_only_boundary": [],
+            "standin_overrides_installed": [
+              {
+                "class_type": "UNETLoader",
+                "hook": "V1 load_unet() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "LoadLoraModel",
+                "hook": "V3 execute() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "<comfy-host>\\comfy_extras\\nodes_lora_stack"
+              },
+              {
+                "class_type": "CLIPLoader",
+                "hook": "V1 load_clip() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "VAELoader",
+                "hook": "V1 load_vae() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "nodes"
+              },
+              {
+                "class_type": "VHS_VideoCombine",
+                "hook": "V1 combine_video() replaced in place",
+                "replaced_real_class": true,
+                "real_module": "<comfy-install>\\agent-server\\ca02-acceptance\\host-base\\custom_nodes\\ComfyUI-VideoHelperSuite.videohelpersuite.nodes"
+              }
+            ]
+          }
+        },
+        {
+          "id": "C4",
+          "check": "a second click while the first pass is in flight produces zero additional POSTs; in Automatic mode the click is not offered",
+          "pass": true,
+          "detail": {
+            "posts_after_first_click": 1,
+            "second_click": {
+              "present": true,
+              "disabled_when_clicked": false,
+              "delivered": true
+            },
+            "third_click": {
+              "present": true,
+              "disabled_when_clicked": true,
+              "delivered": true
+            },
+            "post_count_total": 1,
+            "prepare_post_count": 1,
+            "automatic": {
+              "mode_select_value": "automatic",
+              "enhancement_mode": "automatic",
+              "prepare": {
+                "present": true,
+                "disabled": true,
+                "clicked_programmatically": true,
+                "dispatch_accepted": false
+              },
+              "prepare_title": "Switch Mode to Review first to prepare prompts",
+              "prepare_text": "Prepare prompts",
+              "status_text_before": "Queue to prepare prompts",
+              "status_text_after": "Queue to prepare prompts",
+              "enhancement_message_after": "",
+              "approve_disabled": true,
+              "regenerate_all_disabled": true,
+              "posts_observed_during_automatic": 0
+            },
+            "automatic_prepare_disabled": true,
+            "automatic_prepare_title": "Switch Mode to Review first to prepare prompts",
+            "automatic_posts_observed": 0,
+            "automatic_status_after": "Queue to prepare prompts",
+            "automatic_message_after": "",
+            "mode_switch": {
+              "from": "automatic",
+              "to": "review_first",
+              "enhancement_mode_widget": "review_first",
+              "prepare_disabled_after": false,
+              "approve_disabled_after": true,
+              "posts_observed_during_switch": 0
+            },
+            "double_click_zero_extra_posts": true,
+            "automatic_click_not_offered": true
+          }
+        },
+        {
+          "id": "C5",
+          "check": "Approve after Prepare produces exactly one render submission that carries the approval and makes zero further provider calls",
+          "pass": false,
+          "detail": {
+            "approve_offered": false,
+            "posts_delta": 0,
+            "submission_is_a_render_submission": false,
+            "carried_approval_kind": null,
+            "carried_approval_length": null,
+            "carried_approval_equals_live_proposal_identity": null,
+            "carried_approval_sha256": null,
+            "proposal_identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+            "provider_calls_in_render_leg": 0,
+            "provider_calls_total": 1,
+            "host_receipt_render_carrier_kind": null,
+            "host_receipt_render_sink_present": null,
+            "host_receipt_render_carrier_sha256": null,
+            "carrier_widget_cleared_after_submission": true,
+            "review_unchanged_after_submission": true,
+            "status_before": "Preparing prompts…",
+            "status_after": "Preparing prompts…",
+            "render_leg_executed_classes": null,
+            "region_status_after_prompt_only": "preparing",
+            "region_in_flight_after_prompt_only": 1,
+            "region_entry_count_after_prompt_only": 1,
+            "terminal_frame_overwritten_by_submission_tail": true,
+            "host_history": [
+              {
+                "seq": 1,
+                "prompt_id_sha256": "d41913de15b905ebf5f4e936d75e500965b8284e3c5c309c17a4c54ccfd14a0e",
+                "fetched": true,
+                "status_str": "success",
+                "completed": true,
+                "message_count": 3,
+                "message_kinds": [
+                  "execution_cached",
+                  "execution_start",
+                  "execution_success"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "C6",
+          "check": "O1: with the picker linked, the model indicator shows a linked state and never the guidance sentence",
+          "pass": true,
+          "detail": {
+            "indicator_state": "linked",
+            "indicator_text": "Linked · example-enhancement-model",
+            "indicator_title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model",
+            "indicator_state_after_actions": "linked",
+            "indicator_text_after_actions": "Linked · example-enhancement-model",
+            "guidance_sentence": "Link the LLMModelPicker model output to enhancement_model",
+            "shows_guidance_sentence": false,
+            "picker_model_widget": "",
+            "enhancement_model_input_linked": true
+          }
+        }
+      ],
+      "observations": [
+        {
+          "id": "O1",
+          "observation": "linked model indicator text, before and after the actions",
+          "pass": true,
+          "detail": {
+            "state": "linked",
+            "text": "Linked · example-enhancement-model",
+            "text_after_actions": "Linked · example-enhancement-model"
+          }
+        },
+        {
+          "id": "O2",
+          "observation": "frontend page/console errors and the resolved UI state",
+          "pass": true,
+          "detail": {
+            "page_errors": [],
+            "console_error_count": 6,
+            "console_error_samples": [
+              "Failed to load resource: the server responded with a status of 404 (Not Found)",
+              "Failed to load resource: the server responded with a status of 404 (Not Found)",
+              "Failed to load resource: the server responded with a status of 404 (Not Found)"
+            ],
+            "status_text_after_prepare": "Preparing prompts…",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime_after_prepare": {
+              "status": "preparing",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "",
+              "in_flight": 1,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            }
+          }
+        },
+        {
+          "id": "O3",
+          "observation": "synthetic-reference augmentation of the shipped graph",
+          "pass": true,
+          "detail": {
+            "added": [
+              "PE_SyntheticRefVideo",
+              "PE_SyntheticRefPack"
+            ],
+            "errors": [],
+            "input_indices": {
+              "ref_video_1": 33,
+              "ref_pack": 34
+            },
+            "tag": 2
+          }
+        },
+        {
+          "id": "O4",
+          "observation": "the shipped graph's authored enhancement mode survives the load (a precondition every Manual leg below has to restore through the graph's own Mode control)",
+          "pass": false,
+          "detail": {
+            "authored_mode": "automatic",
+            "resolved_mode_on_load": "off",
+            "mode_loss_on_load": true,
+            "prepare_disabled_on_load": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "mode_selections": [
+              {
+                "requested": "automatic",
+                "select_before": "off",
+                "select_after": "automatic",
+                "widget_after": "automatic",
+                "prepare_disabled_before": true,
+                "prepare_disabled_after": true,
+                "approve_disabled_after": true,
+                "posts_observed": 0
+              },
+              {
+                "requested": "review_first",
+                "select_before": "automatic",
+                "select_after": "review_first",
+                "widget_after": "review_first",
+                "prepare_disabled_before": true,
+                "prepare_disabled_after": false,
+                "approve_disabled_after": true,
+                "posts_observed": 0
+              }
+            ]
+          }
+        }
+      ],
+      "raw": {
+        "label": "automatic",
+        "browser_version": "158.0.8127.88",
+        "system": {
+          "comfyui_version": "0.46.3",
+          "required_frontend_version": "1.59.6",
+          "frontend_installed": "1.59.6",
+          "python_version": "3.13.14 (tags/v3.13.14:fd17997, Jun 10 2026, 13:03:48) [MSC v.1944 64 bit (AMD64)]"
+        },
+        "page_errors": [],
+        "console_errors": [
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)",
+          "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        ],
+        "steps": [
+          {
+            "name": "loaded",
+            "detail": {
+              "clips": 1,
+              "mode": "off"
+            }
+          },
+          {
+            "name": "baseline",
+            "detail": {
+              "api_node_count": 12
+            }
+          },
+          {
+            "name": "automatic_probe",
+            "detail": {
+              "mode_select_value": "automatic",
+              "enhancement_mode": "automatic",
+              "prepare": {
+                "present": true,
+                "disabled": true,
+                "clicked_programmatically": true,
+                "dispatch_accepted": false
+              },
+              "prepare_title": "Switch Mode to Review first to prepare prompts",
+              "prepare_text": "Prepare prompts",
+              "status_text_before": "Queue to prepare prompts",
+              "status_text_after": "Queue to prepare prompts",
+              "enhancement_message_after": "",
+              "approve_disabled": true,
+              "regenerate_all_disabled": true,
+              "posts_observed_during_automatic": 0
+            }
+          },
+          {
+            "name": "mode_switch",
+            "detail": {
+              "from": "automatic",
+              "to": "review_first",
+              "enhancement_mode_widget": "review_first",
+              "prepare_disabled_after": false,
+              "approve_disabled_after": true,
+              "posts_observed_during_switch": 0
+            }
+          },
+          {
+            "name": "click",
+            "detail": {
+              "posts_after_first_click": 1,
+              "second_click": {
+                "present": true,
+                "disabled_when_clicked": false,
+                "delivered": true
+              },
+              "third_click": {
+                "present": true,
+                "disabled_when_clicked": true,
+                "delivered": true
+              }
+            }
+          },
+          {
+            "name": "approve",
+            "detail": {
+              "approve_offered": false,
+              "approve_disabled_before": true,
+              "posts_before": 1,
+              "posts_after": 1,
+              "posts_delta": 0,
+              "status_before": "Preparing prompts…",
+              "status_after": "Preparing prompts…",
+              "carrier_widget_value_length_after": 0,
+              "review_unchanged_after_submission": true,
+              "review_text_length_after": 760
+            }
+          }
+        ],
+        "phase": {
+          "initial": {
+            "phase": "initial",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 0
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 0,
+            "carrier_widget_value_length": 0
+          },
+          "authored": {
+            "phase": "authored",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "baseline": {
+            "phase": "baseline",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "off",
+            "enhancement_mode": "off",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to prepare prompts",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch to Review first to review and approve prompts",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "Switch Mode to Review first to regenerate prompts",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "off",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "pre_click": {
+            "phase": "pre_click",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": false,
+              "title": "Request a fresh full proposal for the whole timeline",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Prepare and review a current proposal before approving",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "A complete current proposal is required before regenerating",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 0,
+                "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "label_state": "",
+                "label_text": ""
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Queue to prepare prompts",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "idle",
+              "submission": "",
+              "entry_count": 0,
+              "entry_prompt_lengths": [],
+              "message": "",
+              "in_flight": 0,
+              "reservation": false,
+              "identity_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "identity_present": false
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "after_prepare": {
+            "phase": "after_prepare",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Waiting for the prompt-only pass in flight to finish",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Waiting for the prompt-only pass in flight to finish",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "A complete current proposal is required before regenerating",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 760,
+                "text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+                "label_state": "proposed",
+                "label_text": "Proposed"
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Preparing prompts…",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "preparing",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "",
+              "in_flight": 1,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          },
+          "final": {
+            "phase": "final",
+            "extender_id": "7",
+            "widget_names": [
+              "run_mode",
+              "width",
+              "height",
+              "ref_image_size",
+              "steps",
+              "sampler_name",
+              "scheduler",
+              "denoise",
+              "context_length",
+              "audio_context_length",
+              "clips_json",
+              "resolution_mode",
+              "megapixels",
+              "refs_json",
+              "generation_mode",
+              "motion_context",
+              "refine_enabled",
+              "refine_scale",
+              "refine_steps",
+              "refine_denoise",
+              "enhancement_mode",
+              "scene_brief",
+              "enhancement_system_prompt",
+              "enhancement_model",
+              "enhancement_refresh",
+              "enhancement_approval",
+              "bulk_randomize_seeds",
+              "h3_extender_timeline"
+            ],
+            "mode_select_value": "review_first",
+            "enhancement_mode": "review_first",
+            "generation_mode": "ref2va",
+            "run_mode": "full_batch",
+            "motion_context": false,
+            "model_widget_value": "",
+            "prepare": {
+              "present": true,
+              "disabled": true,
+              "title": "Waiting for the prompt-only pass in flight to finish",
+              "text": "Prepare prompts",
+              "value": "",
+              "height": 26,
+              "width": 141
+            },
+            "approve": {
+              "present": true,
+              "disabled": true,
+              "title": "Waiting for the prompt-only pass in flight to finish",
+              "text": "Approve and generate",
+              "value": "",
+              "height": 26,
+              "width": 183
+            },
+            "regenerate_all": {
+              "present": true,
+              "disabled": true,
+              "title": "A complete current proposal is required before regenerating",
+              "text": "Regenerate all",
+              "value": "",
+              "height": 26,
+              "width": 123
+            },
+            "mode_select": {
+              "present": true,
+              "disabled": false,
+              "title": "Off keeps the original path; Automatic prepares and renders in one Queue; Review first prepares prompts for approval",
+              "text": "OffAutomaticReview first",
+              "value": "review_first",
+              "height": 22,
+              "width": 128
+            },
+            "model_indicator": {
+              "text": "Linked · example-enhancement-model",
+              "state": "linked",
+              "title": "Read-only: the linked LLMModelPicker supplies example-enhancement-model"
+            },
+            "clip_prompts": {
+              "clip_1": {
+                "length": 76
+              }
+            },
+            "reviews": {
+              "clip_1": {
+                "text_length": 760,
+                "text_sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+                "label_state": "proposed",
+                "label_text": "Proposed"
+              }
+            },
+            "clip_ids": [
+              "clip_1"
+            ],
+            "status_text": "Preparing prompts…",
+            "mode_guidance": {
+              "text": "",
+              "display": "none"
+            },
+            "enhancement_runtime": {
+              "status": "preparing",
+              "submission": "",
+              "entry_count": 1,
+              "entry_prompt_lengths": [
+                760
+              ],
+              "message": "",
+              "in_flight": 1,
+              "reservation": false,
+              "identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+              "identity_present": true
+            },
+            "brief_widget_length": 62,
+            "carrier_widget_value_length": 0
+          }
+        },
+        "authored_inputs": {
+          "clip_id": "clip_1",
+          "clip_prompt": {
+            "ok": true,
+            "value_length": 76,
+            "matches": true
+          },
+          "brief": {
+            "ok": true,
+            "value_length": 62,
+            "matches": true
+          },
+          "clip_prompt_box_matches_input": true,
+          "brief_widget_matches_input": true
+        },
+        "augment": {
+          "added": [
+            "PE_SyntheticRefVideo",
+            "PE_SyntheticRefPack"
+          ],
+          "errors": [],
+          "input_indices": {
+            "ref_video_1": 33,
+            "ref_pack": 34
+          },
+          "tag": 2
+        },
+        "automatic": {
+          "mode_select_value": "automatic",
+          "enhancement_mode": "automatic",
+          "prepare": {
+            "present": true,
+            "disabled": true,
+            "clicked_programmatically": true,
+            "dispatch_accepted": false
+          },
+          "prepare_title": "Switch Mode to Review first to prepare prompts",
+          "prepare_text": "Prepare prompts",
+          "status_text_before": "Queue to prepare prompts",
+          "status_text_after": "Queue to prepare prompts",
+          "enhancement_message_after": "",
+          "approve_disabled": true,
+          "regenerate_all_disabled": true,
+          "posts_observed_during_automatic": 0
+        },
+        "mode_switch": {
+          "from": "automatic",
+          "to": "review_first",
+          "enhancement_mode_widget": "review_first",
+          "prepare_disabled_after": false,
+          "approve_disabled_after": true,
+          "posts_observed_during_switch": 0
+        },
+        "mode_steps": [
+          {
+            "requested": "automatic",
+            "select_before": "off",
+            "select_after": "automatic",
+            "widget_after": "automatic",
+            "prepare_disabled_before": true,
+            "prepare_disabled_after": true,
+            "approve_disabled_after": true,
+            "posts_observed": 0
+          },
+          {
+            "requested": "review_first",
+            "select_before": "automatic",
+            "select_after": "review_first",
+            "widget_after": "review_first",
+            "prepare_disabled_before": true,
+            "prepare_disabled_after": false,
+            "approve_disabled_after": true,
+            "posts_observed": 0
+          }
+        ],
+        "dialogs": [],
+        "authored_mode": "automatic",
+        "resolved_mode_on_load": "off",
+        "mode_loss_on_load": true,
+        "baseline_api_ids": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "12",
+          "13"
+        ],
+        "saved_graph": {
+          "has_sink": false,
+          "carrier_value_length": 0,
+          "node_count": 13
+        },
+        "approve": {
+          "approve_offered": false,
+          "approve_disabled_before": true,
+          "posts_before": 1,
+          "posts_after": 1,
+          "posts_delta": 0,
+          "status_before": "Preparing prompts…",
+          "status_after": "Preparing prompts…",
+          "carrier_widget_value_length_after": 0,
+          "review_unchanged_after_submission": true,
+          "review_text_length_after": 760
+        },
+        "review": {
+          "clip_id": "clip_1",
+          "seen": true,
+          "length": 760,
+          "matches_returned_text": true,
+          "sha256": "e5fb4709f12e0135f9397ca2b24e10d7aa94a8a2b361d55e2d089bb00da8dba0",
+          "label_state": "proposed",
+          "authored_prompt_box_matches_input": true,
+          "authored_prompt_box_length": 76
+        },
+        "responses": [
+          {
+            "seq": 1,
+            "status": 200,
+            "prompt_id_present": true,
+            "prompt_id_sha256": "d41913de15b905ebf5f4e936d75e500965b8284e3c5c309c17a4c54ccfd14a0e",
+            "node_error_count": 0,
+            "error_type": null,
+            "error_message": null
+          }
+        ],
+        "history": [
+          {
+            "seq": 1,
+            "prompt_id_sha256": "d41913de15b905ebf5f4e936d75e500965b8284e3c5c309c17a4c54ccfd14a0e",
+            "fetched": true,
+            "status_str": "success",
+            "completed": true,
+            "message_count": 3,
+            "message_kinds": [
+              "execution_cached",
+              "execution_start",
+              "execution_success"
+            ]
+          }
+        ],
+        "post_summaries": [
+          {
+            "seq": 1,
+            "path": "/api/prompt",
+            "payload_keys": [
+              "client_id",
+              "extra_data",
+              "partial_execution_targets",
+              "prompt"
+            ],
+            "partial_execution_targets": [
+              "h3_prompt_only_sink"
+            ],
+            "client_id_present": true,
+            "prompt_node_count": 13,
+            "prompt_node_ids": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10",
+              "12",
+              "13",
+              "h3_prompt_only_sink"
+            ],
+            "prompt_sha256": "f30311602a17401fa50bed4e98193dc31a2bd4000ad701a3ed9924b11afee451",
+            "loader_input_keys": {
+              "1": [
+                "unet_name",
+                "weight_dtype"
+              ],
+              "2": [
+                "loras.0.enabled",
+                "loras.0.lora_name",
+                "loras.0.strength",
+                "model"
+              ],
+              "3": [
+                "clip_name",
+                "device",
+                "type"
+              ],
+              "4": [
+                "vae_name"
+              ],
+              "5": [
+                "vae_name"
+              ],
+              "6": [
+                "base_url",
+                "model",
+                "vision_only"
+              ]
+            },
+            "added_node_ids": [
+              "h3_prompt_only_sink"
+            ],
+            "removed_node_ids": [],
+            "only_added_is_the_sink": true,
+            "sink_present": true,
+            "sink_class": "MiniMaxH3PromptSink",
+            "approval": {
+              "present": true,
+              "length": 62,
+              "sha256": "efcb130d03fbf7c7b83786449b993e3d18e46f370ebfe6cb248d3848f75c91e4",
+              "equals_live_proposal_identity": false,
+              "kind": "prepare"
+            },
+            "workflow_present": true,
+            "workflow_has_sink": false,
+            "workflow_carrier_value_length": 0
+          }
+        ],
+        "proposal_identity_present": true,
+        "proposal_identity_sha256": "728785d8fc41087d79bd544b7b7d0208d4e87390d6c0120d714a04fa6854a595",
+        "raw_bodies_dropped": true,
+        "provider_calls_all": [
+          {
+            "call": 2,
+            "t": 1795904688.3052108,
+            "url": "https://router.requesty.ai/v1/chat/completions",
+            "url_contains_fake_credential": false,
+            "authorization_header_present": true,
+            "request_body_sha256": "40bdc82d39f1a3299bed63cfcaccc37ae3157ca6b7ee2deb4458235830d0d5b0",
+            "request_body_bytes": 1725,
+            "request_part_count": 3,
+            "clip_ids_answered": [
+              "clip_1"
+            ],
+            "timeout": 120.0,
+            "response_status": 200,
+            "response_body_bytes": 888
+          }
+        ]
+      }
+    }
+  ],
+  "cleanup": {
+    "host": {
+      "stopped": true,
+      "port_closed": true,
+      "thread_alive": false
+    },
+    "junctions": {
+      "ComfyUI-VideoHelperSuite": "removed",
+      "comfyui-nibiru-pack": "removed"
+    },
+    "scratch_deleted": true,
+    "scratch_root_exists": false,
+    "port": 8192,
+    "port_closed": true
+  },
+  "totals": {
+    "checks": 12,
+    "passed": 11
+  },
+  "pass": false,
+  "failures": [],
+  "defects": [
+    "`Workflow/H3 PE test 1 - review first.json`: the pinned frontend resolves the authored enhancement mode 'review_first' to 'off' when the file is opened, so Prepare, Regenerate and Approve stay disabled until the user reselects the mode. The acceptance sets the graph's own Mode control to Review first before the Manual click (recorded as observation O4); no product file was changed by this run.",
+    "`Workflow/H3 PE test 2 - automatic.json`: the prompt-only pass finished before the `POST /prompt` response reached the frontend, and the submission's own tail then wrote `preparing` over the delivered proposal state. The clip card shows the full proposal but the region stays `Preparing prompts…` with one in-flight record and Approve never becomes available. This is the early-completion ordering, observed by a real click; no product file was changed by this run.",
+    "`Workflow/H3 PE test 2 - automatic.json`: the pinned frontend resolves the authored enhancement mode 'automatic' to 'off' when the file is opened, so Prepare, Regenerate and Approve stay disabled until the user reselects the mode. The acceptance sets the graph's own Mode control to Review first before the Manual click (recorded as observation O4); no product file was changed by this run."
+  ],
+  "limitations": [
+    "The example graphs load two third-party packs, so the isolated host whitelists `ComfyUI-VideoHelperSuite` (VHS_VideoCombine) and `comfyui-nibiru-pack` (LLMModelPicker) beside the pack under test. Both are read-only junctions to the installed copies; no third-party file was copied or modified.",
+    "The load/render boundary is a recording stand-in: the checkpoint, encoder, VAE, LoRA and video-export classes keep their real declared interface but return synthetic handles, so no weight is loaded, no GPU work happens and no video is written. This records the composition of the pass, not the quality of any render.",
+    "The provider transport is replaced in this process, so the request is built, sent, parsed and stored by the real product code while its answer is canned. No credential, no network egress beyond loopback and no provider response is involved.",
+    "The two linked reference sources (`ref_video_1`, `ref_pack`) are synthetic: the shipped examples carry no media, so this run adds one `PE_SyntheticRefVideo` and one `PE_SyntheticRefPack` source to the loaded graph and wires them to the corresponding Extender inputs. Everything else about the graphs is the shipped file.",
+    "The clip prompt and the scene brief typed through the real cards are synthetic strings; only their lengths and digests are recorded, never their text.",
+    "Both shipped examples resolve their authored enhancement mode to `off` on load in this pinned frontend, so the run first selects Automatic (for the refusal leg) and then Review first through the graph's own Mode control before the Manual click. Every click below is still a real click on the real control; the mode loss itself is recorded as observation O4 and as a defect.",
+    "The Approve leg's render submission is observed at the request layer and in the host's own history entry; the stand-in boundary means a render cannot complete, and no render outcome is claimed.",
+    "The `Workflow/H3 PE test 2 - automatic.json` example is authored in Automatic mode, so the run first records the Automatic refusal of a Prepare click and then uses the graph's own Mode control to switch to Review first before the Manual legs.",
+    "This record covers the two example graphs on this pinned host only. It makes no claim about third-party node behaviour, about any real render, about any paid provider call, or about the pack installed in another instance.",
+    "The loopback-only socket guard refused 1 non-loopback connect attempt(s) raised by the host stack before any socket was opened; their addresses are recorded under `egress.attempts` and no byte left this machine."
+  ],
+  "raw_output": "graphs[].raw",
+  "reproduction": "\"<comfy-install>/python_embeded/python.exe\" \"<worktree>/.harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/host-composition-probe.py\" --mode click",
+  "failed_checks": [
+    "H3 PE test 2 - automatic.json C5"
+  ]
+}

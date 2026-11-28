@@ -7581,6 +7581,39 @@ function enhancementIdentitySuperseded(runtime, identity) {
     return Boolean(text) && supersededEnhancementIdentities(runtime).has(text);
 }
 
+// The identities whose completion this session has already consumed: a payload that was
+// published, or a terminal outcome the lifecycle settled. A prompt-only pass can finish
+// before its own `POST /prompt` response reaches the frontend (the pass is a round trip
+// shorter than the response), so the submission that awaits that response must be able to
+// tell that its submission is already terminal. Without it the submission's tail records an
+// in-flight entry and writes `preparing` over the delivered proposal, leaving the region
+// stuck with one in-flight record and no Approve.
+function settledEnhancementIdentities(runtime) {
+    if (!runtime) return new Set();
+    if (!(runtime.enhancementSettledIdentities instanceof Set)) {
+        runtime.enhancementSettledIdentities = new Set();
+    }
+    return runtime.enhancementSettledIdentities;
+}
+
+function rememberSettledEnhancementIdentity(runtime, identity) {
+    const text = String(identity ?? "");
+    if (!runtime || !text) return text;
+    const settled = settledEnhancementIdentities(runtime);
+    settled.add(text);
+    while (settled.size > PROMPT_ONLY_MAX_ISSUED_IDENTITIES) {
+        const oldest = settled.values().next();
+        if (oldest.done) break;
+        settled.delete(oldest.value);
+    }
+    return text;
+}
+
+function enhancementIdentitySettled(runtime, identity) {
+    const text = String(identity ?? "");
+    return Boolean(text) && settledEnhancementIdentities(runtime).has(text);
+}
+
 // The request identities of this node's own prompt-only submissions. Such a pass bypasses the
 // Queue hooks and never records a seed admission, so its completion must not consume the
 // admission of an ordinary render that is still outstanding.
@@ -8052,6 +8085,7 @@ function clearEnhancementUi(node, runtime) {
     runtime.enhancementReservation = null;
     runtime.enhancementIssuedIdentities = new Set();
     runtime.enhancementSupersededIdentities = new Set();
+    runtime.enhancementSettledIdentities = new Set();
     runtime.enhancementPromptOnlyIdentities = new Set();
     clearDeferredPromptOnlyActions(runtime);
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
@@ -8271,12 +8305,21 @@ function paintEnhancementRegion(node, runtime) {
     if (!runtime) return;
     const owner = node || runtime.enhancementNode || null;
     const enhancement = enhancementRuntimeState(runtime);
-    const mode = normalizeEnhancementMode(enhancement.mode);
+    // The native `enhancement_mode` widget is the only persisted authority for the mode:
+    // the frontend restores it from the saved graph's `widgets_values`. A repaint may adopt
+    // that value, but it must never write its own copy back into the widget. A load/rebuild
+    // repaint runs while this runtime copy still holds the construction default, so writing
+    // it would replace a graph's authored Review first/Automatic with Off (and leave every
+    // Manual control disabled) before the saved value is ever read. Only an explicit user
+    // selection (setEnhancementMode) writes the widget.
+    const modeWidget = runtime.enhancementModeWidget || getWidget(owner, "enhancement_mode");
+    const mode = modeWidget
+        ? normalizeEnhancementMode(modeWidget.value)
+        : normalizeEnhancementMode(enhancement.mode);
+    enhancement.mode = mode;
     if (runtime.enhancementModeSelect && runtime.enhancementModeSelect.value !== mode) {
         runtime.enhancementModeSelect.value = mode;
     }
-    const modeWidget = runtime.enhancementModeWidget || getWidget(owner, "enhancement_mode");
-    if (modeWidget && modeWidget.value !== mode) modeWidget.value = mode;
     if (runtime.enhancementStatusSpan) {
         runtime.enhancementStatusSpan.textContent = enhancementStatusLabel(runtime);
     }
@@ -8386,6 +8429,9 @@ function publishEnhancementPayload(runtime, info) {
     // The execution for that submission has returned, so a stale one-shot intent can
     // never leak into a later Queue even if the host never invoked afterQueued.
     enhancement.submission = "";
+    // This submission is terminal from now on: its own `POST /prompt` response may still be
+    // in flight, and that tail must not record an in-flight state over what just arrived.
+    rememberSettledEnhancementIdentity(runtime, info.enhancement_request_id);
     const status = normalizeEnhancementStatus(info.enhancement_status);
     if (status) enhancement.status = status;
     if (info.enhancement_mode !== undefined && info.enhancement_mode !== null) {
@@ -8496,6 +8542,9 @@ function releaseInFlight(runtime, promptId, outcome, detail) {
     const record = registry.get(key);
     if (!record) return false;
     registry.delete(key);
+    // The submission this record describes is terminal: a response that is still in flight
+    // (or a duplicate frame) must not put it back into `preparing`.
+    rememberSettledEnhancementIdentity(runtime, record.nonce);
     const enhancement = enhancementRuntimeState(runtime);
     enhancement.submission = "";
     if (outcome === "applied" || outcome === "released") {
@@ -8799,6 +8848,11 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         return false;
     }
     rememberEnhancementIdentity(runtime, nonce);
+    // Marked as a prompt-only identity from the moment it is minted, not only once the POST
+    // returns: the pass can finish (and its `executed` frame arrive, which runs
+    // `node.onExecuted`) before this function resumes, and that completion must not consume
+    // an outstanding render admission of an ordinary submission.
+    rememberPromptOnlyEnhancementIdentity(runtime, nonce);
 
     const copy = await promptOnlyApiCopy(node, enhancementCarrierText(envelope));
     // Retired while the host serialized: the user has already changed the inputs, so the
@@ -8826,6 +8880,17 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     // returned prompt id is dropped here and its nonce stays retired. Nothing is bound.
     if (enhancementReservation(runtime) !== reservation) return false;
     releaseEnhancementReservation(runtime, reservation);
+    // The pass can finish before this response reaches the frontend: the host delivers the
+    // proposal (or a terminal outcome) for this nonce through `executed`/history while the
+    // POST is still in flight. Such a submission is already terminal, so its own tail must
+    // not record an in-flight entry or write `preparing` over the delivered proposal — that
+    // is what left the Automatic graph stuck with one in-flight record and no Approve. The
+    // reservation was released exactly once above; the region is left reviewable.
+    if (enhancementIdentitySettled(runtime, nonce)) {
+        clearDeferredPromptOnlyActions(runtime);
+        paintEnhancementRegion(node, runtime);
+        return true;
+    }
     if (!promptId) {
         // Nothing was recorded (the host returned no prompt id), so the region keeps the
         // last valid proposal and only reports the bounded refusal. Never retried here.
@@ -8839,7 +8904,6 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     }
     // Recorded before any terminal frame can be delivered, keyed by the host's prompt id and
     // carrying the same one-shot nonce the reservation was bound to.
-    rememberPromptOnlyEnhancementIdentity(runtime, nonce);
     pendingInFlight(runtime).set(promptId, {
         nodeId: String(node.id ?? ""),
         promptId,

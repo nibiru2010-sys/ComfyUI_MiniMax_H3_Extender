@@ -429,6 +429,18 @@ async function fixture(options = {}) {
             const call = host.submissions[host.submissions.length - 1];
             return JSON.parse(call.payload.output[EXTENDER_ID].inputs.enhancement_approval);
         },
+        // ComfyUI's own Queue: drains beforeQueued, records the serialized approval carrier
+        // and clips payload, then drains afterQueued — the host's exact order.
+        queue() {
+            jsonWidget.beforeQueued?.({ isPartialExecution: false });
+            const approval = widget("enhancement_approval").value;
+            const submitted = JSON.parse(jsonWidget.value);
+            jsonWidget.afterQueued({ isPartialExecution: false });
+            return { approval, clips: submitted.clips, payload: submitted };
+        },
+        state() {
+            return JSON.parse(jsonWidget.value);
+        },
     };
 }
 
@@ -1116,6 +1128,198 @@ test("a rejected serializer produces the bounded failure and keeps the proposal"
     f.app.graphToPrompt = async () => f.apiCopy();
     assert.equal(await f.submit("prepare", "all"), true);
     assert.equal(f.host.submissions.length, 1);
+});
+
+// ---------------------------------------------------------------- 13a. early completion ordering
+
+// The host acceptance's C5: the prompt-only pass finished before its own `POST /prompt`
+// response reached the frontend. The proposal was delivered (one entry, full text on the
+// card), and then the submission's tail wrote `preparing` over it — leaving the region stuck
+// with one in-flight record and no Approve. A submission that has already settled must not be
+// downgraded by its own tail, in either arrival order.
+
+// Hold the `POST /prompt` response so a completion can be delivered while it is in flight.
+function heldPromptPost(f) {
+    let release = null;
+    let posted = false;
+    f.host.queuePromptImpl = () => {
+        posted = true;
+        return new Promise((resolve) => { release = resolve; });
+    };
+    return {
+        posted: () => posted,
+        release(promptId) {
+            assert.equal(typeof release, "function", "the POST response is still held");
+            release({ prompt_id: promptId, number: 1, node_errors: {} });
+        },
+    };
+}
+
+// The reservation's one-shot nonce, read from the region the way the module holds it.
+const reservationNonce = (f) => f.run(
+    "node.__h3Extender.enhancementReservation ? node.__h3Extender.enhancementReservation.nonce : ''",
+);
+
+// One host `executed` frame, delivered the way the pinned frontend delivers it: the node's own
+// callback runs and the correlation event is emitted for the same frame.
+function deliverExecuted(f, info, promptId = "prompt-early") {
+    const output = {
+        generation_mode: "ref2va",
+        clips_json: f.jsonWidget.value,
+        generated: [],
+        ...info,
+    };
+    f.emit("executed", {
+        node: Number(EXTENDER_ID),
+        prompt_id: promptId,
+        output: { h3_extender_state: [output] },
+    });
+    f.node.onExecuted?.({ h3_extender_state: [output] });
+}
+
+const readyFrame = (extra = {}) => ({
+    enhancement_mode: "review_first",
+    enhancement_status: "ready",
+    enhancement_identity: IDENTITY,
+    enhancement_entries: ENTRIES,
+    ...extra,
+});
+
+test("a completion that arrives before the POST response is not downgraded by the tail", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const post = heldPromptPost(f);
+    const pending = f.submit("prepare", "all");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(post.posted(), true, "the POST is in flight");
+    const nonce = reservationNonce(f);
+    assert.ok(nonce, "the reservation carries the submission's one-shot nonce");
+
+    // The pass finishes and the host delivers its proposal before the POST response returns.
+    deliverExecuted(f, readyFrame({ enhancement_request_id: nonce }));
+    assert.equal(f.enhancement().status, "ready", "the proposal is delivered");
+    assert.ok(f.previewText().includes(ENTRIES[0].prompt), "the card carries the full proposal");
+
+    // The response now arrives. It must not record an in-flight state over the delivered
+    // proposal nor write a non-terminal status.
+    post.release("prompt-early");
+    assert.equal(await pending, true, "the accepted submission still completes");
+
+    assert.equal(f.enhancement().status, "ready",
+        "the submission tail must not write `preparing` over a delivered proposal");
+    assert.deepEqual(f.inFlightKeys(), [], "an already-completed submission records nothing in flight");
+    assert.equal(f.run("Boolean(node.__h3Extender.enhancementReservation)"), false,
+        "the reservation is released exactly once");
+    assert.equal(f.run("enhancementInFlight(node.__h3Extender)"), false, "the node is not left busy");
+    assert.equal(f.byNav(APPROVE).disabled, false, "Approve is offered for the delivered proposal");
+    assert.ok(f.previewText().includes(ENTRIES[0].prompt), "the proposal is still reviewable");
+    assert.equal(f.host.submissions.length, 1, "one click is one POST");
+});
+
+test("an early completion does not consume a queued render's seed admission", async () => {
+    // An ordinary render is queued first, so an outstanding admission exists when the
+    // prompt-only pass completes early. That completion must not take the render's rollback.
+    const f = await fixture({
+        clips: [clip("clip_1", 10), clip("clip_2", 20)],
+        enhancementMode: "automatic",
+        motionContext: false,
+    });
+    f.queue();
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21],
+        "the queued render rolled its seeds");
+    assert.equal(f.run("node.__h3Extender.seedAdmissions.length"), 1,
+        "the render has one outstanding admission");
+
+    const select = f.byNav(MODE);
+    select.value = "review_first";
+    select.dispatch("change");
+    const post = heldPromptPost(f);
+    const pending = f.submit("prepare", "all");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const nonce = reservationNonce(f);
+    assert.ok(nonce);
+
+    deliverExecuted(f, readyFrame({ enhancement_request_id: nonce }));
+    assert.equal(f.enhancement().status, "ready");
+    assert.equal(f.run("node.__h3Extender.seedAdmissions.length"), 1,
+        "the prompt-only completion took no render admission");
+    assert.deepEqual(f.state().clips.map((entry) => entry.seed), [11, 21],
+        "the queued render's rolled seeds are untouched");
+
+    post.release("prompt-early");
+    assert.equal(await pending, true);
+    assert.equal(f.enhancement().status, "ready");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+});
+
+test("a response that arrives before the payload settles in the same reviewable state", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    assert.equal(await f.submit("prepare", "all"), true);
+    assert.equal(f.enhancement().status, "preparing");
+    assert.deepEqual(f.inFlightKeys(), ["prompt-1"]);
+
+    f.executed("prompt-1");
+    assert.equal(f.enhancement().status, "ready");
+    assert.deepEqual(f.inFlightKeys(), []);
+    assert.equal(f.run("Boolean(node.__h3Extender.enhancementReservation)"), false);
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.ok(f.reviewText("clip_1").includes(ENTRIES[0].prompt));
+
+    // A repeated frame for the same prompt is a no-op, not a new proposition.
+    f.executed("prompt-1");
+    assert.equal(f.enhancement().status, "ready");
+    assert.deepEqual(f.inFlightKeys(), []);
+    assert.equal(f.enhancement().entries.length, ENTRIES.length);
+});
+
+test("a payload before the response and a repeat after it settle to one reviewable proposal", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    const post = heldPromptPost(f);
+    const pending = f.submit("prepare", "all");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const nonce = reservationNonce(f);
+    const frame = readyFrame({ enhancement_request_id: nonce });
+
+    deliverExecuted(f, frame);
+    post.release("prompt-early");
+    assert.equal(await pending, true);
+
+    // The host may deliver the same frame again (a replay, or the terminal reconcile).
+    deliverExecuted(f, frame);
+    assert.equal(f.enhancement().status, "ready", "the repeated frame keeps the terminal state");
+    assert.deepEqual(f.inFlightKeys(), [], "no in-flight record is re-opened");
+    assert.equal(f.run("Boolean(node.__h3Extender.enhancementReservation)"), false);
+    assert.equal(f.enhancement().entries.length, ENTRIES.length, "the proposal is not duplicated");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt);
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.equal(f.host.submissions.length, 1);
+});
+
+test("an early completion followed by a response without a prompt id stays reviewable", async () => {
+    const f = await fixture({ enhancementMode: "review_first", motionContext: false });
+    let release = null;
+    f.host.queuePromptImpl = () => new Promise((resolve) => { release = resolve; });
+    const pending = f.submit("prepare", "all");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const nonce = reservationNonce(f);
+    deliverExecuted(f, readyFrame({ enhancement_request_id: nonce }));
+    assert.equal(f.enhancement().status, "ready");
+
+    // The host's response reaches the frontend without a prompt id (a lost/empty answer), but
+    // the pass demonstrably executed: the region keeps the proposal instead of reporting a
+    // submission that never reached the host.
+    release(undefined);
+    await pending;
+
+    assert.equal(f.enhancement().status, "ready", "the delivered proposal is terminal");
+    assert.deepEqual(f.inFlightKeys(), []);
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.ok(f.previewText().includes(ENTRIES[0].prompt));
+    assert.equal(f.noticeText().includes("could not be submitted"), false,
+        "an executed pass is not reported as a submission failure");
+    assert.equal(f.noticeText().includes("rejected"), false,
+        "an executed pass is not reported as a rejected submission");
 });
 
 // ---------------------------------------------------------------- 14. superseded results
