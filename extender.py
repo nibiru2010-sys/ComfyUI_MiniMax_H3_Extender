@@ -5966,8 +5966,8 @@ class MiniMaxH3Extender:
                     "tooltip": "MiniMax H3 Ref2VA model. Evaluated only while MODE is REF2VA.",
                 },
             ),
-            "clip": ("CLIP",),
-            "vae": ("VAE",),
+            "clip": ("CLIP", {"lazy": True}),
+            "vae": ("VAE", {"lazy": True}),
             "run_mode": (["clip_by_clip", "full_batch"], {"default": "clip_by_clip"}),
             "width": (
                 "INT",
@@ -6067,7 +6067,7 @@ class MiniMaxH3Extender:
                     "tooltip": "Optional MiniMax H3 FL2VA model. Evaluated only while MODE is FL2VA.",
                 },
             ),
-            "audio_vae": ("VAE", {"forceInput": True}),
+            "audio_vae": ("VAE", {"forceInput": True, "lazy": True}),
             "ref_audio": (
                 "AUDIO",
                 {
@@ -6107,6 +6107,7 @@ class MiniMaxH3Extender:
                 "FLOAT",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional source FPS from Get Video Components for ref_video_1. When disconnected the Extender assumes the IMAGE batch is already 24 fps.",
                 },
             ),
@@ -6114,6 +6115,7 @@ class MiniMaxH3Extender:
                 "AUDIO",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional soundtrack of ref_video_1.",
                 },
             ),
@@ -6128,6 +6130,7 @@ class MiniMaxH3Extender:
                 "FLOAT",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional source FPS from Get Video Components for ref_video_2. When disconnected the Extender assumes the IMAGE batch is already 24 fps.",
                 },
             ),
@@ -6135,6 +6138,7 @@ class MiniMaxH3Extender:
                 "AUDIO",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional soundtrack of ref_video_2.",
                 },
             ),
@@ -6149,6 +6153,7 @@ class MiniMaxH3Extender:
                 "FLOAT",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional source FPS from Get Video Components for ref_video_3. When disconnected the Extender assumes the IMAGE batch is already 24 fps.",
                 },
             ),
@@ -6156,6 +6161,7 @@ class MiniMaxH3Extender:
                 "AUDIO",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional soundtrack of ref_video_3.",
                 },
             ),
@@ -6175,6 +6181,7 @@ class MiniMaxH3Extender:
             "sigmas": (
                 "SIGMAS",
                 {
+                    "lazy": True,
                     "tooltip": "Optional external SIGMAS schedule. When connected, steps/scheduler are ignored; connect the matching patched MODEL upstream."
                 },
             ),
@@ -6184,6 +6191,7 @@ class MiniMaxH3Extender:
                 "VIDEO",
                 {
                     "forceInput": True,
+                    "lazy": True,
                     "tooltip": "Optional existing source video to continue as locked Clip 0. Use a native file-backed Load Video output; choose the working resize on the Clip 0 card.",
                 },
             ),
@@ -6236,6 +6244,17 @@ class MiniMaxH3Extender:
                     "tooltip": "Opaque one-shot proposal identity written by Approve and generate for exactly one submission. Never persisted into the saved graph, never trusted.",
                 },
             ),
+            # Appended after every pre-existing optional entry so ``widgets_values`` only
+            # grows by one trailing position and no legacy position moves. It is a
+            # workflow-scoped override for the next actual render only: never a proposal
+            # input and never part of the proposal identity.
+            "bulk_randomize_seeds": (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "tooltip": "Bulk seed override for the next actual render only: assigns a fresh seed to each unvalidated clip. It is never a prompt-enhancement input and never enters the proposal identity; turning it Off restores each clip's own policy.",
+                },
+            ),
         }
 
         return {
@@ -6263,6 +6282,17 @@ class MiniMaxH3Extender:
         generation_mode="ref2va",
         model=_LAZY_UNCONNECTED,
         fl2va_model=_LAZY_UNCONNECTED,
+        clip=_LAZY_UNCONNECTED,
+        vae=_LAZY_UNCONNECTED,
+        audio_vae=_LAZY_UNCONNECTED,
+        ref_video_fps_1=_LAZY_UNCONNECTED,
+        ref_video_audio_1=_LAZY_UNCONNECTED,
+        ref_video_fps_2=_LAZY_UNCONNECTED,
+        ref_video_audio_2=_LAZY_UNCONNECTED,
+        ref_video_fps_3=_LAZY_UNCONNECTED,
+        ref_video_audio_3=_LAZY_UNCONNECTED,
+        sigmas=_LAZY_UNCONNECTED,
+        continue_existing_video=_LAZY_UNCONNECTED,
         **_,
     ):
         """Evaluate only the H3 checkpoint required by the active mode.
@@ -6271,6 +6301,16 @@ class MiniMaxH3Extender:
         inputs ComfyUI resolves both upstream loaders before ``extend`` runs,
         even though only one model is sampled. The mode widget is non-lazy, so
         it is already available here and can select the sole dependency.
+
+        The eleven render-only inputs (``clip``, ``vae``, ``audio_vae``,
+        ``sigmas``, ``ref_video_fps_1..3``, ``ref_video_audio_1..3`` and
+        ``continue_existing_video``) are lazy only so a later prompt-only pass can
+        skip them.  In an ordinary run each one is requested exactly when it is
+        linked-but-unresolved (``None``), which gives the same resolution a
+        non-lazy input would get, so a normal Queue resolves all eleven unchanged.
+        A name is never requested when its value is ``_LAZY_UNCONNECTED``: that key
+        is absent from the submitted prompt, and the host raises ``NodeInputError``
+        for a requested name that is not a link in the submitted node.
         """
         mode = _normalize_generation_mode(generation_mode)
         name = "fl2va_model" if mode == "fl2va" else "model"
@@ -6281,7 +6321,26 @@ class MiniMaxH3Extender:
         # the existing clear "fl2va_model required" error instead.
         if value is _LAZY_UNCONNECTED:
             return []
-        return [name] if value is None else []
+
+        requested = [name] if value is None else []
+        requested.extend(
+            lazy_name
+            for lazy_name, lazy_value in (
+                ("clip", clip),
+                ("vae", vae),
+                ("audio_vae", audio_vae),
+                ("ref_video_fps_1", ref_video_fps_1),
+                ("ref_video_audio_1", ref_video_audio_1),
+                ("ref_video_fps_2", ref_video_fps_2),
+                ("ref_video_audio_2", ref_video_audio_2),
+                ("ref_video_fps_3", ref_video_fps_3),
+                ("ref_video_audio_3", ref_video_audio_3),
+                ("sigmas", sigmas),
+                ("continue_existing_video", continue_existing_video),
+            )
+            if lazy_value is None
+        )
+        return requested
 
     def _extend_fl2va(
         self,

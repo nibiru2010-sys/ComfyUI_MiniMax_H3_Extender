@@ -636,3 +636,179 @@ Author: plan amender `h3-02-plan-amender` (persistent document-amender session f
 | R2-N2 | changed | Step 07's Artifact Verification Requirements gain ordered operation (8), the **offline fake-output render proof** through the graphs' resolved wiring with fake sampled output (no GPU, no weights, no provider), plus the matching AC5 and a receipt line; the validator line no longer reads as a bare limitation, and a live GPU A/B remains explicitly out of scope. |
 
 **Scope confirmation.** Only the plan set above (the nine plan files) and this appended section were written. No product code, test module, workflow asset, spec, report, evidence file or workflow asset was edited; no reviewer-owned byte above this heading was modified, and no product/provider/ComfyUI-server/GPU run was performed. The one temporary check script written during the amendment lives outside the repository tree under the harness scratch area and is not part of the delivered artifact (`git status` shows only the plan-set files and this review file).
+
+## Round 3 — APPROVED-WITH-MINOR — e16dedd74f9582ae69419f7a5a3fc06e46a4ef56c68cd92e4ca2e90a0000220a
+
+Reviewer: `h3-02-plan-reviewer` — the stable inline second reviewer of the CA-02 plan phase, resumed from Round 2 with its context rebuilt from this artifact, the approved spec, the amended plan set and the source at the pinned revisions (consultation address = agent name `h3-02-plan-reviewer` in the `lead` collaboration tree).
+Independence: independence_basis — the same separate session and context as Round 2: independent of the planner, the spec author, the spec amender (`h3-02-plan-amender`), the Round-2 amender (`h3-02-spec-amender-r1`), both spec reviewers (`advisor-cd700134`, `h3-02-spec-reviewer`) and both pre-spec mechanism consultations (`advisor-409049ea`, `advisor-23e80646`). This round verifies the amendment against the amended bytes and the source, not against the amender's summary.
+Model/route: DeepSeek Harness (DSH) inline second-reviewer route, model `deepseek-v4.1-flash`; separate session and context. No substitution this round: `review-loop.md` assigns substantive re-reviews to the stable inline second reviewer, which is this identity. (The advisor-route substitution recorded in Round 1/2 remains as written and governs the first-review duty only.)
+Date: 2026-11-28.
+Round context: re-review of the amended plan set at commit `c3f5267` against a cumulative plan-amendment (Round 2 `NEEDS-REVISION`, 17 findings). The approved spec is unchanged, so no spec re-review and no decision was reopened.
+
+**Reviewed identity.** `python -m callagent_server.workflow.artifact_hash --plan-set <abs plan_index.json> --project-root <abs worktree> --json`, run by this reviewer in the worktree at `c3f5267`, returns identity **`e16dedd74f9582ae69419f7a5a3fc06e46a4ef56c68cd92e4ca2e90a0000220a`** over ten members (`plan_index.json` + nine step files), with these per-file hashes: plan_index.json `0befc6aabdd4da0d9c9a884f4b2c17c3369445f01be2001bdf12735dbfc994cb`; step 01 `149682e6decb3bee70da936a0b9821981a1c1d6580806df32c0565eaa4aa8497`; 02 `7d2d484e5e80ca25427dc327f73288c64b4fa8582ff238f2b3e18abfd164de78`; 03 `84977bc39fed7e77e318fd12edb10fe36a08be415be488e2bd750d79b2304fce`; 04 `b36ebbb2c5f10985d36a37cd7e3dbb0772b7a17f90e89d6b2db8121acef6aab0`; 05 `0e5b707ed4df4891cdcc4de04f229830acdeae059356555ed77a6166b98b5a7a`; 06 `75582726d2e6e4b759022489506b2372b453e3cfdd4816f2067af0c06263fec6`; 07 `d972635e7d2e5c1e21596a05fa132dd073a291d3b29b0b034dd884c9ccfed3c0`; 08 `61564665295b89c53d3ec6ac3c64e522bac4e6ad7ce305e335435c225f5dc968`; 09 `262d885dab445cba8e407a6d51b60fc2a04f18c87bcd04366cc414e8c4ceca3b`. All ten match the amender's recorded rows, so the amendment identity the orchestrator supplied and the bytes I reviewed are the same artifact. Independent cross-check with the Round-2 construction (file name + lowercase SHA-256, ordered `plan_index.json` then steps 01…09): **`bede9c5fb534437af707feb7129c52c6436416af13a6e2f7249e1a63ab30484b`** — same bytes, so the producer value `e16dedd7…` is the one to bind as `approved_hash`. Spec bound: `specs/CA-02-specs.md` SHA-256 `88d38a14bea45a91359b533831780cdaa6a929e8463c9014e13bcb543cdd4f2d` (recomputed, unchanged). Worktree clean at `c3f5267`; product baseline `6e1c770`; host ComfyUI 0.46.3 / frontend 1.59.6. Previous reviewed identity: `5ba56b66…38865`.
+
+### Plan: CA-02-h3-prompt-regeneration
+
+#### Plan assessment
+
+Nine steps in seven derived waves. Every Round-2 blocker is closed in the amended text and re-verified against source this round — the seed rule is now two-part (advance only what rendered, plus the recorded applied seed in version-2 provenance), the truncation rejection is owned by step 02, the installed-host composition record is a new step 09 that drives the real pack, the payload carries a request identity correlated through the host's `executed` frame, the token-less Automatic submission is a named refusal with the superseded test declared under `Replaces`, and AC4/AC7 have owners plus an offline tokenizer record. What remains is seven non-blocking clarity/coverage notes, two of which sit on the seed rule and should ride the implementation edit. The plan is executable as a contract.
+
+#### Composition oracle check
+
+- **Prompt-only route.** Producer `submitPromptOnlyAction` (step 05, new; API copy + sink at output index 3 = `status` STRING, `extender.py:6247-6255`, posted through `api.queuePrompt` with `partial_execution_targets`). Consumers: host admission/scheduler, then the Extender's `check_lazy_status`/`extend`. Boundary: the installed host (step 09's record). Permitted fake: the provider transport (in-process recorder); the sink is a real pack node. Mandatory assertions: sink-only admission, `prompt_no_outputs` rejection of a non-output target, unrelated/downstream outputs unrun, every render-only stand-in unexecuted with bumped tags, the ref-video/ref-pack positive controls executed, non-output `ui` delivery, the G′ cache cost in both modes, exactly one request in the in-process leg. **Owned** (step 09 §A). ✅
+- **Payload delivery.** Producer `_enhancement_payload(..., request_id=…)` (`extender.py:5518-5546`, mirrored by `:5549-5565` and kept through `_enhancement_render_result` at `:5581-5599`). Consumer: the client's `executed` listener, which has `detail.prompt_id` and the payload (`host execution.py:587-595`). Cardinality: one correlated publish per in-flight record, foreign/late frames ignored. **Owned** (steps 03 + 05). ✅
+- **Proposal record.** Producer `publish_proposal` (compare-and-swap over the existing ring); consumer `read_proposal` + `approval_matches`. One write per action, none on mismatch. ✅
+- **Render cache descriptor and the seed chain.** Producer `store_segment(generation_seed=applied_seed, provenance v2)` (`ref2va_independent.py:1730-1743`); consumer `computed_reuse_decision` (`:1044-1076`) via `current_provenance` (`:1431-1440`), reached only for non-validated descriptors (`:1446-1449`). The client half — which seed advances and when — is pinned in step 06 scenario 9. The two halves are separately pinned (see R3-N7). ✅ with a noted boundary.
+- **Host composition record.** Producer: the step-09 probe driver; consumer: the record and its JSON read back at closeout, plus step 08's documentation of it. ✅
+
+#### Parallel-safety (BLOCKING check) — PASS
+
+Contention map over the nine steps (from `touches`): `extender.py`→[01,03,04]; `tests/test_prompt_enhancement_flow.py`→[01,03,04]; `web/extender.js`→[05,06]; `__init__.py`→[01]; `h3_prompt_sink.py`→[01]; `prompt_enhancement.py`→[02]; `ref2va_independent.py`→[04]; `tests/test_h3_prompt_composition.py`→[01]; `tests/test_prompt_enhancement.py`→[02]; `tests/test_prompt_regeneration_flow.py`→[03]; `tests/test_prompt_enhancement_render.py`→[04]; `tests/prompt-regeneration-lifecycle.test.mjs`→[05]; `tests/prompt-enhancement.test.mjs`→[06]; `tests/batch-seeds.test.mjs`→[06]; `README.md`→[08]; `CHANGES.md`→[08]; both `Workflow/H3 PE test *.json`→[07]; `tests/test_h3_test_workflows.py`→[07]; the seven step-09 evidence paths→[09]; every other file→one step.
+
+Waves recomputed from `depends_on` (topological levels) and matching the step headers: W1 {01,02}; W2 {03}; W3 {04,05}; W4 {06}; W5 {07}; W6 {09}; W7 {08}. Same-wave disjointness holds for every pair. Multi-step files are serialized by explicit edges: 01→03 (behavior+resource), 03→04 (resource) for `extender.py` and for `tests/test_prompt_enhancement_flow.py`, and 05→06 (resource) for `web/extender.js`; `tests/batch-seeds.test.mjs` has one owner (06). No cycles, no dangling targets, no same-wave collision. `touches` ↔ "Files to Create/Modify" agree in both directions for all nine steps. Phase A ownership: `python -m callagent_server.workflow.plan_ownership --plan-ownership <plan_index.json> --phase a --json` → `[]` (run by this reviewer). **No collision.**
+
+#### Spec conformance — verified against source
+
+Blocker close-out, each re-derived rather than adopted:
+
+- **R1-B1 — seed identity, both halves.** Step 04 items 2-4 use one `applied_seed` for `_sample_h3` (`ref2va_independent.py:1704-1714`), the refine pass, `store_segment(..., generation_seed=applied_seed)` (`:1730-1743`) and the version-2 digest, and the reuse predicate compares that value. Step 06 item 5 replaces the blanket queue-time loop (`web/extender.js:8398-8402`, helper `:2265-2281`) with a per-submission-kind admission, and confirms at completion against the payload's own `generated`/`cached_clip_ids`/`validated_clip_ids`. Because approval, resume and prompt-only submissions advance nothing, a reused peer's state seed stays equal to the seed its checkpoint recorded (`ref2va_independent.py:1446-1449`, `:1737-1742`), so resume and peer reuse survive; because every deliberate generation advances at admission, consecutive generations sample distinct seeds (AC5). The `Replaces` row declares the CA-01 assertion (`tests/test_prompt_enhancement_render.py:510-598`, seed half `:573-588`) with detection power, history and surviving proof. The cost statements in step 04 item 8/Rollback, step 08 item 7(b) and the CHANGES limitations now say "once" only for version-1 distrust and name the policy-driven re-render separately. ✅ (Residual clarity/coverage notes: R3-N1, R3-N3.)
+- **R1-B2.** Step 06 item 5: while On, every non-validated active-timeline clip gets a fresh roll for each admitted render regardless of policy (fixed temporarily overridden, policy untouched); Off leaves the policy in place; the toggle's storage is the native `bulk_randomize_seeds` widget value that serializes into `widgets_values` (step 01 item 2), which is what survives a reload; new clips get a seed on creation. Scenario 8 asserts a `fixed` clip sampling different seeds on two consecutive bulk-On renders, the Off parity, and the reload. ✅
+- **R1-B3.** Step 02 item 5 adds `TRUNCATING_FINISH_REASONS = ("length", "content_filter", "refusal")` plus an explicit refusal field, decided before content extraction, raising a bounded `ValidationError("response", …)`; the cited insertion point is real (`_response_content` at `prompt_enhancement.py:1259-1287`, called from `parse_response` at `:1339` before parsing); `_bounded_error_text` exists at `:89`; absent/`stop`/null keep today's path. Scenario 6 uses a truncated **valid-JSON** entries body (the strong oracle) plus the refusal field and the normal/absent cases; step 03 scenario 7 is the composed no-publish case. The "untouched" declaration is corrected. ✅
+- **R1-B4.** New step 09 owns the versioned installed-host composition record: real Extender + real `MiniMaxH3PromptSink` as the only partial target, in-process drive preferred with the probe's isolated scratch-port fallback, hostile recording stand-ins for the whole forbidden set, `tag` bumps so a cache hit cannot be mistaken for "not requested", a pre-seeded current record for the Prepare zero-call leg (the zero-call rule is real: `resolve_proposal` → `reuse` with `requested_ids=()` when the base fingerprint matches — `prompt_enhancement.py:525-539`, `request_required` `:542-551`), an injectable in-process transport (`urllib_transport` at `:887`, resolved at call time at `:1501`) with a fake `OPENAI_API_KEY` in the child environment (`API_KEY_ENV` at `:748`), the cache-hit observation, and the G′ cost in both cache modes. The forbidden/positive sets are the classification groups (`reports/input-classification.md:26-31,41`), enforced by the record's validator. Step 01's fixture is honestly re-scoped to pack-side facts and names step 09 as the host-composition owner. ✅ (AC1-letter mapping note: R3-N5.)
+- **R1-B5.** Step 03 item 4 publishes `enhancement_request_id` (carrier nonce for prepare/regenerate, token for auto, empty for approval/ordinary) through `_enhancement_payload`/`_enhancement_ui_state`/`_enhancement_render_result`; step 05 item 4 replaces `onExecuted`-only publish with one `api.addEventListener("executed", …)` listener that has `detail.prompt_id` and the payload, accepts only a matching record (plus the request identity when the record carries one), ignores foreign/late frames without releasing, keeps `onExecuted` for non-enhancement state, and keeps the five release conditions idempotent. Scenarios 5 and 7 and AC2 carry the late/foreign cases. ✅
+- **R1-B6.** Step 03 item 6: `enhancement_mode == automatic` with an empty carrier raises `ConfigurationError("carrier", …)` naming the UI requirement before any record/credential/provider/render work; legacy graphs still load; only a submission the client never produced is refused. The superseded `tests/test_prompt_enhancement_flow.py::test_automatic_renders_in_the_same_execution_and_retries_free` (`:1350-1368`) is declared under `Replaces` with detection power, why it existed and surviving proof, and rewritten as the fresh-Run oracle (token-less refusal, one request per token, duplicate-token silence); a new `ca01-flow-automatic-run-pin` group owns the write, and the flow module now has three owners in three waves. ✅
+- **R1-B7.** Step 04 scenario 9 drives an 8,000-character markup/Unicode/newline/sparse-tag prompt with a tail marker through the recorded conditioning seam (`tests/test_prompt_enhancement_render.py:1351-1354`, read back at `:1566`, `:1649`) byte-identically apart from the documented remap, and computes the digest from the same prompt (AC4/AC6 of step 04). Step 09 §C owns the offline H3 tokenizer tail check (same prompt, tokenizer assets only, no weights/network, stability plus tail presence, records under `reports/live-evidence/`), with a declared-limitation stop instead of a fabricated pass — feasible because the authoring probe already ran the real H3 tokenizer on an 8,000-character prompt (spec Codebase Audit). ✅
+- **Minors closed:** the prompt-only intent no longer rides the queue hook (step 05 item 7, scenario 12); the `app.queuePrompt`/`queueNodeIds` rationale is corrected; the ordinary Review-first Queue resolution is stated and pinned (step 03 item 7, scenario 15; step 08 narrows the CA-01 supersession); the bulk toggle is disabled with guidance off the supported path (step 06 item 5, scenario 7/11, step 06 AC7, step 08 items 5/7(d)); the usage-note node is added and oracled; the `LoadLoraModel` row shape is pinned by a pinned-frontend save with a stop condition; step 01's Rollback no longer calls the widget hidden; the Automatic provider-failure/no-render scenario exists (scenario 11); the suite count is seven everywhere (`batch-seeds`, `global-ref-remove-refresh`, `linked-resolution-cache`, `local-ref-future-clip`, `new-project`, `prompt-enhancement`, `prompt-scroll-preservation`); step 07 gains the offline fake-output render proof as operation 8 with an AC and a receipt.
+
+Acceptance-criterion map (all owned):
+
+| AC | Owner(s) |
+|---|---|
+| AC1 Manual prompt-only composition | 01 (sink/API-copy shape), 03 (transaction, skip set), 05 (submission), 06 (actions), 09 §A (installed-host composition + positive controls) |
+| AC2 Failure/race/approval | 02 (incl. truncation/refusal), 03 (composed no-publish, stale, race) |
+| AC3 Automatic/Off carrier identity | 02, 03 (token admission, token-less refusal), 05, 06 |
+| AC4 Review fidelity and UI | 06 (UI, full text), 04 (encoder-boundary prompt), 09 §C (tokenizer tail) |
+| AC5 Seeds | 04 (identity/reuse), 06 (advance rule, bulk control, storage) |
+| AC6 Test graphs | 07 (+ artifact operations incl. fake-output proof), 09 §B (frontend record) |
+| AC7 Submission lifecycle and cost | 05 (correlation, release set, history), 08 (documented cost), 09 §A (G′ cost) |
+| AC8 Non-action resolution | 01 (non-action), 03 (action + ordinary-Queue statement) |
+
+Non-Goals respected (no deferred refresh, no automatic overwrite, no test-only provider call, no render-quality claim). Environmental Impact carry-through: step 09 uses CPU/loopback/scratch roots with disposal, a fake key in the child environment, no user media/credentials, and no user-server change; the docs step records the governed empty `doc_contract` lane.
+
+#### `plan_index.json` schema — PASS
+
+`status: ready_for_review`, nine steps, ten-member plan set; every step has `number`/`id`/`file`/`description`/`touches`/`depends_on`/`complexity`/`status: pending`; `parallel_safety` states the contention map, the derived waves and the Phase-A pattern (three flow-module groups in three waves) and agrees with the graph; `notes` names the spec hash, the product baseline, the Implementation-Order mapping (including step 09 in order 5) and the test-run scope. No progress counters.
+
+#### `complexity` tier grades
+
+01 frontier, 02 expert, 03 frontier, 04 expert, 05 frontier, 06 expert, 07 standard, 08 low, 09 standard. All inside the enum; the three frontier grades still carry the novel host/lifecycle/transaction seams, step 09 is evidence work and correctly not frontier. Complexity is copied 1:1 onto `QueueEntry.tier`.
+
+#### Test Lifecycle Declarations
+
+- All seven fields present in all nine steps, `none` stated where it applies (step 09 declares all seven with `Retires`/`Amends`/`Replaces`/`Adds`/`Harness-change`/`Quarantine` as `none`).
+- No step declares `Retires`; nothing is skipped, quarantined or excluded.
+- New `Replaces` entries verified against the real items and their detection power: step 04's seed-independence half (`tests/test_prompt_enhancement_render.py:510-598`, `:573-588`), step 03's Automatic-reuse test (`tests/test_prompt_enhancement_flow.py:1350-1368`), step 06's fifth entry (`tests/batch-seeds.test.mjs:112-124` "completion between submissions cannot rewind or double-advance seeds" — real, and it does assert the blanket-advance completion). Each carries detection power, why it existed and a surviving proof with a focused validation command.
+- One retirement-coverage residual: R3-N1.
+
+### Issues Found
+
+No blocking finding. Seven non-blocking findings:
+
+1. **R3-N1 — The retired "completion between submissions" pin has no successor for its own interleaving, and the admission snapshot's key is ambiguous under two in-flight submissions.**
+   - Step 06 item 5 says "every branch records `{clipId -> {seed, seed_mode}}` in one admission snapshot beside the in-flight registry", and the completion handler is `onExecuted`, which carries no prompt id. The retired `tests/batch-seeds.test.mjs:112-124` asserted that a completion arriving between already-prepared submissions cannot rewind a later submission's prepared seed; the successor (step 06 scenario 9) covers per-set restore, ready/stale/error restore and the interrupt/resume outcome, but not "two submissions serialized, completion of the first, then a new submission". A worker implementing "restore from the current snapshot" for an older completion behaves harmlessly only because the latest snapshot happens to hold the value the in-flight submission used; keying the snapshot by prompt id makes the intent explicit.
+   - **Disposition: fix-needed (follow-up).** **label:** non-blocking. **operative_surface:** yes. Recommended change: key the admission snapshot by prompt id (the in-flight registry already is), and add one interleaving scenario (submission A and B serialized, A's completion restored, then a third submission) asserting the state seed never rewinds below the latest prepared value; or state the overlap limitation next to the completion rule.
+
+2. **R3-N2 — The admission classification has no stated default.**
+   - Step 06 item 5 enumerates prompt-only / approval / resume / deliberate generation / bulk On, but not an empty-carrier Review-first Queue while enhancement is On and bulk is Off. The intended answer ("nothing advances", because that submission renders nothing and returns the blocked ready/stale result) is implied by consequence (d) but not stated, so a worker could default to the old advance.
+   - **failure_scenario:** a Review-first Queue without an approval and without an action envelope advances every non-validated clip although no clip renders — seeds burned on a non-generation, contradicting the spec's "without … burning on prepare, stale approval or provider failure". **label:** non-blocking (the outcome is inferable and scenario 15 pins the resolution half). **operative_surface:** yes. Fix: state the default ("no branch matched → nothing advances") in the same paragraph.
+
+3. **R3-N3 — The completion rule's sampled-clip wording invites the wrong reading at the exact place R1-B1 was fixed.**
+   - "For every clip the payload reports as sampled, keep the admission value (the seed that was used)" reads as "keep the advanced value" if the parenthetical is skipped, while the other cases "restore the admission snapshot's pre-submission seed". The prompt is serialized before `afterQueued` advances (`web/extender.js:8381-8402`), so the seed that was used *is* the pre-submission snapshot value and the intended end state is uniform: each clip's stored seed equals the seed its checkpoint recorded, and the next generation's freshness comes from the admission advance. Only scenario 9's "a Full-Batch interrupt then a resume leaves the completed clips' seeds at the values they were rendered with" forces the right reading.
+   - **Disposition: fix-needed (follow-up).** **label:** non-blocking (the oracle pins the outcome). **operative_surface:** yes. Fix: reword as "set each clip's seed to the seed this execution used for it (the admission snapshot value), except where the payload proves the execution used a different value", and state that the advance exists only so already-serialized queued submissions carry distinct inputs.
+
+4. **R3-N4 — Stale line range for `_remap_numbered_tags` in two places.**
+   - Step 04 scenario 9 and step 09 §C cite `extender.py:2502-2529` for `_remap_numbered_tags`; the function is defined at `extender.py:2448-2499`, and `2502-2529` is `_make_ref2va_conditioning`, which calls it (`:2517-2523`) and then `clip.tokenize(...)` (`:2524`). The named target is unambiguous, so this is citation drift, not a broken pointer; `2502-2530` is in fact the encoder/tokenizer boundary the AC4 oracle needs.
+   - **label:** non-blocking. **operative_surface:** no.
+
+5. **R3-N5 — AC1's "Prepare starts exactly one mocked request" is mapped to a `regenerate` leg in the host record.**
+   - Step 09 makes Prepare the zero-call leg (pre-seeded current record) and the one-request leg a `regenerate`, which is the provider seam this reviewer recommended in Round 2 and stronger than the AC's letter (zero + one both demonstrated). But the versioned record should say so, or add a first-use Prepare leg with the in-process transport, so a reader can map the record to AC1's sentence without inference.
+   - **label:** non-blocking. **operative_surface:** yes.
+
+6. **R3-N6 — Step 09's `depends_on` omits step 4 while its declared dependency set names a file step 4 changes.**
+   - §A's dependency set and §C's both name `ref2va_independent.py`, and §C reuses step 04's 8,000-character prompt; `depends_on` lists 1, 2, 3, 5, 7. Wave math still orders step 09 (wave 6) after step 04 (wave 3), so there is no scheduling risk; add 4 for declaration accuracy.
+   - **label:** non-blocking. **operative_surface:** no.
+
+7. **R3-N7 — The client↔renderer seed composition is stated and separately pinned, but not composed in one oracle.**
+   - Step 04 scenario 4 holds the seed equal across the two submissions, so it proves resume/peer reuse but not seed-awareness (scenarios 1-3 do); the client's advance rule is pinned in step 06 scenario 9. No single test drives the client's emitted seeds into the renderer, which is acceptable (the unit lane has no host/GUI, and the artifact lane is step 09) but should be named in the certification scope of the implementation review so the chain is not mistaken for one composed proof.
+   - **label:** non-blocking. **operative_surface:** no.
+
+### Risks
+
+- **Low:** R3-N1/R3-N3 — the seed rule's wording and the interleaving coverage. Both are confined to step 06 and resolvable in the implementation edit without changing a decision; the oracles already pin the intended outcomes.
+- **Low:** R3-N5/R3-N6 — record and dependency bookkeeping; no execution risk.
+- **Medium (carried, by design):** step 09 runs the installed host and the pinned frontend, so the evidence depends on the pinned revisions; an unknown dependency change invalidates the records until re-run (declared in the spec's Live evidence declaration and repeated in step 08).
+
+### Recommendation
+
+Proceed. Bind `approved_hash = current_artifact_hash = e16dedd74f9582ae69419f7a5a3fc06e46a4ef56c68cd92e4ca2e90a0000220a` and execute the nine steps in the derived waves. Carry R3-N1…R3-N3 into the step 06 implementation edit (they are one paragraph, one default sentence and one scenario), and R3-N4…R3-N6 into the corresponding step edits; no plan mutation and no re-review is required. Do not re-open any user decision, the host mechanism or the documented cache cost.
+
+### Set-level verdict
+
+**APPROVED-WITH-MINOR.** All seven Round-2 blockers and all ten Round-2 minors are closed and re-verified against source; no blocking finding remains. Seven non-blocking follow-ups are recorded (R3-N1…R3-N7), two of which touch the seed rule's wording/coverage and ride the implementation edit. Plan structure, waves, contention, `touches`, Phase-A ownership, schema, `complexity`, lifecycle declarations and AC ownership pass.
+
+### Finding Continuity
+
+| id | material_signature | severity | blocking label | failure scenario | status | verified fix-attempt count |
+|---|---|---|---|---|---|---|
+| R1-B1 | Seed in render digest × client advance: resume/peer reuse; false "re-render once" cost; CA-01 pin reversal | major | blocking | Interrupted/re-approved batch re-renders every marked clip; docs publish a false cost | **closed** — two-part rule (advance only sampled clips; recorded applied seed in v2 provenance), `Replaces` declared, two-submission oracles, costs corrected | 0 |
+| R1-B2 | Bulk-On relied on per-policy advance; `fixed` clips stale; restore storage undefined | major | blocking | Fixed clip samples one seed twice under On | **closed** — per-render roll regardless of policy, policy untouched, toggle stored in `widgets_values`, reload + two-render + Off scenarios | 0 |
+| R1-B3 | Truncation rejection unowned | major | blocking | Truncated-but-parseable body published as full | **closed** — step 02 `finish_reason`/refusal rejection before extraction, valid-JSON oracle, normal/absent compatibility | 0 |
+| R1-B4 | Installed-host composition / host execution record unowned | major | blocking | Forbidden loader executes in the real topology; evidence absent | **closed** — step 09 §A real-pack host record with tagged stand-ins, positive controls, cache hit, G′ both modes; step 01 re-scoped | 0 |
+| R1-B5 | No request identity; `onExecuted` has no prompt id | major | blocking | Late/foreign payload published into the in-flight record | **closed** — payload `enhancement_request_id` + `executed`-frame `prompt_id` correlation, late/foreign scenarios | 0 |
+| R1-B6 | Superseded Automatic-reuse assertion preserved | major | blocking | Token-less Automatic silently reuses the stored proposal | **closed** — named refusal before any work; test declared under `Replaces` with successor oracle and ownership | 0 |
+| R1-B7 | AC4 encoder-boundary + offline tokenizer tail unowned | major | blocking | Slicing/tail loss between entry and conditioning passes all tests | **closed** — step 04 scenario 9 conditioning oracle; step 09 §C tokenizer tail record | 0 |
+| R1-N1 | Prompt-only intent on the queue hook never consumed | minor | non-blocking | Stale intent leaks into the next Queue | **closed** — intent off the direct path, cleared on every exit, scenario 12 | 0 |
+| R1-N1b / R2-N1 | `app.queuePrompt` "cannot carry a target list" rationale wrong | minor | non-blocking | — | **closed** — corrected rationale; direct path justified by `partial_execution_targets` + client id | 0 |
+| R1-N2 | Ordinary Review-first Queue resolves render-only inputs; supersession overstated | minor | non-blocking | — | **closed** — stated + scenario 15; CHANGES narrowed to the action path | 0 |
+| R1-N3 | Bulk toggle outside the supported path unspecified | minor | non-blocking | — | **closed** — disabled with guidance, docs state no effect on cache reuse, scenario/AC | 0 |
+| R1-N4 | Template usage notes unowned | minor | non-blocking | — | **closed** — one bounded `Note` node per graph, oracled, documented | 0 |
+| R1-N5 | `LoadLoraModel` row shape unpinned | minor | non-blocking | — | **closed** — pinned-frontend save recorded first, row shape asserted, stop on disagreement | 0 |
+| R1-N6 | Step 01 Rollback called the widget hidden | minor | non-blocking | — | **closed** — visible native row until step 06 | 0 |
+| R1-N7 | No Automatic provider-failure/no-render scenario | minor | non-blocking | — | **closed** — step 03 scenario 11 with zero sampler/renderer calls | 0 |
+| R2-N1 | "Six" pre-existing JS suites (tree has seven) | minor | non-blocking | — | **closed** — seven everywhere; both run commands enumerate all eight files | 0 |
+| R2-N2 | AC6's offline fake-output render clause unowned | minor | non-blocking | — | **closed** — step 07 operation 8, AC5, receipt; live GPU A/B stays out | 0 |
+| R3-N1 | Retired "completion between submissions" interleaving has no successor; snapshot key ambiguous | minor | non-blocking | A completion restores a seed below a later prepared submission's value → a later approval can be cache-identical to an earlier seed | open | 0 |
+| R3-N2 | Admission classification has no stated default for an empty-carrier Review-first Queue | minor | non-blocking | Seeds advance on a submission that renders nothing | open | 0 |
+| R3-N3 | "Keep the admission value" reads as "keep the advanced value" for sampled clips | minor | non-blocking | An implementation keeping the advanced value re-breaks resume for an interrupted payload's sampled prefix | open | 0 |
+| R3-N4 | `_remap_numbered_tags` cited at `extender.py:2502-2529` (def is `:2448-2499`) | minor | non-blocking | — | open | 0 |
+| R3-N5 | AC1 "Prepare … one mocked request" mapped to a `regenerate` leg | minor | non-blocking | — | open | 0 |
+| R3-N6 | Step 09 `depends_on` omits step 4 (dependency set names `ref2va_independent.py`) | minor | non-blocking | — | open | 0 |
+| R3-N7 | Client↔renderer seed chain separately pinned, not composed in one oracle | minor | non-blocking | — | open | 0 |
+
+No blocker was left unresolved by the submitted amendment, so no verified fix-attempt count increments (all zero).
+
+### Certification scope
+
+- `certification_scope`:
+  - The reviewed identity above, recomputed from the ten plan-set files at `c3f5267`, with per-file hashes matching the amender's record; the unchanged approved spec hash.
+  - Verification of each of the 17 prior finding ids against the amended text and source (not the amender's summary), at product baseline `6e1c770` / host 0.46.3 / frontend 1.59.6:
+    - carrier/payload/seed surface: `extender.py:5518-5546`, `5549-5565`, `5581-5599`, `5602-5615`, `5618-5705`, `6232-6245`, `6247-6258`, `6260-6284`, `6934-6995`
+    - response rule: `prompt_enhancement.py:89`, `525-551`, `887`, `1259-1287`, `1321-1339`, `1483-1510`
+    - render/seed identity: `ref2va_independent.py:261-330`, `1044-1076`, `1347-1364`, `1431-1505`, `1704-1743`
+    - client: `web/extender.js:2265-2281`, `7349-7353`, `7464-7491`, `7496-7541`, `8381-8424`, `8926-8940`, `8977-8991`, `8980-8991`, `8882-9029`
+    - host: `execution.py:174-195`, `528-541`, `587-595`
+    - tests cited: `tests/test_prompt_enhancement_flow.py:81`, `:113`, `:159`, `:1612`, `:1691`, `:1761`, `:1793-1795`, `:1350-1368`; `tests/test_prompt_enhancement_render.py:46`, `:501`, `:510-598`, `:573-588`, `:591-594`, `:1351-1367`; `tests/batch-seeds.test.mjs:112-124`; `tests/prompt-enhancement.test.mjs:407`, `:586`, `:844`, `:1065`
+    - structure: nine steps, waves W1-W7, contention map, `touches`↔prose, Phase-A ownership `[]` (run here), index schema/status, `complexity` grades, lifecycle fields and every `Replaces` entry.
+  - The AC map and the judgment that every AC now has an owner.
+- `explicit_non_claims`:
+  - No code, test, host, provider, GPU, frontend or ComfyUI server was run; no user media, workflow, key or credential was read. The amended behaviors are certified as planned contracts, not as implemented or observed behavior.
+  - Not verified this round: the installed frontend bundles (P-spec-16 is taken from spec-review Round 2, which verified them); P-spec-07's picker pack and the `LoadLoraModel` saved shape (step 07 pins it at run time); the FL2VA / Motion-Context reuse keys (the plan disables the toggle there and states the limitation); line-level citations inside steps 05/06/09 beyond the ranges named above; the feasibility of driving this host in-process (step 09 declares the isolated-instance fallback).
+  - This verdict certifies no implemented artifact, no effective state and no runtime behavior of the planned design; step 09's records remain to be produced and reviewed.
+- `scope_disposition`:
+  - Plan scope matches the approved spec's In-Scope list and respects Out-of-Scope (Motion On/FL2VA/clip-by-clip enhancement, join smoothing, multiple providers, saved-project cleanup, new weights, user-server restart/in-place replacement). Step 09 adds evidence production inside the same scope, not new product scope.
+  - No finding reopens a spec decision, the host mechanism, the documented prompt-only cache cost, or any user directive. The R1-B1 decision component was resolved inside the spec's Seeds decision by the two-part rule, so no user resolution is outstanding.
+- `independence_basis`: as stated in the header — the stable inline second reviewer, separate from every author and consultation, verifying the amendment from the artifact and source.
+- model/route/substitution: DeepSeek Harness inline second-reviewer route, model `deepseek-v4.1-flash`; no substitution for this re-review (the Round 1/2 advisor substitution stands as recorded).
+- Independence scenarios: missing evidence resumes this same reviewer session (`h3-02-plan-reviewer`); user-delegated decisions are not re-decided; a later material deviation is governed by `execution-changes.md`.
+
+Critical-path check: yes — the amended plan set is the shortest path to the product outcome and is executable; nine steps, seven waves, one owned host-composition record, and no blocking finding. The cheapest next action is to approve this identity and dispatch waves W1 (steps 01, 02), carrying R3-N1…R3-N3 into the step 06 edit; the only alternative — another plan amendment — would cost a cycle without removing a blocker, and re-planning the set would be waste.

@@ -177,6 +177,12 @@ def test_published_constants_match_the_contract():
     assert pe.PROPOSAL_KEEP == 2
     assert pe.PROPOSAL_MAX_BYTES == 2_000_000
     assert pe.MAX_ENTRY_CHARS == 8000
+    assert pe.CARRIER_KINDS == ("prepare", "regenerate", "auto")
+    assert pe.SCOPE_ALL == "all"
+    assert pe.MAX_CARRIER_CHARS == 4096
+    assert pe.MAX_CARRIER_TOKEN_CHARS == 128
+    assert pe.MAX_CARRIER_SCOPE_CHARS == 256
+    assert pe.TRUNCATING_FINISH_REASONS == ("length", "content_filter", "refusal")
     assert pe.COMPONENT_KEYS == ("brief", "system_prompt", "model", "clips", "refresh")
     assert (
         pe.CHANGE_BRIEF,
@@ -1224,6 +1230,525 @@ def test_record_stem_is_sanitized_and_proposal_root_is_the_named_directory(tmp_p
 
 
 # --------------------------------------------------------------------------------------
+# 8. step 02: carrier envelope grammar, scope routing, one-entry replacement and
+#    compare-and-swap publication.  Every fixture is synthetic; the store is a
+#    ``tmp_path`` cache root and the carrier functions read no environment.
+# --------------------------------------------------------------------------------------
+def _carrier_text(payload):
+    """One carrier value as the widget would carry it: compact JSON text."""
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _prepare_action(nonce="nonce-1", scope=pe.SCOPE_ALL):
+    return {"kind": "prepare", "scope": scope, "nonce": nonce}
+
+
+def _regenerate_action(scope, nonce="nonce-2"):
+    return {"kind": "regenerate", "scope": scope, "nonce": nonce}
+
+
+def _record_names(cache_root):
+    return sorted(path.name for path in pe.proposal_root(cache_root).iterdir())
+
+
+def test_parse_carrier_accepts_exactly_the_closed_envelope_set():
+    identity = _proposal(_scene()).identity
+    assert pe.parse_carrier("") == {"kind": "empty"}
+    assert pe.parse_carrier("   \t\n ") == {"kind": "empty"}
+    assert pe.parse_carrier(None) == {"kind": "empty"}
+    assert pe.parse_carrier(identity) == {"kind": "approval", "identity": identity}
+    # the accepted approval value is the identity the approval path itself compares
+    assert pe.approval_matches(_proposal(_scene()), pe.parse_carrier(identity)["identity"]) is True
+    assert pe.parse_carrier(_carrier_text({"kind": "auto", "token": "t-1"})) == {
+        "kind": "auto",
+        "token": "t-1",
+    }
+    assert pe.parse_carrier(
+        "  " + _carrier_text({"kind": "prepare", "scope": "all", "nonce": "n-1"}) + "\n"
+    ) == {"kind": "prepare", "scope": "all", "nonce": "n-1"}
+    assert pe.parse_carrier(_carrier_text({"kind": "prepare", "scope": "clip_2", "nonce": "n-3"})) == {
+        "kind": "prepare",
+        "scope": "clip_2",
+        "nonce": "n-3",
+    }
+    assert pe.parse_carrier(
+        _carrier_text({"kind": "regenerate", "scope": "clip_2", "nonce": "n-2"})
+    ) == {"kind": "regenerate", "scope": "clip_2", "nonce": "n-2"}
+
+
+CARRIER_REFUSALS = [
+    (_carrier_text({"kind": "carrier-marker-kind", "token": "t-1"}), "carrier-marker-kind"),
+    (_carrier_text({"kind": "carrier-marker-kind", "scope": "all", "nonce": "n-1"}), "carrier-marker-kind"),
+    (_carrier_text({"kind": "auto"}), None),
+    (_carrier_text({"kind": "auto", "token": "   "}), None),
+    (_carrier_text({"kind": "auto", "token": 7}), None),
+    (
+        _carrier_text({"kind": "auto", "token": "t-1", "scope": "carrier-marker-extra"}),
+        "carrier-marker-extra",
+    ),
+    (_carrier_text({"kind": "auto", "token": "carrier-marker-token" + "t" * pe.MAX_CARRIER_TOKEN_CHARS}), "carrier-marker-token"),
+    (_carrier_text({"kind": "prepare", "scope": "all"}), None),
+    (_carrier_text({"kind": "prepare", "scope": "all", "nonce": "   "}), None),
+    (_carrier_text({"kind": "prepare", "scope": "all", "nonce": 7}), None),
+    (_carrier_text({"kind": "prepare", "scope": 7, "nonce": "n-1"}), None),
+    (
+        _carrier_text(
+            {"kind": "prepare", "scope": "carrier-marker-scope" + "s" * pe.MAX_CARRIER_SCOPE_CHARS, "nonce": "n-1"}
+        ),
+        "carrier-marker-scope",
+    ),
+    (_carrier_text({"kind": "regenerate", "scope": "clip_2"}), None),
+    (_carrier_text({"kind": "regenerate", "scope": "clip_2", "nonce": "n-2", "extra": "x"}), None),
+    (
+        _carrier_text({"kind": "auto", "token": "carrier-marker-over-long" + "z" * pe.MAX_CARRIER_CHARS}),
+        "carrier-marker-over-long",
+    ),
+    ('[{"kind":"auto","token":"carrier-marker-array"}]', "carrier-marker-array"),
+    ('"carrier-marker-scalar"', "carrier-marker-scalar"),
+    ("carrier-marker-free-text", "carrier-marker-free-text"),
+    ("42", None),
+]
+
+
+@pytest.mark.parametrize(
+    "value,marker",
+    CARRIER_REFUSALS,
+    ids=[
+        "unknown-kind-auto",
+        "unknown-kind-prepare",
+        "auto-without-token",
+        "auto-blank-token",
+        "auto-numeric-token",
+        "auto-extra-member",
+        "token-over-long",
+        "prepare-without-nonce",
+        "prepare-blank-nonce",
+        "prepare-numeric-nonce",
+        "prepare-numeric-scope",
+        "scope-over-long",
+        "regenerate-without-nonce",
+        "regenerate-extra-member",
+        "carrier-over-long",
+        "json-array",
+        "json-string-scalar",
+        "free-text",
+        "json-number",
+    ],
+)
+def test_parse_carrier_refuses_every_other_non_empty_value_without_side_effects(
+    tmp_path, value, marker
+):
+    # The raising environment is installed only around the call, exactly as the pure-surface
+    # test at the end of this module does: leaving it installed would break pytest's own
+    # terminal writer between tests.
+    original_environ = os.environ
+    os.environ = _RaisingMapping()
+    try:
+        with pytest.raises(pe.ConfigurationError) as info:
+            pe.parse_carrier(value)
+    finally:
+        os.environ = original_environ
+    error = info.value
+    assert error.category == "carrier"
+    assert error.message
+    assert len(error.message) <= 400
+    assert value.strip() not in error.message
+    if marker is not None:
+        assert marker not in error.message
+    # a refused carrier writes no file and reads no environment
+    assert list(tmp_path.iterdir()) == []
+    assert not pe.proposal_root(tmp_path).exists()
+
+
+def test_replace_entry_changes_one_entry_and_keeps_the_peers_byte_identical(tmp_path):
+    scene = _scene()
+    original = pe.build_proposal(
+        base_fingerprint=_base(scene),
+        entries=[
+            ("clip_1", "<Picture 1> first synthetic beat"),
+            ("clip_2", "<Picture 2> second synthetic beat"),
+            ("clip_3", "third synthetic beat without tags"),
+        ],
+        components=_digests(scene),
+    )
+    replacement = "<Picture 2> a replacement synthetic beat for the middle clip"
+    replaced = pe.replace_entry(original, "clip_2", replacement)
+    assert replaced is not original
+    assert [entry.clip_id for entry in replaced.entries] == ["clip_1", "clip_2", "clip_3"]
+    assert replaced.entries[0] is original.entries[0]
+    assert replaced.entries[2] is original.entries[2]
+    assert replaced.entries[0].prompt == "<Picture 1> first synthetic beat"
+    assert replaced.entries[2].prompt == "third synthetic beat without tags"
+    assert replaced.entries[1].clip_id == "clip_2"
+    assert replaced.entries[1].prompt == replacement
+    assert replaced.base_fingerprint == original.base_fingerprint
+    assert replaced.schema_version == original.schema_version
+    assert dict(replaced.components) == dict(original.components)
+    assert replaced.identity != original.identity
+    assert replaced.identity == pe.proposal_identity(
+        base_fingerprint=replaced.base_fingerprint, entries=replaced.entries
+    )
+    # the argument is never mutated and the earlier identity can never start a generation
+    assert original.entries[1].prompt == "<Picture 2> second synthetic beat"
+    assert pe.approval_matches(replaced, original.identity) is False
+    # the replacement round-trips, and the store's own identity recompute still verifies
+    pe.write_proposal(tmp_path, OWNER, replaced)
+    record = pe.read_proposal(tmp_path, OWNER)
+    assert record is not None
+    assert record.identity == replaced.identity
+    assert record.entries[0] == original.entries[0]
+    assert record.entries[1].prompt == replacement
+    assert pe.approval_matches(record, replaced.identity) is True
+
+
+def test_replace_entry_refuses_uncovered_or_invalid_prompts_without_writing(tmp_path):
+    original = _proposal(_scene())
+    before = copy.deepcopy(original)
+    with pytest.raises(pe.ValidationError) as info:
+        pe.replace_entry(original, "clip_3", "a synthetic beat")
+    assert info.value.category == "coverage"
+    for prompt in ("", "   \t\n "):
+        with pytest.raises(pe.ValidationError) as info:
+            pe.replace_entry(original, "clip_1", prompt)
+        assert info.value.category == "coverage"
+    with pytest.raises(pe.ValidationError) as info:
+        pe.replace_entry(original, "clip_1", "x" * (pe.MAX_OUTPUT_PROMPT_CHARS + 1))
+    assert info.value.category == "coverage"
+    assert str(pe.MAX_OUTPUT_PROMPT_CHARS) in info.value.message
+    # exactly at the bound is accepted, so the refusal is the bound and not a lower one
+    at_bound = pe.replace_entry(original, "clip_1", "x" * pe.MAX_OUTPUT_PROMPT_CHARS)
+    assert at_bound.entries[0].prompt == "x" * pe.MAX_OUTPUT_PROMPT_CHARS
+    # no refusal wrote anything and the argument is untouched
+    assert original == before
+    assert list(tmp_path.iterdir()) == []
+    assert not pe.proposal_root(tmp_path).exists()
+
+
+def test_publish_proposal_writes_when_the_base_record_is_still_the_stored_one(tmp_path):
+    scene = _scene()
+    original, record = _write_proposal_and_read(tmp_path, scene)
+    replacement = pe.replace_entry(record, "clip_1", "a fresh synthetic first prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, replacement, expected_identity=record.identity) is True
+    stored = pe.read_proposal(tmp_path, OWNER)
+    assert stored is not None
+    assert stored.identity == replacement.identity
+    assert stored.entries[0].prompt == "a fresh synthetic first prompt"
+    assert stored.entries[1] == record.entries[1]
+    assert pe.approval_matches(stored, replacement.identity) is True
+    assert pe.approval_matches(stored, original.identity) is False
+    # the existing newest-wins ring kept the previous record beside the new one
+    names = _record_names(tmp_path)
+    assert len(names) == 2
+    assert pe.record_stem(OWNER) + ".1.json" in names
+    assert not [name for name in names if name.endswith(".tmp")]
+
+
+def test_publish_proposal_refuses_a_stale_expected_identity_without_residue(tmp_path):
+    scene = _scene()
+    _original, record = _write_proposal_and_read(tmp_path, scene)
+    winner = pe.replace_entry(record, "clip_1", "the winning synthetic prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, winner, expected_identity=record.identity) is True
+    stored_bytes = _record_path(tmp_path).read_bytes()
+    stored_names = _record_names(tmp_path)
+    # a second writer still holding the old identity writes nothing at all
+    loser = pe.replace_entry(record, "clip_2", "the losing synthetic prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, loser, expected_identity=record.identity) is False
+    assert _record_path(tmp_path).read_bytes() == stored_bytes
+    assert _record_names(tmp_path) == stored_names
+    assert not list(pe.proposal_root(tmp_path).glob("*.tmp"))
+    assert pe.read_proposal(tmp_path, OWNER).identity == winner.identity
+    # a digest that was never the stored record is the same clean miss
+    other = pe.replace_entry(record, "clip_2", "another losing synthetic prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, other, expected_identity="b" * 64) is False
+    assert _record_path(tmp_path).read_bytes() == stored_bytes
+    assert _record_names(tmp_path) == stored_names
+
+
+def test_publish_proposal_with_no_expected_identity_requires_an_empty_store(tmp_path):
+    scene = _scene()
+    fresh = _proposal(scene)
+    assert pe.read_proposal(tmp_path, OWNER) is None
+    assert pe.publish_proposal(tmp_path, OWNER, fresh, expected_identity=None) is True
+    assert pe.read_proposal(tmp_path, OWNER) == fresh
+    later = pe.replace_entry(fresh, "clip_1", "a later synthetic prompt")
+    before_bytes = _record_path(tmp_path).read_bytes()
+    before_names = _record_names(tmp_path)
+    # once a record exists, a None base no longer matches anything
+    assert pe.publish_proposal(tmp_path, OWNER, later, expected_identity=None) is False
+    assert _record_path(tmp_path).read_bytes() == before_bytes
+    assert _record_names(tmp_path) == before_names
+
+
+def test_publish_proposal_propagates_a_hostile_write_failure_without_residue(tmp_path):
+    _proposal_value, record = _write_proposal_and_read(tmp_path, _scene())
+    before_bytes = _record_path(tmp_path).read_bytes()
+    before_names = _record_names(tmp_path)
+    hostile = dataclasses.replace(record, components={"brief": object()})
+    with pytest.raises(pe.EnhancementError):
+        pe.publish_proposal(tmp_path, OWNER, hostile, expected_identity=record.identity)
+    assert _record_path(tmp_path).read_bytes() == before_bytes
+    assert _record_names(tmp_path) == before_names
+    assert pe.read_proposal(tmp_path, OWNER) == record
+
+
+def _publish_with_one_retry(cache_root, owner, derive, *, expected_identity):
+    """The transaction policy the step pins around the store's compare-and-swap.
+
+    The store itself never raises on a mismatch, it returns ``False``.  The caller
+    re-resolves once from the freshly read record, and a second mismatch is the bounded
+    write failure.  ``derive`` receives the freshly read record (``None`` for a first
+    attempt that has no current record).
+    """
+    if pe.publish_proposal(cache_root, owner, derive(None), expected_identity=expected_identity):
+        return True
+    current = pe.read_proposal(cache_root, owner)
+    if pe.publish_proposal(
+        cache_root,
+        owner,
+        derive(current),
+        expected_identity=None if current is None else current.identity,
+    ):
+        return True
+    raise pe.EnhancementError(
+        "write", "The proposal record changed while the action was being published."
+    )
+
+
+def test_the_compare_and_swap_retry_recovers_from_one_concurrent_write(tmp_path):
+    _original, record = _write_proposal_and_read(tmp_path, _scene())
+    winner = pe.replace_entry(record, "clip_1", "the winner synthetic prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, winner, expected_identity=record.identity) is True
+
+    def derive(current):
+        source = record if current is None else current
+        return pe.replace_entry(source, "clip_2", "the retried synthetic prompt")
+
+    assert _publish_with_one_retry(tmp_path, OWNER, derive, expected_identity=record.identity) is True
+    stored = pe.read_proposal(tmp_path, OWNER)
+    assert stored is not None
+    assert stored.entries[1].prompt == "the retried synthetic prompt"
+    assert stored.entries[0].prompt == "the winner synthetic prompt"
+
+
+def test_two_consecutive_stale_attempts_surface_the_bounded_write_error(tmp_path):
+    _original, record = _write_proposal_and_read(tmp_path, _scene())
+    winner = pe.replace_entry(record, "clip_1", "the winner synthetic prompt")
+    assert pe.publish_proposal(tmp_path, OWNER, winner, expected_identity=record.identity) is True
+    before_names = _record_names(tmp_path)
+
+    def derive(current):
+        if current is not None:
+            # a competing writer wins the race between our re-resolve and our retry write
+            pe.write_proposal(
+                tmp_path,
+                OWNER,
+                pe.replace_entry(current, "clip_2", "the competing synthetic prompt"),
+            )
+        return pe.replace_entry(record, "clip_1", "the losing synthetic prompt")
+
+    with pytest.raises(pe.EnhancementError) as info:
+        _publish_with_one_retry(tmp_path, OWNER, derive, expected_identity=record.identity)
+    error = info.value
+    assert error.category == "write"
+    assert error.message
+    assert len(error.message) <= 400
+    assert "the losing synthetic prompt" not in error.message
+    stored = pe.read_proposal(tmp_path, OWNER)
+    assert stored is not None
+    assert stored.entries[1].prompt == "the competing synthetic prompt"
+    assert stored.entries[0].prompt == "the winner synthetic prompt"
+    assert not list(pe.proposal_root(tmp_path).glob("*.tmp"))
+    # the two failed attempts wrote nothing of their own; only the competing write rotated
+    assert len(_record_names(tmp_path)) == len(before_names)
+
+
+def test_action_plan_prepare_completes_coverage_with_the_zero_call_rule(tmp_path):
+    scene = _scene()
+    eligible = pe.eligible_clip_ids(scene["clips"])
+    _proposal_value, record = _write_proposal_and_read(tmp_path, scene)
+    reuse = pe.action_plan(
+        record, base_fingerprint=_base(scene), eligible=eligible, action=_prepare_action()
+    )
+    assert reuse == {
+        "requested_ids": (),
+        "write": "none",
+        "replace_clip_id": None,
+        "expected_identity": record.identity,
+    }
+    assert pe.request_required(reuse) is False
+
+    # a current record with one uncovered eligible clip: supplement exactly that id
+    partial = _proposal(scene, entries=[("clip_1", "synthetic prompt for clip_1")])
+    pe.write_proposal(tmp_path, OWNER, partial)
+    partial_record = pe.read_proposal(tmp_path, OWNER)
+    supplement = pe.action_plan(
+        partial_record, base_fingerprint=_base(scene), eligible=eligible, action=_prepare_action()
+    )
+    assert supplement["requested_ids"] == ("clip_2",)
+    assert supplement["write"] == "merge"
+    assert supplement["replace_clip_id"] is None
+    assert supplement["expected_identity"] == partial_record.identity
+    assert pe.request_required(supplement) is True
+
+    # a base edit makes the whole eligible set a full request bound to the stored record
+    edited = copy.deepcopy(scene)
+    edited["brief"] = "an edited synthetic brief"
+    full = pe.action_plan(
+        partial_record, base_fingerprint=_base(edited), eligible=eligible, action=_prepare_action()
+    )
+    assert full["requested_ids"] == eligible
+    assert full["write"] == "full"
+    assert full["replace_clip_id"] is None
+    assert full["expected_identity"] == partial_record.identity
+    assert pe.request_required(full) is True
+
+    # no record at all: full over every eligible id, publishing only into an empty store
+    first = pe.action_plan(
+        None, base_fingerprint=_base(scene), eligible=eligible, action=_prepare_action()
+    )
+    assert first["requested_ids"] == eligible
+    assert first["write"] == "full"
+    assert first["expected_identity"] is None
+
+
+def test_action_plan_regenerate_all_requests_every_eligible_id(tmp_path):
+    scene = _scene()
+    eligible = ("clip_1", "clip_2")
+    _proposal_value, record = _write_proposal_and_read(tmp_path, scene)
+    plan = pe.action_plan(
+        record,
+        base_fingerprint=_base(scene),
+        eligible=eligible,
+        action=_regenerate_action(pe.SCOPE_ALL),
+    )
+    assert plan["requested_ids"] == eligible
+    assert plan["write"] == "full"
+    assert plan["replace_clip_id"] is None
+    assert plan["expected_identity"] == record.identity
+    assert pe.request_required(plan) is True
+
+    fresh = pe.action_plan(
+        None,
+        base_fingerprint=_base(scene),
+        eligible=eligible,
+        action=_regenerate_action(pe.SCOPE_ALL),
+    )
+    assert fresh["requested_ids"] == eligible
+    assert fresh["write"] == "full"
+    assert fresh["expected_identity"] is None
+
+    # an empty eligible set asks for nothing, so no provider call is possible
+    empty = pe.action_plan(
+        None, base_fingerprint=_base(scene), eligible=(), action=_regenerate_action(pe.SCOPE_ALL)
+    )
+    assert empty["requested_ids"] == ()
+    assert pe.request_required(empty) is False
+
+
+def test_action_plan_regenerate_one_clip_replaces_exactly_that_entry(tmp_path):
+    scene = _scene()
+    _proposal_value, record = _write_proposal_and_read(tmp_path, scene)
+    plan = pe.action_plan(
+        record,
+        base_fingerprint=_base(scene),
+        eligible=("clip_1", "clip_2"),
+        action=_regenerate_action("clip_2"),
+    )
+    assert plan == {
+        "requested_ids": ("clip_2",),
+        "write": "replace",
+        "replace_clip_id": "clip_2",
+        "expected_identity": record.identity,
+    }
+    assert pe.request_required(plan) is True
+
+
+@pytest.mark.parametrize(
+    "record_kind,eligible,target",
+    [
+        ("none", ("clip_1", "clip_2"), "clip_1"),
+        ("stale", ("clip_1", "clip_2"), "clip_1"),
+        ("incomplete", ("clip_1", "clip_2", "clip_3"), "clip_2"),
+        ("validated-target", ("clip_1",), "clip_2"),
+    ],
+    ids=["no-record", "stale-record", "incomplete-coverage", "validated-target"],
+)
+def test_action_plan_refuses_an_unsupported_one_clip_regeneration(
+    tmp_path, record_kind, eligible, target
+):
+    scene = _scene()
+    base = _base(scene)
+    record = None
+    stored_bytes = None
+    if record_kind == "stale":
+        _proposal_value, record = _write_proposal_and_read(tmp_path, scene)
+        stored_bytes = _record_path(tmp_path).read_bytes()
+        edited = copy.deepcopy(scene)
+        edited["brief"] = "an edited synthetic brief"
+        base = _base(edited)
+    elif record_kind == "incomplete":
+        partial = _proposal(scene, entries=[("clip_1", "synthetic prompt for clip_1")])
+        pe.write_proposal(tmp_path, OWNER, partial)
+        record = pe.read_proposal(tmp_path, OWNER)
+        stored_bytes = _record_path(tmp_path).read_bytes()
+    elif record_kind == "validated-target":
+        _proposal_value, record = _write_proposal_and_read(
+            tmp_path, scene, entries=[("clip_1", "synthetic prompt for clip_1")]
+        )
+        stored_bytes = _record_path(tmp_path).read_bytes()
+    with pytest.raises(pe.ValidationError) as info:
+        pe.action_plan(
+            record, base_fingerprint=base, eligible=eligible, action=_regenerate_action(target)
+        )
+    assert info.value.category == "coverage"
+    assert info.value.message
+    assert len(info.value.message) <= 400
+    # the refusal requests nothing and writes nothing
+    if stored_bytes is not None:
+        assert _record_path(tmp_path).read_bytes() == stored_bytes
+
+
+def test_action_plan_refuses_a_carrier_that_names_no_manual_action():
+    for action in (None, {"kind": "auto", "token": "t-1"}, {"kind": "empty"}, {"kind": "approval", "identity": "a" * 64}):
+        with pytest.raises(pe.ConfigurationError) as info:
+            pe.action_plan(
+                None,
+                base_fingerprint=_base(_scene()),
+                eligible=("clip_1", "clip_2"),
+                action=action,
+            )
+        assert info.value.category == "carrier"
+
+
+def test_the_transaction_introduces_no_seed_and_no_prompt_text_beyond_the_target(tmp_path):
+    scene = _scene()
+    original = _proposal(scene)
+    reseeded = copy.deepcopy(scene)
+    for clip in reseeded["clips"]:
+        clip["seed"] = clip["seed"] + 1000
+    assert _base(reseeded) == _base(scene)
+    replaced = pe.replace_entry(original, "clip_2", "an explicit replacement synthetic beat")
+    peers = [entry for entry in replaced.entries if entry.clip_id != "clip_2"]
+    originals = [entry for entry in original.entries if entry.clip_id != "clip_2"]
+    assert peers == originals
+    assert replaced.identity == pe.proposal_identity(
+        base_fingerprint=replaced.base_fingerprint, entries=replaced.entries
+    )
+    assert replaced.identity != original.identity
+    for shape in (
+        pe.parse_carrier(_carrier_text({"kind": "auto", "token": "t-1"})),
+        pe.parse_carrier(_carrier_text({"kind": "prepare", "scope": "all", "nonce": "n-1"})),
+        pe.parse_carrier(_carrier_text({"kind": "regenerate", "scope": "clip_2", "nonce": "n-2"})),
+    ):
+        assert "seed" not in shape
+    # the stored record is the only state and it carries no seed member either
+    pe.write_proposal(tmp_path, OWNER, replaced)
+    payload = json.loads(_record_path(tmp_path).read_text(encoding="utf-8"))
+    assert "seed" not in json.dumps(payload)
+    assert payload["identity"] == replaced.identity
+
+
+# --------------------------------------------------------------------------------------
 # no side effects, no environment
 # --------------------------------------------------------------------------------------
 def test_pure_calls_create_no_files(tmp_path):
@@ -1876,6 +2401,95 @@ def test_parse_response_rejects_malformed_bodies_without_echoing_them(body):
         "image_url",
     ):
         assert marker not in message
+
+
+# --------------------------------------------------------------------------------------
+# explicit provider truncation and refusal are rejected before content extraction (R1-B3)
+# --------------------------------------------------------------------------------------
+TRUNCATED_ENTRY_PROMPT = "provider-body-marker synthetic one"
+
+
+def _chat_envelope_with(content, **choice_fields):
+    """A Chat Completions envelope with extra choice members (e.g. ``finish_reason``)."""
+    choice = {"message": {"role": "assistant", "content": content}}
+    choice.update(choice_fields)
+    return json.dumps({"choices": [choice]}).encode("utf-8")
+
+
+def _truncatable_answer():
+    return json.dumps({"prompts": [{"clip_id": "clip_1", "prompt": TRUNCATED_ENTRY_PROMPT}]})
+
+
+@pytest.mark.parametrize("finish_reason", pe.TRUNCATING_FINISH_REASONS)
+def test_an_explicitly_truncated_completion_is_rejected_before_parsing(finish_reason):
+    content = _truncatable_answer()
+    # the successor-grade oracle: this body is a complete, valid entries object
+    assert [entry.clip_id for entry in pe.parse_response(_chat_envelope(content))] == ["clip_1"]
+    with pytest.raises(pe.ValidationError) as info:
+        pe.parse_response(_chat_envelope_with(content, finish_reason=finish_reason))
+    error = info.value
+    assert error.category == "response"
+    assert finish_reason in error.message
+    assert TRUNCATED_ENTRY_PROMPT not in error.message
+    assert "provider-body-marker" not in error.message
+    assert len(error.message) <= 400
+    # decided before content extraction: the reported reason wins over an unreadable body
+    with pytest.raises(pe.ValidationError) as info:
+        pe.parse_response(_chat_envelope_with(42, finish_reason=finish_reason))
+    assert finish_reason in info.value.message
+    # the closed-set comparison normalizes case and padding
+    with pytest.raises(pe.ValidationError) as info:
+        pe.parse_response(
+            _chat_envelope_with(content, finish_reason="  " + finish_reason.upper() + " ")
+        )
+    assert finish_reason in info.value.message
+
+
+def test_an_explicit_refusal_field_is_rejected_even_with_a_complete_body():
+    content = _truncatable_answer()
+    for refusal in ("I cannot produce that.", True):
+        body = _chat_envelope_with(
+            content, message={"role": "assistant", "content": content, "refusal": refusal}
+        )
+        with pytest.raises(pe.ValidationError) as info:
+            pe.parse_response(body)
+        assert info.value.category == "response"
+        assert info.value.message
+        assert len(info.value.message) <= 400
+        assert "I cannot produce that." not in info.value.message
+        assert "provider-body-marker" not in info.value.message
+    # the choice-level refusal field is the same rule
+    with pytest.raises(pe.ValidationError) as info:
+        pe.parse_response(_chat_envelope_with(content, refusal=True))
+    assert info.value.category == "response"
+    assert "provider-body-marker" not in info.value.message
+    # a blank refusal is not a refusal and leaves today's parsing untouched
+    blank = _chat_envelope_with(
+        content, message={"role": "assistant", "content": content, "refusal": ""}
+    )
+    assert [entry.clip_id for entry in pe.parse_response(blank)] == ["clip_1"]
+
+
+def test_a_normal_finish_reason_or_none_at_all_still_parses_as_today():
+    content = _truncatable_answer()
+    expected = (pe.ProposalEntry("clip_1", TRUNCATED_ENTRY_PROMPT),)
+    assert pe.parse_response(_chat_envelope_with(content, finish_reason="stop")) == expected
+    assert pe.parse_response(_chat_envelope_with(content, finish_reason="STOP ")) == expected
+    assert pe.parse_response(_chat_envelope_with(content, finish_reason=None)) == expected
+    assert pe.parse_response(_chat_envelope_with(content, finish_reason="tool_calls")) == expected
+    # a non-string finish reason is never a truncation
+    assert pe.parse_response(_chat_envelope_with(content, finish_reason=7)) == expected
+    # the key being absent is the compatibility half of the rule
+    assert pe.parse_response(_chat_envelope(content)) == expected
+
+
+def test_a_truncated_provider_answer_never_reaches_entry_validation():
+    transport = _RecordingTransport(_chat_envelope_with(_truncatable_answer(), finish_reason="length"))
+    with pytest.raises(pe.ValidationError) as info:
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=_env())
+    assert info.value.category == "response"
+    assert "length" in info.value.message
+    assert len(transport.calls) == 1
 
 
 # --------------------------------------------------------------------------------------

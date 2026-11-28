@@ -50,6 +50,17 @@ PROPOSAL_KEEP = 2
 PROPOSAL_MAX_BYTES = 2_000_000
 MAX_ENTRY_CHARS = 8000
 
+# Closed grammar of the one-shot ``enhancement_approval`` carrier envelope.  A carrier is
+# either empty (an ordinary cacheable submission), a current proposal identity (an approved
+# Manual render), an Automatic Run token, or exactly one Manual prompt-only action.  Every
+# other non-empty value is a named configuration refusal; the bounds below keep a hand-edited
+# widget value from becoming an unbounded message or a provider request.
+CARRIER_KINDS = ("prepare", "regenerate", "auto")
+SCOPE_ALL = "all"
+MAX_CARRIER_CHARS = 4096
+MAX_CARRIER_TOKEN_CHARS = 128
+MAX_CARRIER_SCOPE_CHARS = 256
+
 # The closed set of sanitized stale-change categories.  No free text is ever produced.
 CHANGE_BRIEF = "brief"
 CHANGE_SYSTEM_PROMPT = "system prompt"
@@ -442,6 +453,53 @@ def merge_coverage(proposal, new_entries) -> Proposal:
     )
 
 
+def replace_entry(proposal, clip_id, prompt) -> Proposal:
+    """One-entry replacement: only the target entry changes, every peer stays byte-identical.
+
+    The entry order is preserved, ``schema_version``/``base_fingerprint``/``components`` are
+    carried over because the base did not change, and ``identity`` is recomputed so a
+    previous identity can never start a generation.  The argument is never mutated and
+    nothing touches disk.  An uncovered clip, an empty prompt and a prompt over the existing
+    output bound (``MAX_OUTPUT_PROMPT_CHARS``, the same bound ``validate_entries`` enforces)
+    are refused instead of being written or silently dropped.
+    """
+    target = _text(clip_id)
+    entries = tuple(getattr(proposal, "entries", ()) or ())
+    index = None
+    for position, entry in enumerate(entries):
+        if target and _text(getattr(entry, "clip_id", "")) == target:
+            index = position
+            break
+    if index is None:
+        raise ValidationError("coverage", "The proposal has no entry for the clip to replace.")
+    replacement = _text(prompt)
+    if not replacement.strip():
+        raise ValidationError(
+            "coverage", f"The replacement prompt for clip {target} is empty."
+        )
+    if len(replacement) > MAX_OUTPUT_PROMPT_CHARS:
+        raise ValidationError(
+            "coverage",
+            f"The replacement prompt for clip {target} is {len(replacement)} characters; the "
+            f"limit is {MAX_OUTPUT_PROMPT_CHARS}.",
+        )
+    replaced_entries = tuple(
+        ProposalEntry(clip_id=_text(getattr(entry, "clip_id", "")), prompt=replacement)
+        if position == index
+        else entry
+        for position, entry in enumerate(entries)
+    )
+    return Proposal(
+        schema_version=proposal.schema_version,
+        base_fingerprint=proposal.base_fingerprint,
+        entries=replaced_entries,
+        identity=proposal_identity(
+            base_fingerprint=proposal.base_fingerprint, entries=replaced_entries
+        ),
+        components=proposal.components,
+    )
+
+
 # --------------------------------------------------------------------------------------
 # approval comparison
 # --------------------------------------------------------------------------------------
@@ -549,6 +607,157 @@ def request_required(verdict) -> bool:
     if not isinstance(verdict, Mapping):
         return False
     return bool(verdict.get("requested_ids") or ())
+
+
+# --------------------------------------------------------------------------------------
+# carrier envelope grammar and prompt-only scope routing
+# --------------------------------------------------------------------------------------
+def _carrier_member(value, limit: int, label: str) -> str:
+    """One required non-blank, bounded carrier member; the refusal never echoes it."""
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError(
+            "carrier", f"The enhancement approval envelope carries no {label}."
+        )
+    if len(value) > limit:
+        raise ConfigurationError(
+            "carrier",
+            f"The enhancement approval envelope {label} is longer than the {limit}-character "
+            "limit.",
+        )
+    return value
+
+
+def parse_carrier(value) -> Mapping[str, str]:
+    """Parse the one-shot ``enhancement_approval`` carrier into its closed-set shape.
+
+    Exactly four shapes are accepted: ``{"kind": "empty"}`` for an empty or whitespace
+    value (an ordinary cacheable submission), ``{"kind": "approval", "identity": ...}`` for
+    a current proposal identity, ``{"kind": "auto", "token": ...}`` for one deliberate
+    Automatic Run, and ``{"kind": "prepare"|"regenerate", "scope": ..., "nonce": ...}`` for
+    the Manual prompt-only action.  Every other non-empty value is refused as a bounded
+    ``ConfigurationError("carrier", ...)`` whose message never echoes the value.
+
+    This is usable from the Extender's lazy hook: it reads no environment, writes no file,
+    makes no provider call, and a JSON-decodable but semantically unknown value can only
+    fail through the typed configuration error above.
+    """
+    text = _text(value).strip()
+    if not text:
+        return {"kind": "empty"}
+    if len(text) > MAX_CARRIER_CHARS:
+        raise ConfigurationError(
+            "carrier",
+            f"The enhancement approval value is longer than the {MAX_CARRIER_CHARS}-character "
+            "limit.",
+        )
+    if _is_digest(text):
+        return {"kind": "approval", "identity": text}
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        raise ConfigurationError(
+            "carrier",
+            "The enhancement approval value is neither a proposal identity nor a JSON action "
+            "envelope.",
+        ) from None
+    if not isinstance(payload, Mapping):
+        raise ConfigurationError(
+            "carrier", "The enhancement approval envelope is not a JSON object."
+        )
+    kind = payload.get("kind")
+    if not isinstance(kind, str) or kind not in CARRIER_KINDS:
+        raise ConfigurationError(
+            "carrier", "The enhancement approval envelope names an unrecognised action."
+        )
+    if kind == "auto":
+        if set(payload) - {"kind", "token"}:
+            raise ConfigurationError(
+                "carrier", "The Automatic enhancement envelope carries an unexpected member."
+            )
+        return {
+            "kind": "auto",
+            "token": _carrier_member(
+                payload.get("token"), MAX_CARRIER_TOKEN_CHARS, "Automatic run token"
+            ),
+        }
+    if set(payload) - {"kind", "scope", "nonce"}:
+        raise ConfigurationError(
+            "carrier",
+            "The Manual enhancement envelope carries a member outside its kind, scope and "
+            "nonce.",
+        )
+    return {
+        "kind": kind,
+        "scope": _carrier_member(payload.get("scope"), MAX_CARRIER_SCOPE_CHARS, "action scope"),
+        "nonce": _carrier_member(payload.get("nonce"), MAX_CARRIER_TOKEN_CHARS, "action nonce"),
+    }
+
+
+def _record_identity(record) -> str | None:
+    """The stored record's identity, or ``None`` when no record was current."""
+    identity = getattr(record, "identity", None)
+    return identity if _is_digest(identity) else None
+
+
+def _plan(requested_ids, write: str, replace_clip_id, expected_identity) -> dict:
+    return {
+        "requested_ids": tuple(requested_ids or ()),
+        "write": write,
+        "replace_clip_id": replace_clip_id,
+        "expected_identity": expected_identity,
+    }
+
+
+def action_plan(record, *, base_fingerprint, eligible, action) -> Mapping[str, Any]:
+    """The prompt-only action plan: what to request and how a result may be published.
+
+    ``prepare`` completes the current record's coverage (``reuse``, ``supplement`` or
+    ``full``, exactly the :func:`resolve_proposal` verdict), while ``regenerate`` requests
+    either the whole eligible set in one call or exactly one clip that the current record
+    already covers.  ``request_required`` on the result stays the single zero-call rule, so
+    an empty requested set can never call the provider.
+
+    A one-clip regeneration the current record cannot support is refused here with no ids
+    requested, so nothing is ever requested for a proposal the user is not looking at; a
+    validated clip is never a regeneration target because it is already outside
+    ``eligible_clip_ids``.  The returned ``expected_identity`` is the identity of the record
+    this plan was derived from (``None`` when no record was current), which is what
+    :func:`publish_proposal` compares before it replaces it.  Pure: no I/O, no provider
+    call, no environment read.
+    """
+    if not isinstance(action, Mapping) or action.get("kind") not in ("prepare", "regenerate"):
+        raise ConfigurationError(
+            "carrier", "The enhancement approval envelope names no Manual prompt-only action."
+        )
+    requested = tuple(str(clip_id) for clip_id in (eligible or ()))
+    expected_identity = _record_identity(record)
+    kind = action.get("kind")
+    if kind == "prepare":
+        verdict = resolve_proposal(
+            record, base_fingerprint=base_fingerprint, eligible=requested
+        )
+        if verdict["action"] == "reuse":
+            return _plan((), "none", None, expected_identity)
+        write = "merge" if verdict["action"] == "supplement" else "full"
+        return _plan(verdict["requested_ids"], write, None, expected_identity)
+    scope = action.get("scope")
+    if scope == SCOPE_ALL:
+        return _plan(requested, "full", None, expected_identity)
+    clip_id = _text(scope).strip()
+    verdict = resolve_proposal(record, base_fingerprint=base_fingerprint, eligible=requested)
+    if verdict["action"] != "reuse":
+        raise ValidationError(
+            "coverage",
+            "A single-clip regeneration needs a current, complete proposal; prepare the "
+            "prompts first.",
+        )
+    if clip_id not in requested or clip_id not in set(covered_clip_ids(record)):
+        raise ValidationError(
+            "coverage",
+            "That clip cannot be regenerated: it is validated, outside the eligible set, or "
+            "not covered by the current proposal.",
+        )
+    return _plan((clip_id,), "replace", clip_id, expected_identity)
 
 
 # --------------------------------------------------------------------------------------
@@ -738,6 +947,25 @@ def write_proposal(cache_root, owner, proposal) -> None:
         raise EnhancementError("write", "Proposal record could not be written.") from None
 
 
+def publish_proposal(cache_root, owner, proposal, *, expected_identity) -> bool:
+    """Compare-and-swap publication of one proposal record.
+
+    The write happens only when the record the proposal was derived from is still the
+    stored one: the current record's identity must equal ``expected_identity``, and
+    ``None`` means "no record was current".  A mismatch returns ``False`` and writes
+    nothing at all - no temp file, no ring rotation, no partial record - so the caller can
+    re-resolve once and surface a bounded write error on a second mismatch.  On a match the
+    existing atomic, bounded, newest-wins writer is reused unchanged, so the stored record
+    format (and every record written by earlier code) stays readable and recomputable.
+    """
+    current = read_proposal(cache_root, owner)
+    current_identity = current.identity if current is not None else None
+    if current_identity != expected_identity:
+        return False
+    write_proposal(cache_root, owner, proposal)
+    return True
+
+
 # --------------------------------------------------------------------------------------
 # provider configuration: fixed destination, credential read at call time
 # --------------------------------------------------------------------------------------
@@ -754,6 +982,12 @@ MAX_REQUEST_BYTES = 24_000_000
 # mirroring ``extender.py:155-156`` ``MAX_IMAGE_REFS`` - not a per-request total.
 MAX_IMAGES_PER_GENERATION = 9
 MAX_OUTPUT_PROMPT_CHARS = 8000
+
+# Explicit provider completion states whose text is not a complete answer (R1-B3).  The
+# values are compared lowercased and stripped; an absent, ``null`` or unknown reason keeps
+# today's content extraction, because a provider that omits the field is not a provider
+# that truncated the answer.
+TRUNCATING_FINISH_REASONS = ("length", "content_filter", "refusal")
 
 # Tag syntax mirrors conditioning exactly (``extender.py:2428-2430``, ``extender.py:2131``):
 # case-insensitive with any run of whitespace before the ordinal.
@@ -1256,6 +1490,40 @@ def build_request_body(scene, requested_ids) -> bytes:
 # --------------------------------------------------------------------------------------
 # response parsing: envelope, fences, first balanced JSON object
 # --------------------------------------------------------------------------------------
+def _is_refusal_field(value) -> bool:
+    """An explicit provider refusal: a non-empty string or a boolean ``True``."""
+    if value is True:
+        return True
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _reject_incomplete_choice(choice) -> None:
+    """Refuse an explicitly truncated or refused completion before content extraction.
+
+    Only an explicit signal is refused: a ``finish_reason`` in
+    ``TRUNCATING_FINISH_REASONS`` (compared lowercased and stripped) or a non-empty
+    ``message.refusal`` / ``choice.refusal``.  An absent, ``null`` or unknown reason keeps
+    today's parsing path, and no refusal ever echoes the provider body.
+    """
+    finish_reason = choice.get("finish_reason")
+    if isinstance(finish_reason, str):
+        normalized = finish_reason.strip().lower()
+        if normalized in TRUNCATING_FINISH_REASONS:
+            raise ValidationError(
+                "response",
+                f"The provider response is not complete: it reported the finish reason "
+                f"{normalized}.",
+            )
+    message = choice.get("message")
+    refusals = [choice.get("refusal")]
+    if isinstance(message, Mapping):
+        refusals.append(message.get("refusal"))
+    if any(_is_refusal_field(value) for value in refusals):
+        raise ValidationError(
+            "response", "The provider response was refused instead of answering."
+        )
+
+
 def _response_content(payload) -> str:
     if not isinstance(payload, Mapping):
         raise ValidationError("response", "The provider response was not a JSON object.")
@@ -1265,6 +1533,10 @@ def _response_content(payload) -> str:
     choice = choices[0]
     if not isinstance(choice, Mapping):
         raise ValidationError("response", "The provider response choice was not an object.")
+    # An explicitly truncated or refused completion is never presented as full text: the
+    # decision is made before any content extraction, so a truncated-but-parseable body can
+    # never be validated as a complete entries set.  Absence of the field is not truncation.
+    _reject_incomplete_choice(choice)
     message = choice.get("message")
     if not isinstance(message, Mapping):
         raise ValidationError("response", "The provider response carried no message.")

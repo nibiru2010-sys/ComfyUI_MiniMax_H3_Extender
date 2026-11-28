@@ -163,6 +163,7 @@ NEW_INPUT_ORDER = [
     "enhancement_model",
     "enhancement_refresh",
     "enhancement_approval",
+    "bulk_randomize_seeds",
 ]
 
 
@@ -1811,6 +1812,8 @@ def test_input_types_socket_order_pin():
     assert refresh[1]["default"] == 0 and refresh[1]["min"] == 0
     approval = declared["optional"]["enhancement_approval"]
     assert approval[0] == "STRING" and approval[1]["default"] == ""
+    seeds = declared["optional"]["bulk_randomize_seeds"]
+    assert seeds[0] == "BOOLEAN" and seeds[1]["default"] is False
 
 
 # --------------------------------------------------------------------------------------
