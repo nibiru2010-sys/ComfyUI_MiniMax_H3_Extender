@@ -934,5 +934,1374 @@ class LegacyAudioPlanParityTests(unittest.TestCase):
         self.assertEqual(writes, [], f"the wrapper must not write: {writes}")
 
 
+# ---------------------------------------------------------------------------
+# run()-level render seam (plan step CA01-04)
+# ---------------------------------------------------------------------------
+#
+# The real ``run()`` is loaded as ``<pkg>.ref2va_independent`` under the fake
+# host package above plus a fake ``<pkg>.motion_context_disk``; the cache/store
+# surface (``sync_manifest``, ``cache_full_batch_plan``, ``drop_cached_ids``,
+# ``set_validation``, ``store_segment``) is replaced on the loaded module by an
+# in-memory store, so no file is created and no torch/ComfyUI import happens.
+# The pure host helpers ``run()`` calls are AST-extracted from ``extender.py``
+# exactly like the seam helpers above, so the card-derived standalone-audio
+# plan, the local-ref normalizer and the frame math are the real ones.
+
+RESOLVED_WIDTH = 640
+RESOLVED_HEIGHT = 368
+
+HOST_HELPERS = (
+    "_normalize_local_refs",
+    "_normalize_ref_descriptors",
+    "_normalize_ref_descriptor",
+    "_normalize_media_descriptor",
+    "_ref_id_is_safe",
+    "_build_standalone_audio_clip_plan",
+    "_select_standalone_audio_refs_for_prompt",
+    "_duration_to_frames",
+    "_align_frame_count",
+    "_refs_signature",
+    "_reference_count",
+)
+
+
+def content_id(label):
+    """A 64-hex content id, the only form ``_ref_id_is_safe`` accepts."""
+    return hashlib.sha256(str(label).encode("utf-8")).hexdigest()
+
+
+def host_namespace():
+    """AST-extract the pure host helpers ``run()`` calls (no torch import)."""
+    import math
+    import re
+
+    tree = ast.parse((ROOT / "extender.py").read_text(encoding="utf-8"))
+    wanted = set(HOST_HELPERS)
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
+    ]
+    nodes += [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "_AUDIO_TAG_RE"
+            for target in node.targets
+        )
+    ]
+    namespace = {
+        "math": math,
+        "re": re,
+        "hashlib": hashlib,
+        "json": json,
+        "FPS": FPS,
+        "MAX_IMAGE_REFS": MAX_PICTURE_REFS,
+        "MAX_VIDEO_REFS": MAX_VIDEO_REFS,
+        "MAX_STANDALONE_AUDIO_REFS": MAX_STANDALONE_AUDIO_REFS,
+        "LOCAL_REFS_VERSION": 1,
+        "REFS_JSON_VERSION": 2,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "extender.py", "exec"), namespace)
+    missing = sorted(name for name in wanted if name not in namespace)
+    if missing:
+        raise KeyError(f"extender.py does not define the pure host helper(s): {missing}")
+    return namespace
+
+
+class _Recorder:
+    """``_LOG`` stand-in recording the renderer's info/warning calls."""
+
+    def __init__(self):
+        self.infos = []
+        self.warnings = []
+
+    def info(self, message, *args):
+        self.infos.append((message, args))
+
+    def warning(self, message, *args):
+        self.warnings.append((message, args))
+
+    def warning_texts(self):
+        return [message % args if args else message for message, args in self.warnings]
+
+
+def picture(label):
+    return {"id": content_id(label)}
+
+
+def shared_refs(*labels):
+    values = [picture(label) if label else None for label in labels]
+    values += [None] * (MAX_PICTURE_REFS - len(values))
+    return values
+
+
+def make_clip(clip_id, prompt="", *, duration=1.0, seed=7, validated=False, local_refs=None):
+    cfg = {
+        "id": clip_id,
+        "prompt": prompt,
+        "duration": float(duration),
+        "seed": int(seed),
+        "validated": bool(validated),
+    }
+    if local_refs is not None:
+        cfg["local_refs"] = copy.deepcopy(local_refs)
+    return cfg
+
+
+def local_media(label, kind):
+    return {"id": content_id(label), "kind": kind, "original_name": f"{label}.{kind}"}
+
+
+def clip_local_audio(label):
+    return {"audios": [{"slot": 1, "media": local_media(label, "audio")}]}
+
+
+def clip_local_picture(label, slot=3):
+    return {"images": [{"slot": slot, "ref": picture(label)}]}
+
+
+class RenderSeamHarness:
+    """Fake host package, fake disk module and an in-memory Ref2VA cache.
+
+    ``_write_json_atomic`` updates the in-memory manifest that
+    ``_load_manifest_from_paths`` hands back, so a single-clip drop followed by
+    a reload behaves exactly like the on-disk flow while nothing is written.
+    """
+
+    def __init__(self, manifest=None):
+        self.owner = "ca01-render-owner"
+        self.data_path = Path("ca01-mem-cache")
+        self.manifest_path = Path("ca01-mem-cache") / "manifest.json"
+        self.manifest = copy.deepcopy(manifest if manifest is not None else {"segments": []})
+        self.log = _Recorder()
+        self.progress = []
+        self.sampled = []
+        self.conditioning = []
+        self.shared_refs_calls = []
+        self.standalone_audio_calls = []
+        self.state_clips = []
+        self.dropped = []
+        self.cache_plan_calls = []
+        self.stored = []
+        self.ref_pack_imports = []
+        self.prompt_pack_imports = []
+        self.cleanups = []
+        self.local_video_loads = []
+        self.local_audio_loads = []
+        self.missing_media_ids = set()
+        self.local_audio_values = {}
+        self.resolver_calls = []
+        self.identity_calls = []
+        self.provenance_calls = []
+        self.decision_calls = []
+        self.host = host_namespace()
+
+        self.package = types.ModuleType(PKG)
+        self.package.__path__ = []
+        self.extender = types.ModuleType(PKG + ".extender")
+        self.disk = types.ModuleType(PKG + ".motion_context_disk")
+        self._install_extender()
+        self._install_disk()
+        sys.modules[PKG] = self.package
+        sys.modules[PKG + ".extender"] = self.extender
+        sys.modules[PKG + ".motion_context_disk"] = self.disk
+        self.module = None
+
+    # -- lifecycle ---------------------------------------------------------
+    def load(self):
+        spec = importlib.util.spec_from_file_location(
+            PKG + ".ref2va_independent", ROOT / "ref2va_independent.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        module.sync_manifest = self.sync_manifest
+        module.cache_full_batch_plan = self.cache_full_batch_plan
+        module.drop_cached_ids = self.drop_cached_ids
+        module.set_validation = self.set_validation
+        module.store_segment = self.store_segment
+        self.module = module
+        self.trace()
+        return module
+
+    def cleanup(self):
+        for name in (
+            PKG + ".ref2va_independent",
+            PKG + ".motion_context_disk",
+            PKG + ".extender",
+            PKG,
+        ):
+            sys.modules.pop(name, None)
+
+    def reset(self):
+        for name in (
+            "progress", "sampled", "conditioning", "shared_refs_calls",
+            "standalone_audio_calls", "state_clips", "dropped", "cache_plan_calls",
+            "stored", "ref_pack_imports", "prompt_pack_imports", "cleanups",
+            "local_video_loads", "local_audio_loads", "resolver_calls",
+            "identity_calls", "provenance_calls", "decision_calls",
+        ):
+            getattr(self, name).clear()
+        self.log.infos.clear()
+        self.log.warnings.clear()
+
+    def trace(self):
+        """Record the seam-resolution calls ``run()`` makes (no behaviour change)."""
+        module = self.module
+        original_resolve = module.resolve_clip_slot_assignment
+        original_identity = module.effective_audio_identity
+        original_provenance = module.clip_render_provenance
+        original_decision = module.computed_reuse_decision
+
+        def resolve(**kwargs):
+            self.resolver_calls.append(int(kwargs.get("clip_index", -1)))
+            return original_resolve(**kwargs)
+
+        def identity(value):
+            self.identity_calls.append(value)
+            return original_identity(value)
+
+        def provenance(**kwargs):
+            self.provenance_calls.append(kwargs.get("applied_prompt"))
+            return original_provenance(**kwargs)
+
+        def decision(descriptor, **kwargs):
+            self.decision_calls.append(kwargs.get("current_provenance"))
+            return original_decision(descriptor, **kwargs)
+
+        module.resolve_clip_slot_assignment = resolve
+        module.effective_audio_identity = identity
+        module.clip_render_provenance = provenance
+        module.computed_reuse_decision = decision
+
+    # -- fake host adapter -------------------------------------------------
+    def _install_extender(self):
+        e = self.extender
+        e.FPS = FPS
+        e.MAX_MIXED_REF_ITEMS = MAX_MIXED_REF_ITEMS
+        e.MAX_STANDALONE_AUDIO_REFS = MAX_STANDALONE_AUDIO_REFS
+        e.MAX_VIDEO_REFS = MAX_VIDEO_REFS
+        e.BUILD = "test"
+        e._LOG = self.log
+        for name in HOST_HELPERS:
+            setattr(e, name, self.host[name])
+
+        e._parse_refs_json = lambda raw: self.host["_normalize_ref_descriptors"](
+            (raw if isinstance(raw, dict) else {}).get("refs") or []
+        )
+        e._normalize_external_ref_pack = (
+            lambda value: value if isinstance(value, dict) else None
+        )
+        e._local_picture_slot_reservations = lambda clips: []
+        e._sync_refs_from_ref_pack = (
+            lambda refs, pack, reserved=None: (list(refs), [], [])
+        )
+        e._refs_json = lambda refs: json.dumps({"refs": refs})
+        e._resolve_sample_sigmas = lambda sigmas, denoise: [1.0, 0.0]
+        e._prepare_continue_source_random_access = (
+            lambda data_path, manifest_path, manifest, clips,
+            continue_existing_video=None, continue_video_resize=None,
+            sequence_mode=None, owner=None: (manifest, None, None, None, False)
+        )
+        e._resolve_generation_resolution = (
+            lambda resolution_mode, megapixels, width, height, refs: {
+                "width": RESOLVED_WIDTH, "height": RESOLVED_HEIGHT, "mode": "manual",
+            }
+        )
+        e._resolution_from_manifest = (
+            lambda manifest: {"width": RESOLVED_WIDTH, "height": RESOLVED_HEIGHT}
+        )
+        e.target_dimensions = lambda width, height, scale: (width, height)
+        e._refine_settings_payload = (
+            lambda enabled, scale, steps, denoise, sigmas=None: {"enabled": bool(enabled)}
+        )
+        e._refine_settings_changed = lambda manifest, payload: False
+        e._state_json = self._state_json
+        e._pin_full_batch_export_profile = (
+            lambda manifest_path, manifest, run_mode, requested: (manifest, requested)
+        )
+        e._begin_batch_checkpoint = (
+            lambda manifest_path, manifest, run_mode: (manifest, None)
+        )
+        e._finish_batch_checkpoint = lambda manifest_path, manifest: manifest
+        e._interrupt_batch_checkpoint = (
+            lambda manifest_path, manifest, after, total: manifest
+        )
+        e._send_extender_progress = self._progress
+        e._send_extender_ref_pack_import = self._ref_pack_import
+        e._send_extender_prompt_pack_import = (
+            lambda owner, payload, count, source: self.prompt_pack_imports.append(count)
+        )
+        e._cleanup_full_batch_aimdo_between_clips = (
+            lambda label, index: self.cleanups.append(index)
+        )
+        e._normalize_color_adjustment = lambda value: {}
+        e._load_local_video_media = self._load_local_video_media
+        e._load_local_audio_media = self._load_local_audio_media
+        e._prepare_shared_refs = self._prepare_shared_refs
+        e._prepare_standalone_audio_refs = self._prepare_standalone_audio_refs
+        e._apply_per_clip_loras = (
+            lambda owner, model, clip, loras, index: (f"model-{index}", f"clip-{index}")
+        )
+        e._make_ref2va_conditioning = self._conditioning
+        e._sample_h3 = self._sample
+        e._refine_ref2va_sample = self._refine
+        e.MiniMaxH3MotionContextRAM = object
+
+    def _install_disk(self):
+        d = self.disk
+        d._load_manifest_from_paths = (
+            lambda data_path, manifest_path: copy.deepcopy(self.manifest)
+        )
+        d._write_json_atomic = self._write_json_atomic
+        d.clear_full_batch_interrupt = lambda owner, mode="ref2va": None
+        d.full_batch_interrupt_requested = (
+            lambda owner, mode="ref2va", consume=False: False
+        )
+        d._cache_size_mb = lambda data_path, manifest_path: 0.0
+
+    # -- recordings --------------------------------------------------------
+    def _state_json(self, clips, prompt_pack_signature="", generation_mode=None,
+                    motion_context=None, continue_existing_video=None,
+                    continue_video_resize=None):
+        self.state_clips.append(copy.deepcopy(clips))
+        return json.dumps({"clips": copy.deepcopy(clips)})
+
+    def _progress(self, owner, index, total, phase, text):
+        self.progress.append({"index": index, "phase": phase, "text": text})
+
+    def _ref_pack_import(self, owner, refs_json, imported, count, source, skipped_slots=None):
+        self.ref_pack_imports.append(
+            {"imported": list(imported), "skipped": list(skipped_slots or [])}
+        )
+
+    def _load_local_video_media(self, desc, frame_count, cache=None):
+        media_id = str((desc or {}).get("id") or "")
+        self.local_video_loads.append(media_id)
+        if media_id in self.missing_media_ids:
+            raise FileNotFoundError(
+                f"MiniMax H3 Extender: local video '{media_id}' is missing."
+            )
+        value = FakeVideo([f"{media_id}:{index}".encode() for index in range(2)])
+        if isinstance(cache, dict):
+            cache[("video", media_id, frame_count)] = value
+        return value
+
+    def _load_local_audio_media(self, desc, cache=None):
+        media_id = str((desc or {}).get("id") or "")
+        self.local_audio_loads.append(media_id)
+        if media_id in self.missing_media_ids:
+            raise FileNotFoundError(
+                f"MiniMax H3 Extender: local audio '{media_id}' is missing."
+            )
+        value = self.local_audio_values.get(media_id)
+        if value is None:
+            value = audio_value(hashlib.sha256(media_id.encode()).digest() * 4)
+            self.local_audio_values[media_id] = value
+        if isinstance(cache, dict):
+            cache[("audio", media_id)] = value
+        return value
+
+    def _prepare_shared_refs(self, vae, audio_vae, width, height, ref_image_size, refs,
+                             ref_videos=None, ref_video_fps=None, ref_video_audios=None,
+                             standalone_audio_count=0, frame_count=None,
+                             cached_image_blocks=None, cached_video_blocks=None):
+        picture_slots = [
+            index for index, value in enumerate(refs or [], start=1) if value is not None
+        ]
+        video_slots = [
+            index
+            for index, value in enumerate(ref_videos or [], start=1)
+            if value is not None
+        ]
+        self.shared_refs_calls.append({
+            "refs": list(refs or []),
+            "ref_videos": list(ref_videos or []),
+            "ref_video_fps": list(ref_video_fps or []),
+            "ref_video_audios": list(ref_video_audios or []),
+            "picture_slots": picture_slots,
+            "video_slots": video_slots,
+            "frame_count": frame_count,
+            "standalone_audio_count": standalone_audio_count,
+        })
+        items = [{"type": "image", "slot": slot} for slot in picture_slots]
+        items += [{"type": "video", "slot": slot} for slot in video_slots]
+        return items, list(range(len(items))), picture_slots, video_slots
+
+    def _prepare_standalone_audio_refs(self, audio_vae, ref_audios, clip_start_seconds,
+                                       clip_duration_seconds, cache=None,
+                                       full_audio_slots=None):
+        slots = [
+            index
+            for index, value in enumerate(ref_audios or [], start=1)
+            if value is not None
+        ]
+        self.standalone_audio_calls.append({
+            "audios": list(ref_audios or []),
+            "slots": slots,
+            "offsets": copy.deepcopy(clip_start_seconds),
+            "duration": clip_duration_seconds,
+            "full_audio_slots": sorted(int(slot) for slot in (full_audio_slots or ())),
+        })
+        items = [{"type": "audio", "slot": slot} for slot in slots]
+        return items, list(range(len(items))), slots
+
+    def _conditioning(self, clip_text_encoder, vae, prompt, width, height, frame_count,
+                      ref_items, ref_blocks, picture_slots, video_slots,
+                      active_audio_slots=None, audio_native_offset=0):
+        self.conditioning.append({
+            "prompt": prompt,
+            "picture_slots": list(picture_slots or []),
+            "video_slots": list(video_slots or []),
+            "active_audio_slots": list(active_audio_slots or []),
+            "audio_native_offset": int(audio_native_offset),
+            "frame_count": frame_count,
+        })
+        return (["positive"], ["latent"])
+
+    def _sample(self, clip_model, positive, latent, seed, sampler_name, scheduler,
+                steps, denoise, sigmas=None):
+        index = len(self.sampled)
+        self.sampled.append({"index": index, "seed": seed, "sampler": sampler_name})
+        return {"sample": index}
+
+    def _refine(self, **kwargs):
+        raise AssertionError("refine must not run in these tests")
+
+    # -- in-memory cache/store surface ------------------------------------
+    def _write_json_atomic(self, path, payload):
+        self.manifest = copy.deepcopy(payload)
+
+    def sync_manifest(self, owner_id, fps, clip_ids):
+        return self.data_path, self.manifest_path, copy.deepcopy(self.manifest)
+
+    def cache_full_batch_plan(self, owner_id, fps, clip_ids, clip_id, vae, *,
+                              audio_vae=None, export_profile=None,
+                              color_adjustment=None):
+        self.cache_plan_calls.append(str(clip_id))
+        return copy.deepcopy(self.manifest), {"video_cached": True}
+
+    def drop_cached_ids(self, owner_id, fps, clip_ids, drop_ids, preserve_preview=False):
+        drops = [str(value) for value in (drop_ids or []) if str(value)]
+        self.dropped.append(drops)
+        drop_set = set(drops)
+        segments = [
+            dict(item)
+            for item in self.manifest.get("segments", [])
+            if str(item.get("clip_id") or "") not in drop_set
+        ]
+        self.manifest = dict(self.manifest)
+        self.manifest["segments"] = segments
+        return self.data_path, self.manifest_path, copy.deepcopy(self.manifest)
+
+    def set_validation(self, owner_id, fps, clip_ids, validation_by_id,
+                       run_mode="full_batch"):
+        segments = [dict(item) for item in self.manifest.get("segments", [])]
+        for item in segments:
+            wanted = bool(validation_by_id.get(str(item.get("clip_id") or ""), False))
+            item["validated"] = wanted
+            if wanted:
+                item.pop("computed", None)
+        self.manifest = dict(self.manifest)
+        self.manifest["segments"] = segments
+        return (
+            {"status": "Ref2VA independent cache synchronized"},
+            copy.deepcopy(self.manifest),
+        )
+
+    def store_segment(self, owner_id, fps, clip_ids, clip_index, clip_id, samples,
+                      **kwargs):
+        self.stored.append({
+            "clip_id": str(clip_id),
+            "index": int(clip_index),
+            "samples": samples,
+            "kwargs": dict(kwargs),
+        })
+        segments = [
+            dict(item)
+            for item in self.manifest.get("segments", [])
+            if str(item.get("clip_id") or "") != str(clip_id)
+        ]
+        descriptor = {"clip_id": str(clip_id), "index": int(clip_index), "frames": 5}
+        if kwargs.get("generation_seed") is not None:
+            descriptor["generation_seed"] = int(kwargs["generation_seed"])
+        if kwargs.get("validated"):
+            descriptor["validated"] = True
+        if kwargs.get("computed"):
+            descriptor["computed"] = True
+        provenance = kwargs.get("render_provenance")
+        if isinstance(provenance, str) and provenance:
+            descriptor.update(self.module.provenance_fields(provenance))
+        segments.append(descriptor)
+        segments.sort(key=lambda item: int(item.get("index", 0)))
+        self.manifest = dict(self.manifest)
+        self.manifest["segments"] = segments
+        status = f"Ref2VA independent clip {int(clip_index) + 1} candidate cached"
+        return (
+            {"status": status},
+            {"pos": int(clip_index)},
+            copy.deepcopy(self.manifest),
+            status,
+            0.0,
+        )
+
+    # -- driver ------------------------------------------------------------
+    def run(self, *, clips, applied_prompts=None, enhancement_active=False,
+            resolved_refs=None, kwargs=None, refs_json=None, run_mode="full_batch",
+            ref_pack=None):
+        return self.module.run(
+            None,
+            owner=self.owner,
+            clips=clips,
+            active_prompt_pack_signature="",
+            prompt_pack_imported=False,
+            external_prompt_pack=None,
+            model="model",
+            clip="clip",
+            vae="vae",
+            audio_vae="audio-vae",
+            run_mode=run_mode,
+            width=RESOLVED_WIDTH,
+            height=RESOLVED_HEIGHT,
+            ref_image_size="match",
+            steps=4,
+            sampler_name="euler",
+            scheduler="simple",
+            denoise=1.0,
+            resolution_mode="manual",
+            megapixels=1.0,
+            refs_json=refs_json,
+            ref_pack=ref_pack,
+            export_profile=None,
+            kwargs=dict(kwargs or {}),
+            context_length=0,
+            audio_context_length=0,
+            applied_prompts=applied_prompts,
+            enhancement_active=enhancement_active,
+            resolved_refs=resolved_refs,
+        )
+
+
+def checkpoint(clip_id, *, index=0, provenance=None, version=None, extra=None):
+    descriptor = {
+        "clip_id": str(clip_id),
+        "index": int(index),
+        "computed": True,
+        "validated": False,
+        "generation_seed": 7,
+        "frames": 24,
+    }
+    if provenance is not None:
+        descriptor[ENHANCED_MARKER] = True
+        descriptor[PROVENANCE_VERSION_KEY] = (
+            PROVENANCE_VERSION if version is None else version
+        )
+        descriptor[PROVENANCE_KEY] = provenance
+    if extra:
+        descriptor.update(extra)
+    return descriptor
+
+
+def validated_checkpoint(clip_id, *, index=0, provenance=None):
+    descriptor = checkpoint(clip_id, index=index, provenance=provenance)
+    descriptor["validated"] = True
+    descriptor.pop("computed", None)
+    return descriptor
+
+
+class RunSeamTests(unittest.TestCase):
+    """Scenarios 1-19: the enabled/Off render seam inside run()."""
+
+    def setUp(self):
+        self.harness = RenderSeamHarness()
+        self.addCleanup(self.harness.cleanup)
+        self.module = self.harness.load()
+
+    # -- helpers -----------------------------------------------------------
+    def _status(self, result):
+        return result["ui"]["h3_extender_state"][0]["status"]
+
+    def _segments(self):
+        return {
+            str(item.get("clip_id")): item
+            for item in self.harness.manifest.get("segments", [])
+        }
+
+    def _run(self, **kwargs):
+        self.harness.reset()
+        return self.harness.run(**kwargs)
+
+    def _warnings(self):
+        return self.harness.log.warning_texts()
+
+    def _bootstrap(self, **kwargs):
+        """Render from an empty cache and return the in-memory checkpoint state."""
+        self.harness.manifest = {"segments": []}
+        self._run(**kwargs)
+        state = copy.deepcopy(self.harness.manifest)
+        self.assertTrue(state.get("segments"), "the bootstrap run stored no checkpoint")
+        return state
+
+    def with_validated(self, clips, *clip_ids):
+        """Mark the named clips Validated after their checkpoints exist."""
+        updated = copy.deepcopy(clips)
+        for clip in updated:
+            clip["validated"] = clip["id"] in clip_ids
+        return updated
+
+    # -- scenario 1 --------------------------------------------------------
+    def test_applied_prompt_conditions_while_card_text_is_exported(self):
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        result = self._run(
+            clips=clips,
+            applied_prompts={"b": "GEN B"},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            ref_pack={"count": 2, "source": "test-pack"},
+        )
+
+        self.assertEqual(
+            [call["prompt"] for call in self.harness.conditioning], ["CARD A", "GEN B"]
+        )
+        # The exported card text is still the user's, never the applied prompt.
+        self.assertEqual(
+            [item["prompt"] for item in self.harness.state_clips[-1]],
+            ["CARD A", "CARD B"],
+        )
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["a", "b"])
+        # resolved_refs skips the Ref Pack import path but must still bind the
+        # bookkeeping names the status text reads (F24).
+        self.assertEqual(self.harness.ref_pack_imports, [])
+        self.assertIn("ref pack 2 linked", self._status(result))
+
+    # -- scenario 2 --------------------------------------------------------
+    def test_enabled_mode_rerenders_a_legacy_unmarked_checkpoint(self):
+        self.harness.manifest = {
+            "segments": [checkpoint("a")],
+        }
+        result = self._run(
+            clips=[make_clip("a", "CARD A"), make_clip("b", "CARD B")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual(
+            [item["clip_id"] for item in self.harness.stored], ["a", "b"]
+        )
+        stored = {item["clip_id"]: item["kwargs"] for item in self.harness.stored}
+        self.assertRegex(str(stored["a"]["render_provenance"]), r"^[0-9a-f]{64}$")
+        self.assertIn(
+            "Clip 1: checkpoint re-rendered from the current prompt and references",
+            self._status(result),
+        )
+
+    # -- scenario 3 --------------------------------------------------------
+    def test_enabled_mode_reuses_a_matching_marked_checkpoint(self):
+        state = self._bootstrap(
+            clips=[make_clip("a", "CARD A"), make_clip("b", "CARD B")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        for descriptor in state["segments"]:
+            self.assertTrue(descriptor[ENHANCED_MARKER])
+        self.harness.manifest = state
+
+        result = self._run(
+            clips=[make_clip("a", "CARD A"), make_clip("b", "CARD B")],
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a", "b"])
+        self.assertEqual(self.harness.stored, [])
+        self.assertNotIn("re-rendered", self._status(result))
+
+    # -- scenario 4 --------------------------------------------------------
+    def test_enabled_mode_rerenders_only_the_mismatching_clip(self):
+        clips = [
+            make_clip("a", "CARD A"),
+            make_clip("b", "CARD B"),
+            make_clip("c", "CARD C"),
+        ]
+        applied = {"a": "GEN A", "b": "GEN B", "c": "GEN C"}
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            applied_prompts=dict(applied),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.harness.manifest = state
+
+        result = self._run(
+            clips=copy.deepcopy(clips),
+            applied_prompts={**applied, "b": "GEN B REVISED"},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual(len(self.harness.conditioning), 1)
+        self.assertEqual(self.harness.conditioning[0]["prompt"], "GEN B REVISED")
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertIn(
+            "Clip 2: checkpoint re-rendered from the current prompt and references",
+            self._status(result),
+        )
+
+    # -- scenario 5 --------------------------------------------------------
+    def test_off_reuses_a_legacy_checkpoint_without_touching_media(self):
+        self.harness.missing_media_ids.add(content_id("missing-local-audio"))
+        self.harness.manifest = {"segments": [checkpoint("a")]}
+        clips = [
+            make_clip("a", "CARD A", local_refs=clip_local_audio("missing-local-audio")),
+        ]
+        result = self._run(
+            clips=clips,
+            refs_json={"refs": [picture("picture-1")]},
+        )
+
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.stored, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a"])
+        # F04: no resolution, no media decode and no audio identity in Off.
+        self.assertEqual(self.harness.resolver_calls, [])
+        self.assertEqual(self.harness.identity_calls, [])
+        self.assertEqual(self.harness.provenance_calls, [])
+        self.assertEqual(self.harness.local_audio_loads, [])
+        self.assertEqual(self.harness.local_video_loads, [])
+        self.assertNotIn("re-rendered", self._status(result))
+
+    # -- scenario 6 --------------------------------------------------------
+    def test_off_rerenders_a_mismatching_enhanced_checkpoint_from_card_text(self):
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.harness.manifest = state
+
+        changed = [make_clip("a", "CARD A"), make_clip("b", "CARD B EDITED")]
+        result = self._run(clips=changed, refs_json={"refs": [picture("picture-1")]})
+
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual([call["prompt"] for call in self.harness.conditioning], ["CARD B EDITED"])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertIn("Clip 2: enhanced checkpoint re-rendered from card text", self._status(result))
+        stored = {item["clip_id"]: item["kwargs"] for item in self.harness.stored}
+        self.assertIsNone(stored["b"]["render_provenance"])
+
+    # -- scenario 7 --------------------------------------------------------
+    def test_off_reuses_a_matching_enhanced_checkpoint(self):
+        clips = [make_clip("a", "CARD A"), make_clip("b", "CARD B")]
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.harness.manifest = state
+
+        result = self._run(clips=copy.deepcopy(clips), refs_json={"refs": [picture("picture-1")]})
+
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a", "b"])
+        self.assertNotIn("re-rendered", self._status(result))
+
+    # -- scenario 8 --------------------------------------------------------
+    def test_validated_clip_hard_skips_before_any_resolution(self):
+        # (mode, drops, stored clip ids, resolved clip indices)
+        matrix = (
+            (False, [], [], []),
+            (True, [["b"]], ["b"], [1]),
+        )
+        for enhancement_active, expected_drop, stored_ids, expected_resolved in matrix:
+            with self.subTest(enhancement_active=enhancement_active):
+                self.harness.local_audio_values.clear()
+                self.harness.missing_media_ids = {content_id("missing-local-audio")}
+                self.harness.manifest = {
+                    "segments": [
+                        validated_checkpoint("a"),
+                        checkpoint("b", index=1),
+                    ],
+                }
+                clips = [
+                    make_clip(
+                        "a", "CARD A", validated=True,
+                        local_refs=clip_local_audio("missing-local-audio"),
+                    ),
+                    make_clip("b", "CARD B"),
+                ]
+                result = self._run(
+                    clips=clips,
+                    enhancement_active=enhancement_active,
+                    refs_json={"refs": [picture("picture-1")]},
+                )
+
+                # The Validated clip is never dropped, never sampled and never
+                # decoded, even though its clip-local audio file is gone.
+                self.assertNotIn("a", [item["clip_id"] for item in self.harness.stored])
+                self.assertEqual(self.harness.local_audio_loads, [])
+                self.assertEqual(self.harness.dropped, expected_drop)
+                self.assertEqual(
+                    [item["clip_id"] for item in self.harness.stored], stored_ids
+                )
+                self.assertEqual(len(self.harness.sampled), len(stored_ids))
+                # The Validated clip never reaches the resolver; the enabled
+                # pass resolves only the clip that can actually render.
+                self.assertNotIn(0, self.harness.resolver_calls)
+                self.assertEqual(self.harness.resolver_calls, expected_resolved)
+                self.assertNotIn("Clip 1:", self._status(result))
+
+    # -- scenario 9 --------------------------------------------------------
+    def test_audio_replacement_rerenders_only_the_changed_clip(self):
+        audio_link_1 = audio_value(b"\x01\x00\x00\x00" * 8)
+        audio_link_1_changed = audio_value(b"\x0b\x00\x00\x00" * 8)
+        audio_link_2 = audio_value(b"\x02\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "CARD A"),
+            make_clip("b", "<Audio 2> CARD B"),
+            make_clip("c", "CARD C"),
+        ]
+        kwargs = {"ref_audio_1": audio_link_1, "ref_audio_2": audio_link_2}
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs=dict(kwargs),
+        )
+        for descriptor in state["segments"]:
+            self.assertTrue(descriptor[ENHANCED_MARKER])
+        self.harness.manifest = state
+
+        result = self._run(
+            clips=self.with_validated(clips, "c"),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": audio_link_1_changed, "ref_audio_2": audio_link_2},
+        )
+
+        # Clip c is Validated: it hard-skips and keeps its checkpoint.
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["a"])
+        self.assertEqual(len(self.harness.conditioning), 1)
+        self.assertEqual(len(self.harness.standalone_audio_calls), 1)
+        recorded = self.harness.standalone_audio_calls[0]["audios"]
+        self.assertIs(recorded[0], audio_link_1_changed)
+        self.assertIn(
+            "Clip 1: checkpoint re-rendered from the current prompt and references",
+            self._status(result),
+        )
+
+    def test_clip_local_audio_replacement_rerenders_only_that_clip(self):
+        linked = audio_value(b"\x01\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "CARD A"),
+            make_clip("b", "CARD B", local_refs=clip_local_audio("local-audio-1")),
+            make_clip("c", "CARD C"),
+        ]
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": linked},
+        )
+        self.harness.manifest = state
+
+        changed = self.with_validated(clips, "c")
+        changed[1]["local_refs"] = copy.deepcopy(clip_local_audio("local-audio-2"))
+        self._run(
+            clips=changed,
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": linked},
+        )
+
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertEqual(len(self.harness.conditioning), 1)
+        self.assertEqual(self.harness.conditioning[0]["active_audio_slots"], [1])
+        self.assertEqual(
+            self.harness.standalone_audio_calls[0]["full_audio_slots"], [1]
+        )
+        self.assertIs(
+            self.harness.standalone_audio_calls[0]["audios"][0],
+            self.harness.local_audio_values[content_id("local-audio-2")],
+        )
+
+    # -- scenario 10 -------------------------------------------------------
+    def test_off_audio_replacement_with_equal_prompts(self):
+        audio_a = audio_value(b"\x03\x00\x00\x00" * 8)
+        audio_b = audio_value(b"\x04\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "CARD A"),
+            make_clip("b", "<Audio 2> CARD B"),
+            make_clip("c", "CARD C"),
+        ]
+        kwargs = {"ref_audio_1": audio_a, "ref_audio_2": audio_a}
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs=dict(kwargs),
+        )
+        self.harness.manifest = state
+
+        result = self._run(
+            clips=self.with_validated(clips, "c"),
+            enhancement_active=False,
+            refs_json={"refs": [picture("picture-1")]},
+            kwargs={"ref_audio_1": audio_a, "ref_audio_2": audio_b},
+        )
+
+        # Only clip b conditions on the replaced slot; clip c stays locked.
+        self.assertEqual(self.harness.dropped, [["b"]])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["b"])
+        self.assertEqual(len(self.harness.conditioning), 1)
+        self.assertEqual(self.harness.conditioning[0]["prompt"], "<Audio 2> CARD B")
+        self.assertIs(self.harness.standalone_audio_calls[0]["audios"][1], audio_b)
+        self.assertIn("Clip 2: enhanced checkpoint re-rendered from card text", self._status(result))
+        stored = {item["clip_id"]: item["kwargs"] for item in self.harness.stored}
+        self.assertIsNone(stored["b"]["render_provenance"])
+
+    # -- scenario 11 -------------------------------------------------------
+    def test_reference_video_soundtrack_swap_rerenders_only_its_clip(self):
+        frames = [bytes([index, 7, 7, 7]) for index in range(3)]
+        video = FakeVideo(frames)
+        soundtrack_a = audio_value(b"\x05\x00\x00\x00" * 8)
+        soundtrack_b = audio_value(b"\x06\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "CARD A"),
+            make_clip(
+                "b", "CARD B",
+                local_refs={"videos": [{"slot": 1, "media": local_media("local-video-1", "video")}]},
+            ),
+        ]
+        kwargs = {"ref_video_1": video, "ref_video_audio_1": soundtrack_a}
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs=dict(kwargs),
+        )
+        self.harness.manifest = state
+
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_video_1": video, "ref_video_audio_1": soundtrack_b},
+        )
+
+        # Clip b's clip-local video suppresses the shared soundtrack, so only
+        # clip a re-renders even though the video frames are byte-identical.
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual([item["clip_id"] for item in self.harness.stored], ["a"])
+        self.assertEqual(len(self.harness.conditioning), 1)
+
+    # -- scenario 12 -------------------------------------------------------
+    def test_changed_unused_or_shadowed_audio_keeps_the_checkpoint(self):
+        audio_one = audio_value(b"\x07\x00\x00\x00" * 8)
+        audio_two = audio_value(b"\x08\x00\x00\x00" * 8)
+        unused_replacement = audio_value(b"\x09\x00\x00\x00" * 8)
+        shadow_replacement = audio_value(b"\x0a\x00\x00\x00" * 8)
+
+        shadowed = [make_clip("a", "CARD A", local_refs=clip_local_audio("local-shadow"))]
+        state = self._bootstrap(
+            clips=copy.deepcopy(shadowed),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": audio_one, "ref_audio_2": audio_two},
+        )
+        # (a) Replace a connected slot no clip selects.
+        self.harness.manifest = state
+        self._run(
+            clips=copy.deepcopy(shadowed),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": audio_one, "ref_audio_2": unused_replacement},
+        )
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a"])
+
+        # (b) Replace the shared value the clip's clip-local AUDIO shadows.
+        self.harness.manifest = state
+        self._run(
+            clips=copy.deepcopy(shadowed),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": shadow_replacement, "ref_audio_2": audio_two},
+        )
+        self.assertEqual(self.harness.dropped, [])
+        self.assertEqual(self.harness.cache_plan_calls, ["a"])
+
+    # -- scenario 13 -------------------------------------------------------
+    def test_card_derived_audio_selection_and_offsets_match_off(self):
+        audio_one = audio_value(b"\x11\x00\x00\x00" * 8)
+        audio_two = audio_value(b"\x12\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "<Audio 2> CARD A"),
+            make_clip("b", "<Audio 2> CARD B"),
+            make_clip("c", "CARD C"),
+        ]
+        kwargs = {"ref_audio_1": audio_one, "ref_audio_2": audio_two}
+        self._run(
+            clips=copy.deepcopy(clips),
+            applied_prompts={"a": "GEN A", "b": "GEN B"},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs=dict(kwargs),
+        )
+        enabled_offsets = copy.deepcopy(
+            self.harness.manifest.get("independent_audio_offsets")
+        )
+        clip_seconds = self.harness.host["_duration_to_frames"](1.0) / float(FPS)
+        self.assertEqual(
+            [call["active_audio_slots"] for call in self.harness.conditioning],
+            [[2], [2], [1]],
+        )
+        self.assertIs(self.harness.standalone_audio_calls[1]["audios"][1], audio_two)
+        self.assertEqual(
+            self.harness.standalone_audio_calls[1]["offsets"], {2: clip_seconds}
+        )
+
+        self.harness.manifest = {"segments": []}
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=False,
+            refs_json={"refs": [picture("picture-1")]},
+            kwargs=dict(kwargs),
+        )
+        off_offsets = copy.deepcopy(self.harness.manifest.get("independent_audio_offsets"))
+
+        self.assertEqual(enabled_offsets, off_offsets)
+        self.assertEqual(
+            enabled_offsets,
+            {"a": {"2": 0.0}, "b": {"2": clip_seconds}, "c": {"1": 0.0}},
+        )
+
+    # -- scenario 14 -------------------------------------------------------
+    def test_single_connected_audio_is_used_on_every_clip(self):
+        only_audio = audio_value(b"\x13\x00\x00\x00" * 8)
+        clips = [
+            make_clip("a", "<Audio 3> CARD A"),
+            make_clip("b", "CARD B"),
+        ]
+        self._run(
+            clips=clips,
+            applied_prompts={"a": "GEN A", "b": "GEN B"},
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": only_audio},
+        )
+
+        self.assertEqual(
+            [call["active_audio_slots"] for call in self.harness.conditioning],
+            [[1], [1]],
+        )
+        for call in self.harness.standalone_audio_calls:
+            self.assertIs(call["audios"][0], only_audio)
+            self.assertEqual(call["slots"], [1])
+
+    # -- scenario 15 -------------------------------------------------------
+    def test_sampler_boundary_descriptors_match_the_shared_resolver(self):
+        clips = [
+            make_clip("a", "<Audio 1> CARD A"),
+            make_clip("b", "CARD B", local_refs=clip_local_picture("local-picture-3", slot=3)),
+        ]
+        shared = shared_refs("picture-1", None, None, None, "picture-5")
+        audio = audio_value(b"\x14\x00\x00\x00" * 8)
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=list(shared),
+            kwargs={"ref_audio_1": audio},
+        )
+
+        plan = self.host_plan(clips, [audio])
+        for index, clip in enumerate(clips):
+            with self.subTest(clip=index):
+                expected = self.module.resolve_clip_slot_assignment(
+                    refs=list(shared),
+                    ref_videos=[None] * MAX_VIDEO_REFS,
+                    ref_video_audios=[None] * MAX_VIDEO_REFS,
+                    local_refs=self.harness.host["_normalize_local_refs"](
+                        clip.get("local_refs")
+                    ),
+                    standalone_audio_slots=plan[index][1],
+                    clip_index=index,
+                )
+                shared_call = self.harness.shared_refs_calls[index]
+                conditioning = self.harness.conditioning[index]
+                audio_call = self.harness.standalone_audio_calls[index]
+
+                self.assertEqual(shared_call["picture_slots"], list(expected.picture_slots))
+                self.assertEqual(shared_call["video_slots"], list(expected.video_slots))
+                self.assertEqual(conditioning["picture_slots"], shared_call["picture_slots"])
+                self.assertEqual(conditioning["video_slots"], shared_call["video_slots"])
+                self.assertEqual(audio_call["slots"], list(expected.audio_slots))
+                self.assertEqual(
+                    audio_call["full_audio_slots"], list(expected.local_audio_slots)
+                )
+                self.assertEqual(
+                    conditioning["active_audio_slots"], list(expected.audio_slots)
+                )
+                # Two-way: nothing at the sampler boundary is outside the
+                # resolver's assignment either.
+                self.assertEqual(
+                    sorted(set(conditioning["picture_slots"])),
+                    sorted(expected.picture_slots),
+                )
+                self.assertEqual(
+                    sorted(set(conditioning["active_audio_slots"])),
+                    sorted(expected.audio_slots),
+                )
+
+    def host_plan(self, clips, ref_audios):
+        return self.harness.host["_build_standalone_audio_clip_plan"](
+            clips, list(ref_audios)
+        )
+
+    # -- scenario 16 -------------------------------------------------------
+    def test_unknown_audio_identity_records_no_reusable_provenance(self):
+        unusable = {"sample_rate": 48000}
+        clips = [make_clip("a", "CARD A")]
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": unusable},
+        )
+
+        self.assertEqual(len(self.harness.sampled), 1)
+        self.assertIsNone(self.harness.stored[0]["kwargs"]["render_provenance"])
+        descriptor = self._segments()["a"]
+        self.assertNotIn(ENHANCED_MARKER, descriptor)
+        self.assertNotIn(PROVENANCE_KEY, descriptor)
+
+        # A later run with the same text still refuses reuse for that clip.
+        self.harness.manifest = copy.deepcopy(self.harness.manifest)
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+            kwargs={"ref_audio_1": unusable},
+        )
+        self.assertEqual(self.harness.dropped, [["a"]])
+        self.assertEqual(len(self.harness.sampled), 1)
+
+    # -- scenario 17 -------------------------------------------------------
+    def test_provenance_is_recorded_only_in_enabled_modes(self):
+        clips = [make_clip("a", "CARD A")]
+        self._run(clips=copy.deepcopy(clips), refs_json={"refs": [picture("picture-1")]})
+        off_kwargs = self.harness.stored[0]["kwargs"]
+        self.assertIsNone(off_kwargs["render_provenance"])
+        off_descriptor = self._segments()["a"]
+        self.assertNotIn(ENHANCED_MARKER, off_descriptor)
+        self.assertNotIn(PROVENANCE_VERSION_KEY, off_descriptor)
+        self.assertNotIn(PROVENANCE_KEY, off_descriptor)
+
+        self.harness.manifest = {"segments": []}
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        enabled_kwargs = self.harness.stored[0]["kwargs"]
+        self.assertRegex(
+            str(enabled_kwargs["render_provenance"]), r"^[0-9a-f]{64}$"
+        )
+        enabled_descriptor = self._segments()["a"]
+        self.assertIs(enabled_descriptor[ENHANCED_MARKER], True)
+        self.assertEqual(
+            enabled_descriptor[PROVENANCE_VERSION_KEY], PROVENANCE_VERSION
+        )
+        self.assertEqual(
+            enabled_descriptor[PROVENANCE_KEY],
+            enabled_kwargs["render_provenance"],
+        )
+
+    # -- scenario 18 -------------------------------------------------------
+    def test_seed_pin_is_preserved(self):
+        clips = [make_clip("a", "CARD A", seed=4242)]
+        self._run(
+            clips=clips,
+            enhancement_active=True,
+            resolved_refs=shared_refs("picture-1"),
+        )
+        self.assertEqual(self.harness.stored[0]["kwargs"]["generation_seed"], 4242)
+        self.assertEqual(
+            self.harness.stored[0]["kwargs"]["generation_seed"], clips[0]["seed"]
+        )
+
+    # -- scenario 19 -------------------------------------------------------
+    def test_override_warnings_are_emitted_only_for_clips_that_render(self):
+        clips = [
+            make_clip("a", "CARD A", local_refs=clip_local_picture("local-picture-3")),
+            make_clip("b", "CARD B", local_refs=clip_local_picture("local-picture-3")),
+            make_clip("c", "CARD C"),
+        ]
+        shared = shared_refs("picture-1", None, "picture-3")
+        state = self._bootstrap(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=list(shared),
+        )
+        expected = (
+            "H3 Extender: Clip 1 local Picture 3 overrides a conflicting "
+            "global Picture 3 for this clip."
+        )
+        self.assertEqual(self._warnings(), [expected, expected.replace("Clip 1", "Clip 2")])
+
+        # Both overrides are reused now, so neither may warn again.
+        self.harness.manifest = state
+        self._run(
+            clips=copy.deepcopy(clips),
+            enhancement_active=True,
+            resolved_refs=list(shared),
+        )
+        self.assertEqual(self.harness.sampled, [])
+        self.assertEqual(self._warnings(), [])
+
+        # A hard-skipped Validated clip warns neither.
+        self.harness.reset()
+        self.harness.manifest = copy.deepcopy(state)
+        segments = self.harness.manifest["segments"]
+        for descriptor in segments:
+            if descriptor["clip_id"] == "a":
+                descriptor["validated"] = True
+                descriptor.pop("computed", None)
+        validated_clips = copy.deepcopy(clips)
+        validated_clips[0]["validated"] = True
+        self._run(
+            clips=validated_clips,
+            enhancement_active=True,
+            resolved_refs=list(shared),
+        )
+        self.assertEqual(self._warnings(), [])
+
+        # One clip renders and one is reused: only the rendering clip warns.
+        self.harness.manifest = copy.deepcopy(state)
+        self._run(
+            clips=copy.deepcopy(clips),
+            applied_prompts={"a": "GEN A REVISED"},
+            enhancement_active=True,
+            resolved_refs=list(shared),
+        )
+        self.assertEqual(len(self.harness.conditioning), 1)
+        self.assertEqual(self._warnings(), [expected])
+
+    # -- acceptance criterion 4 -------------------------------------------
+    def test_in_loop_mixed_reference_error_keeps_its_message(self):
+        clips = [
+            make_clip(
+                "a", "<Audio 2> CARD A",
+                local_refs={"audios": [{"slot": 3, "media": local_media("local-audio-3", "audio")}]},
+            )
+        ]
+        with self.assertRaises(ValueError) as caught:
+            self._run(
+                clips=clips,
+                enhancement_active=True,
+                resolved_refs=shared_refs(
+                    "picture-1", "picture-2", "picture-3", "picture-4", "picture-5",
+                    "picture-6", "picture-7", "picture-8", "picture-9",
+                ),
+                kwargs={
+                    "ref_video_1": FakeVideo([b"\x01\x02\x03\x04"]),
+                    "ref_video_2": FakeVideo([b"\x05\x06\x07\x08"]),
+                    "ref_audio_1": audio_value(b"\x01\x00\x00\x00" * 8),
+                    "ref_audio_2": audio_value(b"\x02\x00\x00\x00" * 8),
+                },
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "MiniMax H3 Extender: Clip 1 has 13 mixed references; "
+            f"MiniMax H3 supports at most {MAX_MIXED_REF_ITEMS}.",
+        )
+        self.assertEqual(self.harness.sampled, [])
+
+    # -- reuse-gate matrix -------------------------------------------------
+    def test_reuse_gate_matrix(self):
+        audio = audio_value(b"\x21\x00\x00\x00" * 8)
+        unusable_audio = {"sample_rate": 48000}
+        clips = [make_clip("a", "CARD A")]
+        base = copy.deepcopy(
+            self._bootstrap(
+                clips=copy.deepcopy(clips),
+                enhancement_active=True,
+                resolved_refs=shared_refs("picture-1"),
+                kwargs={"ref_audio_1": audio},
+            )
+        )
+        digest = base["segments"][0][PROVENANCE_KEY]
+        incomplete = checkpoint("a", provenance=digest)
+        incomplete.pop(PROVENANCE_KEY)
+
+        cases = [
+            ("enabled/legacy-unmarked", True, [checkpoint("a")], audio, False),
+            ("enabled/marked-match", True, [checkpoint("a", provenance=digest)], audio, True),
+            (
+                "enabled/marked-mismatch",
+                True,
+                [checkpoint("a", provenance="a-different-digest")],
+                audio,
+                False,
+            ),
+            (
+                "enabled/marked-older-version",
+                True,
+                [checkpoint("a", provenance=digest, version=PROVENANCE_VERSION - 1)],
+                audio,
+                False,
+            ),
+            ("enabled/marked-incomplete", True, [incomplete], audio, False),
+            (
+                "enabled/marked-unknown-identity",
+                True,
+                [checkpoint("a", provenance=digest)],
+                unusable_audio,
+                False,
+            ),
+            ("off/legacy-unmarked", False, [checkpoint("a")], audio, True),
+            ("off/marked-match", False, [checkpoint("a", provenance=digest)], audio, True),
+            (
+                "off/marked-mismatch",
+                False,
+                [checkpoint("a", provenance="a-different-digest")],
+                audio,
+                False,
+            ),
+        ]
+
+        for label, active, segments, audio_value_used, expect_reuse in cases:
+            with self.subTest(case=label):
+                self.harness.manifest = {"segments": copy.deepcopy(segments)}
+                run_kwargs = {"ref_audio_1": audio_value_used}
+                self._run(
+                    clips=copy.deepcopy(clips),
+                    enhancement_active=active,
+                    resolved_refs=shared_refs("picture-1"),
+                    kwargs=run_kwargs,
+                )
+                if expect_reuse:
+                    self.assertEqual(self.harness.sampled, [], label)
+                    self.assertEqual(self.harness.dropped, [], label)
+                    self.assertEqual(self.harness.cache_plan_calls, ["a"], label)
+                    self.assertEqual(self.harness.stored, [], label)
+                else:
+                    self.assertEqual(len(self.harness.sampled), 1, label)
+                    self.assertEqual(self.harness.dropped, [["a"]], label)
+                    self.assertEqual(
+                        [item["clip_id"] for item in self.harness.stored], ["a"], label
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

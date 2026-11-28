@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -270,8 +271,17 @@ def store_segment(
     computed=False,
     generation_seed=None,
     first_visible_offset=0,
+    render_provenance: str | None = None,
 ):
-    """Append latent bytes and replace/insert one logical clip by stable id."""
+    """Append latent bytes and replace/insert one logical clip by stable id.
+
+    ``render_provenance`` records the digest ``clip_render_provenance`` produced
+    for the inputs this clip was just sampled from, together with the
+    ``enhanced`` marker. A ``None``/empty value writes nothing at all, so an Off
+    pass and a render whose effective audio identity is unknown stay
+    indistinguishable from a legacy checkpoint (no reusable provenance, no
+    marker).
+    """
     from . import motion_context_disk as d
     from . import fl2va_engine as f
 
@@ -312,6 +322,9 @@ def store_segment(
         desc["computed"] = True
     else:
         desc.pop("computed", None)
+
+    if isinstance(render_provenance, str) and render_provenance:
+        desc.update(provenance_fields(render_provenance))
 
     existing_pos = next(
         (i for i, x in enumerate(segments) if str(x.get("clip_id") or "") == clip_id),
@@ -1072,6 +1085,39 @@ def provenance_fields(digest) -> dict:
     }
 
 
+def _descriptor_content_id(descriptor) -> str | None:
+    """Content id carried by one normalized reference/media descriptor."""
+    if not isinstance(descriptor, dict):
+        return None
+    value = descriptor.get("id")
+    return str(value) if value else None
+
+
+def _cached_identity(cache, key, factory):
+    """Memoize one content identity per run so a shared value is hashed once."""
+    try:
+        return cache[key]
+    except KeyError:
+        value = factory()
+        cache[key] = value
+        return value
+
+
+def _local_ref_overrides(local_refs):
+    """Map clip-local logical slots to their normalized payloads.
+
+    Returned as ``(pictures, videos, audios)``; the payloads are exactly what
+    ``_normalize_local_refs`` produced, so the overlay and the slot resolver
+    cannot disagree about which clip-local value wins a slot.
+    """
+    local = local_refs if isinstance(local_refs, dict) else {}
+    return (
+        {int(item["slot"]): item["ref"] for item in local.get("images") or []},
+        {int(item["slot"]): item["media"] for item in local.get("videos") or []},
+        {int(item["slot"]): item["media"] for item in local.get("audios") or []},
+    )
+
+
 def run(
     extender_instance,
     *,
@@ -1107,6 +1153,9 @@ def run(
     refine_scale=1.5,
     refine_steps=8,
     refine_denoise=0.30,
+    applied_prompts: Mapping[str, str] | None = None,
+    enhancement_active: bool = False,
+    resolved_refs: Sequence | None = None,
 ):
     """Execute Ref2VA with no Motion Context and random-access clip caches."""
     from . import extender as e
@@ -1117,12 +1166,21 @@ def run(
     clip_ids = [str(cfg.get("id") or f"clip_{i + 1}") for i, cfg in enumerate(clips)]
     data_path, manifest_path, manifest = sync_manifest(owner, e.FPS, clip_ids)
 
-    refs = e._parse_refs_json(refs_json)
     external_ref_pack = e._normalize_external_ref_pack(ref_pack)
-    local_picture_slots = e._local_picture_slot_reservations(clips)
-    refs, ref_pack_imported_slots, ref_pack_skipped_slots = e._sync_refs_from_ref_pack(
-        refs, external_ref_pack, local_picture_slots
-    )
+    if resolved_refs is not None:
+        # The caller already resolved the effective shared refs (and signalled a
+        # Ref Pack import once), so re-parsing/re-syncing here would duplicate
+        # that user-visible signal. Both names the sync would bind must exist
+        # because the status text below reads them.
+        refs = list(resolved_refs)
+        ref_pack_imported_slots = []
+        ref_pack_skipped_slots = []
+    else:
+        refs = e._parse_refs_json(refs_json)
+        local_picture_slots = e._local_picture_slot_reservations(clips)
+        refs, ref_pack_imported_slots, ref_pack_skipped_slots = e._sync_refs_from_ref_pack(
+            refs, external_ref_pack, local_picture_slots
+        )
     if (ref_pack_imported_slots or ref_pack_skipped_slots) and external_ref_pack is not None:
         e._send_extender_ref_pack_import(
             owner,
@@ -1237,6 +1295,9 @@ def run(
         d._write_json_atomic(manifest_path, manifest)
     standalone_audio_cache = {}
     local_media_decode_cache = {}
+    # One memo per run: a shared AUDIO value or soundtrack is hashed once even
+    # when several clips condition on it.
+    provenance_identities = {}
 
     ref_items = None
     ref_blocks = None
@@ -1248,6 +1309,7 @@ def run(
 
     generated = []
     statuses = []
+    rerendered = []
     interrupted = False
     interrupted_after = 0
 
@@ -1269,6 +1331,12 @@ def run(
             break
 
         clip_id = clip_ids[i]
+        # The card text stays authoritative for state export; only the
+        # conditioning/refine calls use the applied prompt.
+        card_prompt = cfg["prompt"]
+        applied_prompt = (
+            applied_prompts.get(clip_id, card_prompt) if applied_prompts else card_prompt
+        )
         current_manifest = d._load_manifest_from_paths(data_path, manifest_path) or manifest
         current_desc = next(
             (dict(x) for x in current_manifest.get("segments", []) if str(x.get("clip_id") or "") == clip_id),
@@ -1289,33 +1357,146 @@ def run(
             )
             continue
 
+        # Everything below the Validated hard-skip is lazy on purpose: an Off
+        # run with a legacy (unmarked) checkpoint must not resolve slots, decode
+        # local media or hash any audio, because it takes the existing
+        # full_batch COMPUTED hard-reuse untouched.
+        needs_provenance = bool(enhancement_active) or ENHANCED_MARKER in (current_desc or {})
+        local_refs = None
+        assignment = None
+        current_provenance = None
+        if needs_provenance:
+            local_refs = e._normalize_local_refs(cfg.get("local_refs"))
+            assignment = resolve_clip_slot_assignment(
+                refs=refs,
+                ref_videos=ref_videos,
+                ref_video_audios=ref_video_audios,
+                local_refs=local_refs,
+                standalone_audio_slots=standalone_audio_clip_plan[i][1],
+                clip_index=i,
+            )
+            local_pictures, local_videos, local_audios = _local_ref_overrides(local_refs)
+            plan_audios = standalone_audio_clip_plan[i][0]
+            audio_identities = {}
+            for slot in assignment.audio_slots:
+                if slot in assignment.local_audio_slots:
+                    # A clip-local override is content-addressed by its own
+                    # descriptor id; decode only when that id is unavailable.
+                    media = local_audios.get(slot)
+                    identity = _descriptor_content_id(media)
+                    if identity is None and media is not None:
+                        identity = _cached_identity(
+                            provenance_identities,
+                            ("local-audio", id(media)),
+                            lambda media=media: effective_audio_identity(
+                                e._load_local_audio_media(media, cache=local_media_decode_cache)
+                            ),
+                        )
+                else:
+                    value = plan_audios[slot - 1] if slot - 1 < len(plan_audios) else None
+                    identity = _cached_identity(
+                        provenance_identities,
+                        ("audio", slot, id(value)),
+                        lambda value=value: effective_audio_identity(value),
+                    )
+                audio_identities[slot] = identity
+            soundtrack_identities = {}
+            for slot in assignment.soundtrack_slots:
+                value = ref_video_audios[slot - 1]
+                soundtrack_identities[slot] = _cached_identity(
+                    provenance_identities,
+                    ("soundtrack", slot, id(value)),
+                    lambda value=value: effective_audio_identity(value),
+                )
+            picture_identities = {}
+            for slot in assignment.picture_slots:
+                descriptor = local_pictures.get(slot)
+                if descriptor is None:
+                    descriptor = refs[slot - 1]
+                picture_identities[slot] = _descriptor_content_id(descriptor)
+            video_identities = {}
+            for slot in assignment.video_slots:
+                media = local_videos.get(slot)
+                if media is not None:
+                    video_identities[slot] = _descriptor_content_id(media)
+                else:
+                    value = ref_videos[slot - 1]
+                    video_identities[slot] = _cached_identity(
+                        provenance_identities,
+                        ("video", slot, id(value)),
+                        lambda value=value: shared_video_signature(value),
+                    )
+            # The conditioned audio is known before the reuse decision, not after
+            # it (P-spec-12): the digest and the sampler consume the same values.
+            current_provenance = clip_render_provenance(
+                applied_prompt=applied_prompt,
+                frame_count=e._duration_to_frames(cfg["duration"]),
+                assignment=assignment,
+                picture_identities=picture_identities,
+                video_identities=video_identities,
+                soundtrack_identities=soundtrack_identities,
+                audio_offsets=standalone_audio_clip_plan[i][2],
+                audio_identities=audio_identities,
+            )
+
         if (
             str(run_mode) == "full_batch"
             and is_cached
             and bool(current_desc.get("computed", False))
             and not bool(current_desc.get("validated", False))
         ):
-            e._LOG.info(
-                "H3 COMPUTED hard-reuse: Ref2VA independent clip %d exists on disk; sampler forbidden",
-                i + 1,
+            if needs_provenance:
+                reuse_allowed, _reuse_reason = computed_reuse_decision(
+                    current_desc,
+                    current_provenance=current_provenance,
+                    enhancement_active=bool(enhancement_active),
+                )
+            else:
+                # Off + legacy unmarked: today's unconditional hard-reuse.
+                reuse_allowed = True
+            if reuse_allowed:
+                e._LOG.info(
+                    "H3 COMPUTED hard-reuse: Ref2VA independent clip %d exists on disk; sampler forbidden",
+                    i + 1,
+                )
+                e._send_extender_progress(
+                    owner, i, len(clips), "sampling",
+                    f"Checking Ref2VA independent checkpoint {i + 1}/{len(clips)}",
+                )
+                manifest, _cache_info = cache_full_batch_plan(
+                    owner,
+                    float(e.FPS),
+                    clip_ids,
+                    clip_id,
+                    vae,
+                    audio_vae=audio_vae,
+                    export_profile=active_export_profile,
+                    color_adjustment=cfg.get("color_adjustment"),
+                )
+                statuses.append(f"Ref2VA independent clip {i + 1} resumed from checkpoint")
+                e._cleanup_full_batch_aimdo_between_clips("Ref2VA Motion OFF", i)
+                continue
+
+            # Provenance could not vouch for this checkpoint: discard exactly
+            # this clip through the existing independent-cache path and render
+            # it from the effective inputs. Validated clips never reach here.
+            enhanced_checkpoint = ENHANCED_MARKER in (current_desc or {})
+            data_path, manifest_path, manifest = drop_cached_ids(
+                owner, e.FPS, clip_ids, [clip_id]
             )
-            e._send_extender_progress(
-                owner, i, len(clips), "sampling",
-                f"Checking Ref2VA independent checkpoint {i + 1}/{len(clips)}",
+            current_manifest = d._load_manifest_from_paths(data_path, manifest_path) or manifest
+            current_desc = next(
+                (dict(x) for x in current_manifest.get("segments", []) if str(x.get("clip_id") or "") == clip_id),
+                None,
             )
-            manifest, _cache_info = cache_full_batch_plan(
-                owner,
-                float(e.FPS),
-                clip_ids,
-                clip_id,
-                vae,
-                audio_vae=audio_vae,
-                export_profile=active_export_profile,
-                color_adjustment=cfg.get("color_adjustment"),
-            )
-            statuses.append(f"Ref2VA independent clip {i + 1} resumed from checkpoint")
-            e._cleanup_full_batch_aimdo_between_clips("Ref2VA Motion OFF", i)
-            continue
+            if enhanced_checkpoint and not enhancement_active:
+                note = f"Clip {i + 1}: enhanced checkpoint re-rendered from card text"
+            else:
+                note = (
+                    f"Clip {i + 1}: checkpoint re-rendered from the current prompt and references"
+                )
+            statuses.append(note)
+            rerendered.append(note)
 
         e._send_extender_progress(
             owner, i, len(clips), "preparing",
@@ -1324,68 +1505,69 @@ def run(
         cfg["validated"] = False
         frame_count = e._duration_to_frames(cfg["duration"])
 
-        local_refs = e._normalize_local_refs(cfg.get("local_refs"))
+        if local_refs is None:
+            local_refs = e._normalize_local_refs(cfg.get("local_refs"))
+        local_pictures, local_videos, local_audios = _local_ref_overrides(local_refs)
+        if assignment is None:
+            assignment = resolve_clip_slot_assignment(
+                refs=refs,
+                ref_videos=ref_videos,
+                ref_video_audios=ref_video_audios,
+                local_refs=local_refs,
+                standalone_audio_slots=standalone_audio_clip_plan[i][1],
+                clip_index=i,
+            )
         clip_refs = list(refs)
         clip_ref_videos = list(ref_videos)
         clip_ref_video_fps = list(ref_video_fps)
         clip_ref_video_audios = list(ref_video_audios)
 
-        local_visual = False
-        for item in local_refs.get("images", []):
-            slot = int(item["slot"])
+        for slot, descriptor in local_pictures.items():
             if clip_refs[slot - 1] is not None:
                 e._LOG.warning(
                     "H3 Extender: Clip %d local Picture %d overrides a conflicting global Picture %d for this clip.",
                     i + 1, slot, slot,
                 )
-            clip_refs[slot - 1] = item["ref"]
-            local_visual = True
+            clip_refs[slot - 1] = descriptor
 
-        for item in local_refs.get("videos", []):
-            slot = int(item["slot"])
+        video_fps_hints = dict(assignment.video_fps_hints)
+        for slot, media in local_videos.items():
             if clip_ref_videos[slot - 1] is not None:
                 e._LOG.warning(
                     "H3 Extender: Clip %d local Video %d overrides a conflicting global Video %d for this clip.",
                     i + 1, slot, slot,
                 )
             clip_ref_videos[slot - 1] = e._load_local_video_media(
-                item["media"], frame_count, cache=local_media_decode_cache
+                media, frame_count, cache=local_media_decode_cache
             )
-            clip_ref_video_fps[slot - 1] = float(e.FPS)
+            clip_ref_video_fps[slot - 1] = float(video_fps_hints.get(slot, float(e.FPS)))
             clip_ref_video_audios[slot - 1] = None
-            local_visual = True
 
         selected_ref_audios, selected_audio_slots, selected_audio_offsets = standalone_audio_clip_plan[i]
         selected_ref_audios = list(selected_ref_audios)
         selected_audio_slots = list(selected_audio_slots)
         selected_audio_offsets = dict(selected_audio_offsets)
-        local_audio_slots = set()
-        for item in local_refs.get("audios", []):
-            slot = int(item["slot"])
+        for slot, media in local_audios.items():
             if ref_audios[slot - 1] is not None:
                 e._LOG.warning(
                     "H3 Extender: Clip %d local Audio %d overrides a conflicting global Audio %d for this clip.",
                     i + 1, slot, slot,
                 )
             selected_ref_audios[slot - 1] = e._load_local_audio_media(
-                item["media"], cache=local_media_decode_cache
+                media, cache=local_media_decode_cache
             )
             if slot not in selected_audio_slots:
                 selected_audio_slots.append(slot)
             selected_audio_offsets[slot] = 0.0
-            local_audio_slots.add(slot)
         selected_audio_slots = sorted(set(int(x) for x in selected_audio_slots))
         selected_ref_audio_count = len(selected_audio_slots)
 
         active_clip_video_count = sum(video is not None for video in clip_ref_videos)
-        clip_mixed_ref_count = e._reference_count(clip_refs) + active_clip_video_count + selected_ref_audio_count
-        if clip_mixed_ref_count > e.MAX_MIXED_REF_ITEMS:
-            raise ValueError(
-                f"MiniMax H3 Extender: Clip {i + 1} has {clip_mixed_ref_count} mixed references; "
-                f"MiniMax H3 supports at most {e.MAX_MIXED_REF_ITEMS}."
-            )
+        # The same accounting authority the enabled-mode preflight uses; the
+        # message and per-clip position are unchanged.
+        assert_clip_media_limit(i, clip_media_accounting(assignment), e.MAX_MIXED_REF_ITEMS)
 
-        if local_visual:
+        if assignment.local_visual:
             clip_base_items, clip_base_blocks, clip_picture_slots, clip_video_slots = e._prepare_shared_refs(
                 vae,
                 audio_vae,
@@ -1457,7 +1639,7 @@ def run(
                 selected_audio_offsets,
                 frame_count / float(e.FPS),
                 cache=standalone_audio_cache,
-                full_audio_slots=local_audio_slots,
+                full_audio_slots=assignment.local_audio_slots,
             )
             clip_ref_items.extend(audio_items)
             clip_ref_blocks.extend(audio_blocks)
@@ -1468,7 +1650,7 @@ def run(
         positive, latent = e._make_ref2va_conditioning(
             clip_text_encoder,
             vae,
-            cfg["prompt"],
+            applied_prompt,
             resolved_width,
             resolved_height,
             frame_count,
@@ -1535,7 +1717,7 @@ def run(
             sampled, _refine_trim, _refine_w, _refine_h = e._refine_ref2va_sample(
                 owner=owner, clip_index=i, clip_count=len(clips), sampled=first_pass,
                 clip_model=clip_model, clip_text_encoder=clip_text_encoder, vae=vae,
-                prompt=cfg["prompt"], frame_count=frame_count,
+                prompt=applied_prompt, frame_count=frame_count,
                 clip_ref_items=clip_ref_items, clip_ref_blocks=clip_ref_blocks,
                 clip_picture_slots=clip_picture_slots, clip_video_slots=clip_video_slots,
                 selected_audio_slots=selected_audio_slots, audio_native_offset=audio_native_offset,
@@ -1557,6 +1739,7 @@ def run(
             computed=(str(run_mode) == "full_batch"),
             generation_seed=cfg["seed"],
             first_visible_offset=int(first_visible_offset),
+            render_provenance=(current_provenance if enhancement_active else None),
         )
         statuses.append(cache_status)
         generated.append(i)
@@ -1703,6 +1886,8 @@ def run(
     )
     if interrupted:
         status += f" | INTERRUPTED after clip {int(interrupted_after)} | checkpoint saved"
+    if rerendered:
+        status += " | " + " | ".join(rerendered)
 
     cache_mb = d._cache_size_mb(data_path, manifest_path)
     final_cache_resolution = e._resolution_from_manifest(final_manifest)

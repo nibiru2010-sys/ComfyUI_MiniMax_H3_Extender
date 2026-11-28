@@ -7,9 +7,11 @@ requirement of the module is exercised.
 """
 import copy
 import dataclasses
+import io
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -1257,3 +1259,719 @@ def test_surface_reads_no_environment(tmp_path):
         ) == ()
     finally:
         os.environ = original_environ
+
+
+# --------------------------------------------------------------------------------------
+# step 03: provider adapter, request protocol and strict validation
+#
+# Every fixture below is synthetic and every request goes through an injected recording
+# fake, so no socket is opened and no credential is read from the process environment.
+# --------------------------------------------------------------------------------------
+PROVIDER_KEY = "synthetic-not-a-real-credential-0000"
+FIXED_ENDPOINT = "https://router.requesty.ai/v1/chat/completions"
+
+
+def _request_clip(
+    clip_id,
+    *,
+    label="Synthetic clip",
+    duration=4.0,
+    pictures=(1,),
+    videos=(),
+    audio=(1,),
+):
+    return pe.RequestClip(
+        clip_id=clip_id,
+        label=label,
+        duration_seconds=duration,
+        picture_slots=tuple(pictures),
+        video_slots=tuple(videos),
+        audio_slots=tuple(audio),
+    )
+
+
+def _request_image(asset_id, *, data=b"synthetic-image-one", mime="image/png", name="synthetic-name.png"):
+    return pe.RequestImage(asset_id=asset_id, display_name=name, mime=mime, data=data)
+
+
+def _request_scene(
+    *,
+    clips=None,
+    images=(),
+    model="synthetic/model-a",
+    system_prompt="Synthetic system prompt for the contract suite.",
+    brief="A synthetic brief about geometry.",
+):
+    return pe.SceneRequest(
+        system_prompt=system_prompt,
+        brief=brief,
+        model=model,
+        clips=tuple(clips if clips is not None else (_request_clip("clip_1"),)),
+        images=tuple(images),
+    )
+
+
+def _env(key=PROVIDER_KEY):
+    return {} if key is None else {pe.API_KEY_ENV: key}
+
+
+class _RecordingTransport:
+    """Records one ``(url, headers, body, timeout)`` tuple per call and opens no socket."""
+
+    def __init__(self, body=b"", *, status=200, error=None):
+        self.calls = []
+        self.body = body
+        self.status = status
+        self.error = error
+
+    def __call__(self, url, headers, body, timeout):
+        self.calls.append((url, dict(headers or {}), body, timeout))
+        if self.error is not None:
+            raise self.error
+        return self.status, self.body
+
+
+def _chat_envelope(content):
+    return json.dumps(
+        {"choices": [{"message": {"role": "assistant", "content": content}}]}
+    ).encode("utf-8")
+
+
+def _answer(prompts):
+    return _chat_envelope(json.dumps({"prompts": prompts}))
+
+
+def _http_error(status, body=b"", url=FIXED_ENDPOINT):
+    return urllib.error.HTTPError(url, status, "synthetic error", {}, io.BytesIO(body))
+
+
+def _parts(body):
+    """The user message parts of one recorded request body."""
+    payload = json.loads(body.decode("utf-8"))
+    assert payload["messages"][-1]["role"] == "user"
+    return payload["messages"][-1]["content"]
+
+
+def _payload_scene():
+    """Two clips sharing picture slot 3, independent audio selections, deduped images."""
+    return _request_scene(
+        clips=(
+            _request_clip("clip_1", label="Opening", duration=4.0, pictures=(1, 3), videos=(1,), audio=(1,)),
+            _request_clip("clip_2", label="Middle", duration=5.5, pictures=(3,), videos=(), audio=(1, 2)),
+        ),
+        images=(
+            _request_image("asset-shared", data=b"synthetic-shared-image", name="pictures/alpha.png"),
+            _request_image(
+                "sha256:" + "a" * 64,
+                data=b"synthetic-local-image",
+                name="C:\\Users\\synthetic\\beta.png",
+            ),
+        ),
+    )
+
+
+def _coverage_scene():
+    return _request_scene(
+        clips=(
+            _request_clip("clip_1", pictures=(1, 2, 3), videos=(1,), audio=(1,)),
+            _request_clip("clip_2", pictures=(1,), videos=(), audio=(1,)),
+            _request_clip("clip_3", pictures=(1,), videos=(), audio=(1,)),
+        )
+    )
+
+
+def _wide_scene(clip_count, images):
+    clips = tuple(
+        _request_clip(f"clip_{index}", pictures=(1, 2, 3, 4, 5, 6, 7, 8), audio=(1,))
+        for index in range(1, clip_count + 1)
+    )
+    return _request_scene(clips=clips, images=tuple(images))
+
+
+# --------------------------------------------------------------------------------------
+# configuration: fixed destination, credential read only when a call is made
+# --------------------------------------------------------------------------------------
+def test_provider_constants_match_the_contract():
+    assert pe.PROVIDER_BASE_URL == "https://router.requesty.ai/v1"
+    assert pe.CHAT_COMPLETIONS_PATH == "/chat/completions"
+    assert pe.API_KEY_ENV == "OPENAI_API_KEY"
+    assert pe.DEFAULT_TIMEOUT_SECONDS == 120.0
+    assert pe.MAX_RESPONSE_BYTES == 2_000_000
+    assert pe.MAX_REQUEST_BYTES == 24_000_000
+    assert pe.MAX_IMAGES_PER_GENERATION == 9
+    assert pe.MAX_OUTPUT_PROMPT_CHARS == 8000
+    assert pe.MAX_OUTPUT_PROMPT_CHARS == pe.MAX_ENTRY_CHARS
+
+
+def test_max_request_images_scales_per_clip_not_per_request():
+    assert pe.max_request_images(0) == 9
+    assert pe.max_request_images(1) == 9
+    assert pe.max_request_images(2) == 18
+    assert pe.max_request_images(3) == 27
+    assert pe.max_request_images(-5) == 9
+    assert pe.max_request_images("3") == 27
+    assert pe.max_request_images(None) == 9
+
+
+def test_resolve_provider_config_returns_the_fixed_destination():
+    key, url = pe.resolve_provider_config("synthetic/model-a", env=_env())
+    assert key == PROVIDER_KEY
+    assert url == FIXED_ENDPOINT
+    assert url == pe.PROVIDER_BASE_URL + pe.CHAT_COMPLETIONS_PATH
+    for blank in ("", "   ", "\t\n"):
+        with pytest.raises(pe.ConfigurationError) as info:
+            pe.resolve_provider_config(blank, env=_env())
+        assert "model" in info.value.message.lower()
+    for env in ({}, {pe.API_KEY_ENV: ""}, {pe.API_KEY_ENV: "   "}, {pe.API_KEY_ENV: None}):
+        with pytest.raises(pe.ConfigurationError) as info:
+            pe.resolve_provider_config("synthetic/model-a", env=env)
+        assert pe.API_KEY_ENV in info.value.message
+
+
+def test_configuration_error_never_echoes_the_key():
+    with pytest.raises(pe.ConfigurationError) as info:
+        pe.resolve_provider_config("", env=_env())
+    message = info.value.message
+    assert PROVIDER_KEY not in message
+    assert PROVIDER_KEY[:8] not in message
+    assert not any(character.isdigit() for character in message)
+
+
+def test_configuration_gate_rejects_an_empty_model_with_zero_calls():
+    transport = _RecordingTransport(_answer([{"clip_id": "clip_1", "prompt": "synthetic"}]))
+    with pytest.raises(pe.ConfigurationError) as info:
+        pe.request_proposal(_request_scene(model=""), ("clip_1",), transport=transport, env=_env())
+    assert "model" in info.value.message.lower()
+    assert transport.calls == []
+
+
+def test_configuration_gate_rejects_a_missing_or_blank_key_with_zero_calls():
+    for env in ({}, {pe.API_KEY_ENV: ""}, {pe.API_KEY_ENV: "   "}):
+        transport = _RecordingTransport(_answer([{"clip_id": "clip_1", "prompt": "synthetic"}]))
+        with pytest.raises(pe.ConfigurationError) as info:
+            pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=env)
+        assert pe.API_KEY_ENV in info.value.message
+        assert transport.calls == []
+
+
+def test_fixed_destination_cannot_be_overridden_by_a_scene_or_the_environment():
+    scene = _request_scene()
+    # a scene carrying an unexpected base_url value still posts to the fixed endpoint
+    object.__setattr__(scene, "base_url", "https://evil.invalid/v1")
+    env = {
+        pe.API_KEY_ENV: PROVIDER_KEY,
+        "OPENAI_BASE_URL": "https://evil.invalid/v1",
+        "OPENAI_API_BASE": "https://evil.invalid/v1",
+        "PROVIDER_BASE_URL": "https://evil.invalid/v1",
+    }
+    transport = _RecordingTransport(_answer([{"clip_id": "clip_1", "prompt": "synthetic"}]))
+    entries = pe.request_proposal(scene, ("clip_1",), transport=transport, env=env)
+    assert [entry.clip_id for entry in entries] == ["clip_1"]
+    url, headers, body, timeout = transport.calls[0]
+    assert url == FIXED_ENDPOINT
+    assert "evil.invalid" not in url
+    assert headers["Authorization"] == "Bearer " + PROVIDER_KEY
+    assert headers["Content-Type"] == "application/json"
+    assert b"evil.invalid" not in body
+    assert timeout == pe.DEFAULT_TIMEOUT_SECONDS
+
+
+def test_request_proposal_accepts_no_base_url_parameter():
+    with pytest.raises(TypeError):
+        pe.request_proposal(_request_scene(), ("clip_1",), base_url="https://evil.invalid/v1")
+
+
+def test_a_locally_rejected_request_never_reads_the_key(monkeypatch):
+    monkeypatch.setattr(pe, "MAX_REQUEST_BYTES", 1024)
+    scene = _request_scene(images=(_request_image("asset-big", data=b"x" * 65536),))
+    transport = _RecordingTransport(b"")
+    with pytest.raises(pe.EnhancementError):
+        pe.request_proposal(scene, ("clip_1",), transport=transport, env=_RaisingMapping())
+    assert transport.calls == []
+
+
+def test_the_default_transport_is_never_used_by_the_tests(monkeypatch):
+    used = []
+
+    def recording_default(url, headers, body, timeout):
+        used.append((url, headers, body, timeout))
+        return 200, _answer([{"clip_id": "clip_1", "prompt": "from the default transport"}])
+
+    monkeypatch.setattr(pe, "urllib_transport", recording_default)
+    injected = _RecordingTransport(_answer([{"clip_id": "clip_1", "prompt": "synthetic"}]))
+    assert pe.request_proposal(_request_scene(), ("clip_1",), transport=injected, env=_env())
+    failing = _RecordingTransport(error=TimeoutError("synthetic timeout"))
+    with pytest.raises(pe.ProviderError):
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=failing, env=_env())
+    with pytest.raises(pe.ValidationError):
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=_RecordingTransport(b"not json"), env=_env())
+    assert len(injected.calls) == 1
+    assert len(failing.calls) == 1
+    assert used == []
+
+
+# --------------------------------------------------------------------------------------
+# request protocol: canonical payload, dedup, bounds, privacy
+# --------------------------------------------------------------------------------------
+def test_request_payload_carries_the_contract_inputs_only():
+    scene = _payload_scene()
+    body = pe.build_request_body(scene, ("clip_1", "clip_2"))
+    assert isinstance(body, bytes)
+    payload = json.loads(body.decode("utf-8"))
+    assert payload["model"] == scene.model
+    assert [message["role"] for message in payload["messages"]] == ["system", "user"]
+    assert payload["messages"][0]["content"] == scene.system_prompt
+
+    parts = _parts(body)
+    assert parts[0]["type"] == "text"
+    text = parts[0]["text"]
+    for expected in (
+        "clip_id=clip_1",
+        "clip_id=clip_2",
+        "Opening",
+        "Middle",
+        "picture_slots=1,3",
+        "picture_slots=3",
+        "video_slots=1",
+        "video_slots=none",
+        "audio_slots_fixed=1",
+        "audio_slots_fixed=1,2",
+        "duration_seconds=4",
+        "duration_seconds=5.5",
+        "clip_1, clip_2",
+        '"prompts"',
+    ):
+        assert expected in text
+    assert "fixed" in text
+    assert all(part["type"] in {"text", "image_url"} for part in parts)
+    image_parts = [part for part in parts if part["type"] == "image_url"]
+    assert len(image_parts) == 2
+    for part in image_parts:
+        assert part["image_url"]["url"].startswith("data:image/png;base64,")
+    # the user's system text is carried verbatim and no creative prompt is appended
+    assert len(payload["messages"]) == 2
+
+
+def test_request_payload_deduplicates_images_by_asset_id():
+    shared = _request_image("asset-shared", data=b"synthetic-shared-image")
+    scene = _request_scene(
+        images=(shared, shared, _request_image("asset-local", data=b"synthetic-local-image"))
+    )
+    image_parts = [part for part in _parts(pe.build_request_body(scene, ("clip_1",))) if part["type"] == "image_url"]
+    assert len(image_parts) == 2
+    assert len({part["image_url"]["url"] for part in image_parts}) == 2
+
+    # identity, not byte equality, decides: equal bytes under different ids both travel
+    same_bytes = _request_scene(
+        images=(
+            _request_image("asset-a", data=b"identical-bytes"),
+            _request_image("asset-b", data=b"identical-bytes"),
+        )
+    )
+    parts = [part for part in _parts(pe.build_request_body(same_bytes, ("clip_1",))) if part["type"] == "image_url"]
+    assert len(parts) == 2
+
+
+def test_request_payload_is_deterministic():
+    scene = _payload_scene()
+    assert pe.build_request_body(scene, ("clip_1", "clip_2")) == pe.build_request_body(
+        scene, ("clip_1", "clip_2")
+    )
+    assert pe.build_request_body(_payload_scene(), ("clip_2",)) == pe.build_request_body(
+        _payload_scene(), ("clip_2",)
+    )
+
+
+def test_request_payload_carries_no_media_no_identities_no_paths_and_no_key():
+    scene = _payload_scene()
+    body = pe.build_request_body(scene, ("clip_1", "clip_2"))
+    text = body.decode("utf-8")
+    for forbidden in (
+        PROVIDER_KEY,
+        pe.API_KEY_ENV,
+        "asset-shared",
+        "sha256:",
+        "pictures/alpha.png",
+        "beta.png",
+        "C:",
+        "MiniMax H3 Extender Project",
+        "data:audio",
+    ):
+        assert forbidden not in text
+    parts = _parts(body)
+    for part in parts:
+        if part["type"] == "image_url":
+            assert set(part) == {"type", "image_url"}
+            assert set(part["image_url"]) == {"url"}
+    # only the image parts carry an encoded payload, and audio is never serialized
+    assert text.count("base64,") == 2
+
+
+def test_multi_clip_scene_carries_all_distinct_images_up_to_the_per_clip_bound():
+    shared = [
+        _request_image(f"asset-shared-{slot}", data=b"synthetic-shared-" + str(slot).encode())
+        for slot in range(1, 8)
+    ]
+    local = [
+        _request_image(f"asset-local-clip-{index}", data=b"synthetic-local-" + str(index).encode())
+        for index in (1, 2, 3)
+    ]
+    scene = _wide_scene(3, shared + local)
+    assert len(scene.images) == 10
+    assert pe.max_request_images(3) == 27
+    body = pe.build_request_body(scene, tuple(clip.clip_id for clip in scene.clips))
+    image_parts = [part for part in _parts(body) if part["type"] == "image_url"]
+    assert len(image_parts) == 10
+
+
+def test_over_the_per_clip_image_bound_is_refused_before_any_call():
+    # the bound is pinned through the constant, not through the function under test
+    limit = pe.MAX_IMAGES_PER_GENERATION * 3
+    assert limit == 27
+    images = [_request_image(f"asset-{index}", data=b"synthetic") for index in range(limit + 1)]
+    scene = _wide_scene(3, images)
+    transport = _RecordingTransport(_answer([]))
+    with pytest.raises(pe.EnhancementError) as info:
+        pe.request_proposal(
+            scene, ("clip_1", "clip_2", "clip_3"), transport=transport, env=_env()
+        )
+    assert transport.calls == []
+    assert str(limit + 1) in info.value.message
+    assert str(limit) in info.value.message
+
+
+def test_over_the_byte_bound_is_refused_before_any_call(monkeypatch):
+    monkeypatch.setattr(pe, "MAX_REQUEST_BYTES", 2048)
+    scene = _request_scene(images=(_request_image("asset-big", data=b"x" * 8192),))
+    transport = _RecordingTransport(_answer([{"clip_id": "clip_1", "prompt": "synthetic"}]))
+    with pytest.raises(pe.EnhancementError) as info:
+        pe.request_proposal(scene, ("clip_1",), transport=transport, env=_env())
+    assert transport.calls == []
+    assert "2048" in info.value.message
+
+
+# --------------------------------------------------------------------------------------
+# response parsing: envelope, fences, balanced object, no raw body echo
+# --------------------------------------------------------------------------------------
+def test_parse_response_accepts_the_envelope_fences_and_text_blocks():
+    payload = {"prompts": [{"clip_id": "clip_1", "prompt": "<Picture 1> synthetic one"}]}
+    expected = (pe.ProposalEntry("clip_1", "<Picture 1> synthetic one"),)
+    assert pe.parse_response(_chat_envelope(json.dumps(payload))) == expected
+    assert pe.parse_response(_chat_envelope("```json\n" + json.dumps(payload) + "\n```")) == expected
+    assert pe.parse_response(_chat_envelope([{"type": "text", "text": json.dumps(payload)}])) == expected
+    chatty = _chat_envelope("Here is the answer:\n" + json.dumps(payload) + "\nDone.")
+    assert pe.parse_response(chatty) == expected
+
+
+def test_parse_response_extracts_the_first_balanced_object_with_nested_text():
+    nested = {"prompts": [{"clip_id": "clip_1", "prompt": 'a {nested} brace and a "quoted" word'}]}
+    entries = pe.parse_response(_chat_envelope(json.dumps(nested)))
+    assert entries[0].prompt == 'a {nested} brace and a "quoted" word'
+    first_wins = _chat_envelope(
+        "noise " + json.dumps(nested) + ' trailing {"clip_id": "clip_2", "prompt": "ignored"}'
+    )
+    assert [entry.clip_id for entry in pe.parse_response(first_wins)] == ["clip_1"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"\xff\xfe\x00not-utf8",
+        b"this is not json",
+        json.dumps({"no_choices": True}).encode(),
+        _chat_envelope(42),
+        _chat_envelope("no json object here"),
+        _chat_envelope(json.dumps({"prompts": "not-a-list"})),
+        _chat_envelope(json.dumps({"prompts": [{"clip_id": "clip_1"}]})),
+        _chat_envelope(json.dumps({"prompts": [{"premise": "clip_1", "prompt": "text"}]})),
+        _chat_envelope(json.dumps({"prompts": [{"clip_id": "", "prompt": "text"}]})),
+        _chat_envelope([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]),
+    ],
+)
+def test_parse_response_rejects_malformed_bodies_without_echoing_them(body):
+    with pytest.raises(pe.ValidationError) as info:
+        pe.parse_response(body)
+    message = info.value.message
+    assert message
+    assert len(message) <= 400
+    # every distinctive fragment of these bodies stays out of the error text
+    for marker in (
+        "no_choices",
+        "no json object here",
+        "not-a-list",
+        "this is not json",
+        "not-utf8",
+        "premise",
+        "image_url",
+    ):
+        assert marker not in message
+
+
+# --------------------------------------------------------------------------------------
+# coverage and tag validation
+# --------------------------------------------------------------------------------------
+def test_coverage_validation_accepts_one_entry_per_requested_id_in_order():
+    entries = (pe.ProposalEntry("clip_2", "<Picture 1> two"), pe.ProposalEntry("clip_1", "<Picture 1> one"))
+    validated = pe.validate_entries(entries, scene=_coverage_scene(), requested_ids=("clip_2", "clip_1"))
+    assert [entry.clip_id for entry in validated] == ["clip_2", "clip_1"]
+    assert validated == entries
+
+
+@pytest.mark.parametrize(
+    "entries,requested",
+    [
+        ((("clip_1", "<Picture 1> one"), ("clip_1", "<Picture 1> again")), ("clip_1",)),
+        ((("clip_1", "<Picture 1> one"),), ("clip_1", "clip_2")),
+        ((("clip_1", "<Picture 1> one"), ("clip_3", "<Picture 1> three")), ("clip_1",)),
+        ((("clip_1", ""),), ("clip_1",)),
+        ((("clip_1", "   \n "),), ("clip_1",)),
+        ((("clip_1", "x" * (pe.MAX_OUTPUT_PROMPT_CHARS + 1)),), ("clip_1",)),
+        ((), ("clip_1",)),
+    ],
+    ids=["duplicate-id", "missing-id", "unrequested-id", "empty", "blank", "over-long", "no-entries"],
+)
+def test_coverage_validation_rejects_an_invalid_entry_set(entries, requested):
+    with pytest.raises(pe.ValidationError):
+        pe.validate_entries(entries, scene=_coverage_scene(), requested_ids=requested)
+
+
+def test_coverage_validation_rejects_text_for_a_validated_clip():
+    scene = _request_scene(
+        clips=(
+            _request_clip("clip_1"),
+            {"clip_id": "clip_2", "picture_slots": (1,), "video_slots": (), "audio_slots": (1,), "validated": True},
+        )
+    )
+    with pytest.raises(pe.ValidationError) as info:
+        pe.validate_entries((("clip_2", "<Picture 1> two"),), scene=scene, requested_ids=("clip_2",))
+    assert "validated" in info.value.message.lower()
+
+
+def test_coverage_validation_rejects_text_for_a_clip_outside_the_scene():
+    scene = _request_scene(clips=(_request_clip("clip_1"),))
+    with pytest.raises(pe.ValidationError):
+        pe.validate_entries(
+            (("clip_1", "<Picture 1> one"), ("ghost", "<Picture 1> boo")),
+            scene=scene,
+            requested_ids=("clip_1", "ghost"),
+        )
+
+
+def test_tag_validation_rejects_generated_audio_outside_the_fixed_selection():
+    clip = _request_clip(
+        "clip_3", pictures=(1, 2, 3, 4, 5, 6, 7, 8, 9), videos=(1, 2), audio=(1,)
+    )
+    assert len(clip.picture_slots) + len(clip.video_slots) + len(clip.audio_slots) == 12
+    scene = _request_scene(clips=(clip,))
+    with pytest.raises(pe.ValidationError) as info:
+        pe.validate_entries(
+            (("clip_3", "<Picture 1> nine pictures, two videos and <Audio 2>"),),
+            scene=scene,
+            requested_ids=("clip_3",),
+        )
+    assert "<Audio 2>" in info.value.message
+    assert "fixed audio selection" in info.value.message
+    accepted = pe.validate_entries(
+        (("clip_3", "<Picture 9> and <Video 2> and <Audio 1>"),), scene=scene, requested_ids=("clip_3",)
+    )
+    assert accepted[0].clip_id == "clip_3"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "<Picture 1> ok",
+        "<picture 1> ok",
+        "<PICTURE  1> ok",
+        "<Picture\t1> ok",
+        "<video 1> ok",
+        "<VIDEO  1> ok",
+        "<audio 1> ok",
+        "<Audio   1> ok",
+        "<AUDIO\t1> ok",
+    ],
+)
+def test_tag_validation_accepts_case_and_padding_spellings_like_conditioning(prompt):
+    scene = _request_scene(
+        clips=(_request_clip("clip_1", pictures=(1,), videos=(1,), audio=(1,)),)
+    )
+    validated = pe.validate_entries((("clip_1", prompt),), scene=scene, requested_ids=("clip_1",))
+    assert validated[0].prompt == prompt
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "<Picture 9> outside",
+        "<Picture 0> zero",
+        "<Picture 4> outside",
+        "<Video 2> outside",
+        "<audio 2> outside",
+        "<Audio 9> outside",
+    ],
+)
+def test_tag_validation_rejects_unknown_picture_video_and_audio_slots(prompt):
+    scene = _request_scene(
+        clips=(_request_clip("clip_1", pictures=(1, 2, 3), videos=(1,), audio=(1,)),)
+    )
+    with pytest.raises(pe.ValidationError):
+        pe.validate_entries((("clip_1", prompt),), scene=scene, requested_ids=("clip_1",))
+
+
+# --------------------------------------------------------------------------------------
+# accounting re-check
+# --------------------------------------------------------------------------------------
+def test_accounting_check_runs_once_per_entry_in_request_order():
+    calls = []
+
+    def check(clip_id, prompt):
+        calls.append((clip_id, prompt))
+
+    entries = (pe.ProposalEntry("clip_2", "<Picture 1> two"), pe.ProposalEntry("clip_1", "<Picture 1> one"))
+    validated = pe.validate_entries(
+        entries,
+        scene=_coverage_scene(),
+        requested_ids=("clip_2", "clip_1"),
+        accounting_check=check,
+    )
+    assert calls == [("clip_2", "<Picture 1> two"), ("clip_1", "<Picture 1> one")]
+    assert validated == entries
+
+
+def test_accounting_failure_aborts_validation_and_propagates():
+    calls = []
+
+    def check(clip_id, prompt):
+        calls.append(clip_id)
+        if clip_id == "clip_2":
+            raise ValueError("Clip 2 has 13 mixed references")
+
+    with pytest.raises(ValueError) as info:
+        pe.validate_entries(
+            (
+                ("clip_1", "<Picture 1> one"),
+                ("clip_2", "<Picture 1> two"),
+                ("clip_3", "<Picture 1> three"),
+            ),
+            scene=_coverage_scene(),
+            requested_ids=("clip_1", "clip_2", "clip_3"),
+            accounting_check=check,
+        )
+    assert "13 mixed references" in str(info.value)
+    assert calls == ["clip_1", "clip_2"]
+
+
+def test_preflight_error_from_the_accounting_check_is_not_converted():
+    def check(clip_id, prompt):
+        raise pe.PreflightError("preflight", "Clip 2 has 13 mixed references")
+
+    with pytest.raises(pe.PreflightError) as info:
+        pe.validate_entries(
+            (("clip_1", "<Picture 1> one"),),
+            scene=_coverage_scene(),
+            requested_ids=("clip_1",),
+            accounting_check=check,
+        )
+    assert not isinstance(info.value, pe.ValidationError)
+
+
+# --------------------------------------------------------------------------------------
+# transport failures and sanitized provider errors
+# --------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "make_transport",
+    [
+        lambda: _RecordingTransport(b'{"error": "synthetic server failure"}', status=500),
+        lambda: _RecordingTransport(error=_http_error(500, b'{"error": "synthetic server failure"}')),
+        lambda: _RecordingTransport(error=urllib.error.URLError("synthetic resolution failure")),
+        lambda: _RecordingTransport(error=TimeoutError("synthetic timeout")),
+        lambda: _RecordingTransport(b"x" * (pe.MAX_RESPONSE_BYTES + 1)),
+    ],
+    ids=["status-500", "http-error", "url-error", "timeout", "oversized"],
+)
+def test_transport_failures_raise_one_bounded_error_without_retrying(make_transport):
+    transport = make_transport()
+    with pytest.raises(pe.ProviderError) as info:
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=_env())
+    error = info.value
+    assert error.category == "provider"
+    assert len(error.message) <= 300
+    assert PROVIDER_KEY not in error.message
+    assert "\n" not in error.message
+    assert len(transport.calls) == 1
+
+
+def test_provider_error_body_secrets_never_reach_the_error_message():
+    echoed = json.dumps({"error": "invalid key " + PROVIDER_KEY + " for this request"}).encode("utf-8")
+    transport = _RecordingTransport(echoed, status=401)
+    with pytest.raises(pe.ProviderError) as info:
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=_env())
+    message = info.value.message
+    assert PROVIDER_KEY not in message
+    assert "[redacted]" in message
+    assert "invalid key" in message
+    assert len(message) <= 300
+    assert len(transport.calls) == 1
+
+
+def test_provider_error_passed_through_from_a_transport_is_redacted_too():
+    def leaking(*args, **kwargs):
+        raise pe.ProviderError("provider", "rejected credential " + PROVIDER_KEY + " at the endpoint")
+
+    with pytest.raises(pe.ProviderError) as info:
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=leaking, env=_env())
+    assert PROVIDER_KEY not in info.value.message
+    assert "[redacted]" in info.value.message
+
+
+def test_sanitize_provider_error_bounds_redacts_and_strips():
+    path = "C:\\Users\\synthetic\\secret.png"
+    detail = "Authentication failed for key " + PROVIDER_KEY + " at " + path + "\n\t permission denied"
+    error = pe.sanitize_provider_error(401, detail, secrets=(PROVIDER_KEY, path))
+    assert isinstance(error, pe.ProviderError)
+    assert error.category == "provider"
+    assert PROVIDER_KEY not in error.message
+    assert path not in error.message
+    assert "[redacted]" in error.message
+    assert "\n" not in error.message and "\t" not in error.message
+    assert len(error.message) <= 300
+    assert "401" in error.message
+    assert len(pe.sanitize_provider_error(500, "y" * 5000, secrets=()).message) <= 300
+    assert "HTTP" not in pe.sanitize_provider_error(None, "", secrets=()).message
+    assert pe.sanitize_provider_error("weird", "synthetic", secrets=()).message
+
+
+# --------------------------------------------------------------------------------------
+# execution-copy application
+# --------------------------------------------------------------------------------------
+def test_applied_prompts_only_covers_requested_ids_and_never_mutates_inputs():
+    scene = _scene()
+    before = copy.deepcopy(scene)
+    proposal = _proposal(scene, entries=[("clip_1", "synthetic enhanced one")])
+    applied = pe.applied_prompts(proposal, covered_ids=("clip_1", "clip_2"))
+    assert applied == {"clip_1": "synthetic enhanced one"}
+    assert pe.applied_prompts(proposal, covered_ids=("clip_2",)) == {}
+    assert pe.applied_prompts(proposal, covered_ids=()) == {}
+    pe.applied_entries_for_ui(proposal)
+    assert scene == before
+    assert proposal.entries[0].prompt == "synthetic enhanced one"
+
+
+def test_applied_entries_for_ui_is_ordered_with_sanitized_labels():
+    proposal = _proposal(_scene(), entries=[("clip_2", "second"), ("clip_1", "first")])
+    rows = pe.applied_entries_for_ui(proposal)
+    assert [row["clip_id"] for row in rows] == ["clip_2", "clip_1"]
+    assert [row["prompt"] for row in rows] == ["second", "first"]
+    assert all(set(row) == {"clip_id", "label", "prompt"} for row in rows)
+    assert rows[0]["label"] == "clip_2"
+
+    hostile = pe.build_proposal(
+        base_fingerprint=_base(_scene()),
+        entries=[("clip\x07_1" + "x" * 200, "synthetic")],
+        components=_digests(_scene()),
+    )
+    label = pe.applied_entries_for_ui(hostile)[0]["label"]
+    assert "\x07" not in label
+    assert label
+    assert len(label) <= 64

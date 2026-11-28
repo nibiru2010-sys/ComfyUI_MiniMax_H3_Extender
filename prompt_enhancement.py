@@ -7,6 +7,12 @@ record, the coverage set and proposal identity, the coverage-expansion merge, th
 approval comparison with sanitized change categories, and the bounded, atomically
 written, owner-scoped proposal record store.
 
+The online provider adapter is the single external boundary of this module: one
+bounded HTTPS POST to a fixed Chat Completions destination, with the credential read
+from the process environment at call time through :func:`resolve_provider_config` and
+the transport injected as a plain callable.  Every response is parsed and validated
+locally, against the same tag syntax conditioning uses, before a prompt can be applied.
+
 Module-level imports are the Python standard library only.  No ``extender``,
 ``comfy`` or ``torch`` access happens here, at import time or later: the brokered
 test suite imports this module with the repository root on ``sys.path`` and no
@@ -16,11 +22,15 @@ no environment read, no file I/O.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -701,3 +711,741 @@ def write_proposal(cache_root, owner, proposal) -> None:
             _unlink_quietly(temp_path)
     except OSError:
         raise EnhancementError("write", "Proposal record could not be written.") from None
+
+
+# --------------------------------------------------------------------------------------
+# provider configuration: fixed destination, credential read at call time
+# --------------------------------------------------------------------------------------
+# Server-only destination.  There is deliberately no parameter, widget or environment
+# override: a workflow can never pair its own URL with the server credential.
+PROVIDER_BASE_URL = "https://router.requesty.ai/v1"
+CHAT_COMPLETIONS_PATH = "/chat/completions"
+API_KEY_ENV = "OPENAI_API_KEY"
+
+DEFAULT_TIMEOUT_SECONDS = 120.0
+MAX_RESPONSE_BYTES = 2_000_000
+MAX_REQUEST_BYTES = 24_000_000
+# The nine logical picture slots are a per-generation (per-clip) conditioning limit,
+# mirroring ``extender.py:155-156`` ``MAX_IMAGE_REFS`` - not a per-request total.
+MAX_IMAGES_PER_GENERATION = 9
+MAX_OUTPUT_PROMPT_CHARS = 8000
+
+# Tag syntax mirrors conditioning exactly (``extender.py:2428-2430``, ``extender.py:2131``):
+# case-insensitive with any run of whitespace before the ordinal.
+PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)>", re.IGNORECASE)
+VIDEO_TAG_RE = re.compile(r"<Video\s+(\d+)>", re.IGNORECASE)
+AUDIO_TAG_RE = re.compile(r"<Audio\s+(\d+)>", re.IGNORECASE)
+
+_PROVIDER_ERROR_MAX_CHARS = 300
+_PROVIDER_DETAIL_READ_BYTES = 2048
+_LABEL_MAX_CHARS = 64
+_LABEL_FALLBACK = "Clip"
+_REQUEST_TEXT_OVERHEAD = 1024
+_REQUEST_PART_OVERHEAD = 96
+_DEFAULT_IMAGE_MIME = "image/png"
+_MIME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+-]*/[A-Za-z0-9][A-Za-z0-9.+-]*$")
+_FENCE_PATTERN = re.compile(r"```[A-Za-z0-9_+-]*")
+
+
+def max_request_images(clip_count) -> int:
+    """The per-request image bound: nine logical picture slots per clip.
+
+    The nine-slot limit is a per-generation conditioning limit, so a multi-clip scene
+    may legitimately carry more than nine distinct images in one request.
+    """
+    try:
+        count = int(clip_count)
+    except (TypeError, ValueError):
+        count = 0
+    return MAX_IMAGES_PER_GENERATION * max(1, count)
+
+
+def resolve_provider_config(model: str, *, env: Mapping[str, str]) -> tuple[str, str]:
+    """``(api_key, url)`` for the fixed destination, or a readable configuration error.
+
+    Call this only when a request is actually needed, so Prepare-only reuse, stale
+    rejection and Off never read the credential.  The messages name the model input or
+    the environment variable; they never echo the credential, its length or a prefix.
+    """
+    model_text = _text(model).strip()
+    if not model_text:
+        raise ConfigurationError(
+            "config",
+            "Prompt enhancement needs a model string before a request can be sent.",
+        )
+    key = ""
+    if env is not None:
+        value = env.get(API_KEY_ENV)
+        key = "" if value is None else str(value).strip()
+    if not key:
+        raise ConfigurationError(
+            "config",
+            f"Prompt enhancement needs the {API_KEY_ENV} environment variable set on the "
+            "server; no request was sent.",
+        )
+    return key, PROVIDER_BASE_URL + CHAT_COMPLETIONS_PATH
+
+
+# --------------------------------------------------------------------------------------
+# sanitized provider errors
+# --------------------------------------------------------------------------------------
+def sanitize_provider_error(status: int | None, detail: str, *, secrets: Sequence[str]) -> ProviderError:
+    """A bounded, readable, credential-free :class:`ProviderError`.
+
+    Every declared secret occurrence becomes ``[redacted]``; non-printable characters
+    are stripped; the whole message is capped at 300 characters, so a provider body is
+    never echoed back whole.  ``category`` is a fixed token and can never carry
+    provider text.
+    """
+    status_code = None
+    if status is not None:
+        try:
+            status_code = int(status)
+        except (TypeError, ValueError):
+            status_code = None
+    text = _text(detail)
+    for secret in secrets or ():
+        secret_text = _text(secret)
+        if secret_text:
+            text = text.replace(secret_text, "[redacted]")
+    text = "".join(character if character.isprintable() else " " for character in text)
+    text = re.sub(r"\s+", " ", text).strip()
+    prefix = (
+        "Provider request failed"
+        if status_code is None
+        else f"Provider request failed (HTTP {status_code})"
+    )
+    message = prefix + (": " + text if text else "")
+    if len(message) > _PROVIDER_ERROR_MAX_CHARS:
+        message = message[: _PROVIDER_ERROR_MAX_CHARS - 3].rstrip() + "..."
+    return ProviderError("provider", message)
+
+
+def _http_error_detail(error) -> str:
+    """At most ``_PROVIDER_DETAIL_READ_BYTES`` of an HTTP error body, decoded leniently."""
+    try:
+        body = error.read(_PROVIDER_DETAIL_READ_BYTES)
+    except Exception:
+        return ""
+    if isinstance(body, (bytearray, memoryview)):
+        body = bytes(body)
+    if not isinstance(body, bytes):
+        return ""
+    return body.decode("utf-8", "replace")
+
+
+def _http_error_status(error) -> int | None:
+    try:
+        return int(getattr(error, "code", None))
+    except (TypeError, ValueError):
+        return None
+
+
+def _timeout_seconds(value) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(seconds) or seconds <= 0:
+        return DEFAULT_TIMEOUT_SECONDS
+    return seconds
+
+
+# --------------------------------------------------------------------------------------
+# transport seam: the single permitted external boundary
+# --------------------------------------------------------------------------------------
+def urllib_transport(url, headers, body: bytes, timeout: float) -> tuple[int, bytes]:
+    """One bounded POST via ``urllib``; never retries.
+
+    Reads at most ``MAX_RESPONSE_BYTES + 1`` bytes and converts ``HTTPError``,
+    ``URLError`` and timeouts into a bounded :class:`ProviderError`.  Tests inject a
+    recording fake instead of calling this.
+    """
+    request = urllib.request.Request(url, data=body, headers=dict(headers or {}), method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", None) or response.getcode() or 0)
+            data = response.read(MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        raise sanitize_provider_error(
+            _http_error_status(error), _http_error_detail(error), secrets=()
+        ) from None
+    except urllib.error.URLError as error:
+        raise sanitize_provider_error(
+            None, "the network request failed: " + _text(getattr(error, "reason", error)), secrets=()
+        ) from None
+    except (TimeoutError, OSError) as error:
+        raise sanitize_provider_error(
+            None, "the network request failed: " + _text(error), secrets=()
+        ) from None
+    if isinstance(data, (bytearray, memoryview)):
+        data = bytes(data)
+    if not isinstance(data, bytes):
+        raise sanitize_provider_error(status, "the response was not a byte sequence.", secrets=())
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise sanitize_provider_error(status, "the response exceeded the maximum size.", secrets=())
+    return status, data
+
+
+def _single_post(sender, url, headers, body, timeout, api_key) -> bytes:
+    """Perform exactly one transport call and return a bounded, 2xx response body.
+
+    No retry, no streaming, no second endpoint.  Every failure mode becomes one bounded
+    :class:`ProviderError` with the credential redacted.
+    """
+    try:
+        result = sender(url, headers, body, timeout)
+    except ProviderError as error:
+        # A transport may already have sanitized its own message; the credential is
+        # still scrubbed here because the transport itself does not know it.
+        text = _text(error.message)
+        if api_key:
+            text = text.replace(api_key, "[redacted]")
+        raise ProviderError(error.category, text) from None
+    except EnhancementError as error:
+        raise ProviderError("provider", error.message) from None
+    except urllib.error.HTTPError as error:
+        raise sanitize_provider_error(
+            _http_error_status(error), _http_error_detail(error), secrets=(api_key,)
+        ) from None
+    except urllib.error.URLError as error:
+        raise sanitize_provider_error(
+            None,
+            "the network request failed: " + _text(getattr(error, "reason", error)),
+            secrets=(api_key,),
+        ) from None
+    except TimeoutError:
+        raise sanitize_provider_error(None, "the request timed out.", secrets=(api_key,)) from None
+    except OSError as error:
+        raise sanitize_provider_error(
+            None, "the network request failed: " + _text(error), secrets=(api_key,)
+        ) from None
+    except Exception:
+        raise sanitize_provider_error(None, "the transport failed.", secrets=(api_key,)) from None
+
+    try:
+        status, payload = result
+    except (TypeError, ValueError):
+        raise sanitize_provider_error(
+            None, "the transport returned an unusable result.", secrets=(api_key,)
+        ) from None
+    try:
+        status_code = int(status)
+    except (TypeError, ValueError):
+        raise sanitize_provider_error(
+            None, "the transport returned an unusable status.", secrets=(api_key,)
+        ) from None
+    if isinstance(payload, (bytearray, memoryview)):
+        payload = bytes(payload)
+    if not isinstance(payload, bytes):
+        raise sanitize_provider_error(
+            status_code, "the response was not a byte sequence.", secrets=(api_key,)
+        ) from None
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise sanitize_provider_error(
+            status_code, "the response exceeded the maximum size.", secrets=(api_key,)
+        ) from None
+    if status_code < 200 or status_code >= 300:
+        raise sanitize_provider_error(
+            status_code,
+            payload[:_PROVIDER_DETAIL_READ_BYTES].decode("utf-8", "replace"),
+            secrets=(api_key,),
+        ) from None
+    return payload
+
+
+# --------------------------------------------------------------------------------------
+# request protocol: canonical payload built from resolved scene values only
+# --------------------------------------------------------------------------------------
+def _display_label(value) -> str:
+    """A short single-line label for manifests and the read-only preview."""
+    text = "".join(character if character.isprintable() else " " for character in _text(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > _LABEL_MAX_CHARS:
+        text = text[: _LABEL_MAX_CHARS - 3].rstrip() + "..."
+    return text or _LABEL_FALLBACK
+
+
+def _format_seconds(value) -> str:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = _DEFAULT_DURATION
+    if not math.isfinite(seconds):
+        seconds = _DEFAULT_DURATION
+    text = f"{seconds:.3f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _slot_list(slots) -> str:
+    values = []
+    for slot in slots or ():
+        try:
+            values.append(str(int(slot)))
+        except (TypeError, ValueError):
+            continue
+    return ",".join(values) if values else "none"
+
+
+def _slot_ints(slots) -> tuple[int, ...]:
+    values = []
+    for slot in slots or ():
+        try:
+            values.append(int(slot))
+        except (TypeError, ValueError):
+            continue
+    return tuple(values)
+
+
+def _clip_fields(clip) -> dict:
+    """Read one clip tolerantly: a :class:`RequestClip` or a plain mapping.
+
+    The mapping form exists for callers that have not converted yet and is also the only
+    way a lock state (``validated``) can reach validation, because ``RequestClip``
+    deliberately carries no lock field.
+    """
+    if isinstance(clip, Mapping):
+        return {
+            "clip_id": str(clip.get("clip_id") or clip.get("id") or ""),
+            "label": clip.get("label") if clip.get("label") is not None else clip.get("name"),
+            "duration": clip.get("duration_seconds", clip.get("duration", _DEFAULT_DURATION)),
+            "pictures": tuple(clip.get("picture_slots") or ()),
+            "videos": tuple(clip.get("video_slots") or ()),
+            "audio": tuple(clip.get("audio_slots") or ()),
+            "validated": bool(clip.get("validated", False)),
+        }
+    return {
+        "clip_id": str(getattr(clip, "clip_id", "") or ""),
+        "label": getattr(clip, "label", None),
+        "duration": getattr(clip, "duration_seconds", _DEFAULT_DURATION),
+        "pictures": tuple(getattr(clip, "picture_slots", ()) or ()),
+        "videos": tuple(getattr(clip, "video_slots", ()) or ()),
+        "audio": tuple(getattr(clip, "audio_slots", ()) or ()),
+        "validated": bool(getattr(clip, "validated", False)),
+    }
+
+
+def _manifest_line(clip) -> str:
+    fields = _clip_fields(clip)
+    return (
+        f"- clip_id={fields['clip_id']}"
+        f" label={_display_label(fields['label'] or fields['clip_id'])}"
+        f" duration_seconds={_format_seconds(fields['duration'])}"
+        f" picture_slots={_slot_list(fields['pictures'])}"
+        f" video_slots={_slot_list(fields['videos'])}"
+        f" audio_slots_fixed={_slot_list(fields['audio'])}"
+    )
+
+
+def _request_text(scene, clips, requested, image_count: int) -> str:
+    """The plain-language user message: brief, per-clip manifest, requested ids, rules."""
+    lines = [
+        "Prepare one prompt per requested clip for a synthetic video-sequence renderer.",
+        "",
+        "Scene brief:",
+        normalize_brief(getattr(scene, "brief", "")) or "(no brief provided)",
+        "",
+        "Scene clips (stable clip ids and the fixed conditioning slots of each clip):",
+    ]
+    lines.extend(_manifest_line(clip) for clip in clips)
+    lines.extend(
+        [
+            "",
+            "Requested clip ids (exactly one prompt entry for each, in this order): "
+            + (", ".join(requested) if requested else "(none)"),
+            "",
+            "Tags are fixed conditioning, never free choices: <Picture N> may only name one of",
+            "the clip's picture_slots, <Video N> only one of its video_slots, and <Audio N> only",
+            "one of its audio_slots_fixed. The audio selection is fixed: generated text can never",
+            "add, remove or renumber audio tags beyond those slots.",
+        ]
+    )
+    if image_count:
+        lines.append("")
+        lines.append(
+            f"Attached images: {image_count} (one per distinct picture reference, in scene order)."
+        )
+    lines.append("")
+    lines.extend(
+        [
+            f"Every prompt must be a non-empty string of at most {MAX_OUTPUT_PROMPT_CHARS} characters.",
+            "Answer with exactly one JSON object and nothing else, in this shape:",
+            '{"prompts": [{"clip_id": "<requested clip id>", "prompt": "<prompt text>"}]}',
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _distinct_images(images) -> list:
+    """Deduplicate by ``asset_id``, keeping first-appearance order."""
+    distinct = []
+    seen = set()
+    missing = 0
+    for image in images or ():
+        asset_id = _text(getattr(image, "asset_id", ""))
+        if asset_id:
+            key = asset_id
+        else:
+            missing += 1
+            key = "\x00anonymous:%d" % missing
+        if key in seen:
+            continue
+        seen.add(key)
+        distinct.append(image)
+    return distinct
+
+
+def _image_data_url(image) -> str:
+    """A ``data:`` URL for one image; the identity is never transmitted."""
+    mime = _text(getattr(image, "mime", "")).strip()
+    if not _MIME_PATTERN.match(mime):
+        mime = _DEFAULT_IMAGE_MIME
+    raw = getattr(image, "data", b"")
+    if isinstance(raw, (bytearray, memoryview)):
+        raw = bytes(raw)
+    if not isinstance(raw, bytes):
+        raise EnhancementError("payload", "One image payload could not be read for the request.")
+    return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
+
+
+def build_request_body(scene, requested_ids) -> bytes:
+    """The canonical UTF-8 request body: one system message and one user message.
+
+    Carries only the promised inputs - the user's system text, the brief, the per-clip
+    slot manifest and the deduplicated image payloads.  Video bytes, audio bytes, audio
+    identities or digests, local names and paths, project keys and the credential are
+    never serialized.  Both request bounds (image count, byte size) are enforced here,
+    before any call; nothing is ever silently truncated.
+    """
+    clips = tuple(getattr(scene, "clips", ()) or ())
+    requested = [_text(item) for item in (requested_ids or ())]
+    images = _distinct_images(getattr(scene, "images", ()) or ())
+    limit = max_request_images(len(clips))
+    if len(images) > limit:
+        raise PreflightError(
+            "payload",
+            f"The scene needs {len(images)} distinct images, but one request can carry at "
+            f"most {limit} ({MAX_IMAGES_PER_GENERATION} per clip for {len(clips)} clips).",
+        )
+    text = _request_text(scene, clips, requested, len(images))
+    parts = [{"type": "text", "text": text}]
+    total = len(text.encode("utf-8")) + _REQUEST_TEXT_OVERHEAD
+    if total > MAX_REQUEST_BYTES:
+        raise EnhancementError(
+            "payload",
+            f"The prompt-enhancement request would exceed the {MAX_REQUEST_BYTES}-byte limit.",
+        )
+    for image in images:
+        data_url = _image_data_url(image)
+        total += len(data_url) + _REQUEST_PART_OVERHEAD
+        if total > MAX_REQUEST_BYTES:
+            raise EnhancementError(
+                "payload",
+                f"The prompt-enhancement request would exceed the {MAX_REQUEST_BYTES}-byte "
+                "limit; reduce the number or size of the selected images.",
+            )
+        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+    payload = {
+        "model": _text(getattr(scene, "model", "")),
+        "messages": [
+            {"role": "system", "content": _text(getattr(scene, "system_prompt", ""))},
+            {"role": "user", "content": parts},
+        ],
+    }
+    body = _canonical_json(payload).encode("utf-8")
+    if len(body) > MAX_REQUEST_BYTES:
+        raise EnhancementError(
+            "payload",
+            f"The prompt-enhancement request would exceed the {MAX_REQUEST_BYTES}-byte limit.",
+        )
+    return body
+
+
+# --------------------------------------------------------------------------------------
+# response parsing: envelope, fences, first balanced JSON object
+# --------------------------------------------------------------------------------------
+def _response_content(payload) -> str:
+    if not isinstance(payload, Mapping):
+        raise ValidationError("response", "The provider response was not a JSON object.")
+    choices = payload.get("choices")
+    if not isinstance(choices, (list, tuple)) or not choices:
+        raise ValidationError("response", "The provider response carried no choices.")
+    choice = choices[0]
+    if not isinstance(choice, Mapping):
+        raise ValidationError("response", "The provider response choice was not an object.")
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        raise ValidationError("response", "The provider response carried no message.")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        blocks = []
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            if _text(block.get("type")) != "text":
+                continue
+            piece = block.get("text")
+            if isinstance(piece, str):
+                blocks.append(piece)
+        if blocks:
+            return "\n".join(blocks)
+        raise ValidationError("response", "The provider response carried no text content.")
+    raise ValidationError("response", "The provider response content was not text.")
+
+
+def _first_json_object(text: str) -> str | None:
+    """The first brace-balanced JSON object, scanning string-free of braces in strings."""
+    position = 0
+    while True:
+        start = text.find("{", position)
+        if start < 0:
+            return None
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            character = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : index + 1]
+        position = start + 1
+
+
+def parse_response(body: bytes) -> tuple[ProposalEntry, ...]:
+    """Parse one provider body into ordered entries; every failure is a bounded error.
+
+    Accepts a fenced code block, a ``type == "text"`` content list and surrounding
+    prose.  Messages never include any part of the raw body.
+    """
+    if isinstance(body, (bytearray, memoryview)):
+        body = bytes(body)
+    if not isinstance(body, bytes):
+        raise ValidationError("response", "The provider response was not a byte sequence.")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValidationError("response", "The provider response was not valid UTF-8 text.") from None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        raise ValidationError("response", "The provider response was not valid JSON.") from None
+    content = _response_content(payload)
+    object_text = _first_json_object(_FENCE_PATTERN.sub("", content))
+    if object_text is None:
+        raise ValidationError("response", "The provider response contained no JSON object.")
+    try:
+        answered = json.loads(object_text)
+    except ValueError:
+        raise ValidationError("response", "The provider answer was not readable JSON.") from None
+    if not isinstance(answered, Mapping):
+        raise ValidationError("response", "The provider answer was not a JSON object.")
+    raw_entries = answered.get("prompts")
+    if not isinstance(raw_entries, (list, tuple)):
+        raise ValidationError("response", 'The provider answer carried no "prompts" list.')
+    entries = []
+    for item in raw_entries:
+        if not isinstance(item, Mapping):
+            raise ValidationError("response", "A provider prompt entry was not an object.")
+        clip_id = item.get("clip_id")
+        prompt = item.get("prompt")
+        if not isinstance(clip_id, str) or not clip_id.strip():
+            raise ValidationError("response", "A provider prompt entry carried no clip id.")
+        if not isinstance(prompt, str):
+            raise ValidationError("response", "A provider prompt entry carried no prompt text.")
+        entries.append(ProposalEntry(clip_id=clip_id, prompt=prompt))
+    return tuple(entries)
+
+
+# --------------------------------------------------------------------------------------
+# local validation: coverage, prompt bounds, tag syntax, accounting re-check
+# --------------------------------------------------------------------------------------
+def _reject_tags(clip_id, pattern, prompt, allowed, label) -> None:
+    for match in pattern.finditer(prompt):
+        slot = int(match.group(1))
+        if slot not in allowed:
+            raise ValidationError(
+                "tags",
+                f"The provider prompt for clip {clip_id} uses <{label} {slot}>, which is not "
+                f"one of the clip's {label.lower()} slots.",
+            )
+
+
+def _reject_audio_tags(clip_id, prompt, allowed) -> None:
+    for match in AUDIO_TAG_RE.finditer(prompt):
+        slot = int(match.group(1))
+        if slot not in allowed:
+            raise ValidationError(
+                "tags",
+                f"The provider prompt for clip {clip_id} uses <Audio {slot}>, which is outside "
+                "the clip's fixed audio selection.",
+            )
+
+
+def validate_entries(
+    entries,
+    *,
+    scene,
+    requested_ids,
+    accounting_check=None,
+) -> tuple[ProposalEntry, ...]:
+    """Strict local validation of one response against the scene it was requested for.
+
+    Exactly one entry per requested id, no other clip, a non-empty bounded prompt, and
+    only tags that name a slot the clip actually conditions on - a ``<Audio N>`` tag
+    outside the clip's fixed selection is rejected, so generated text can never change
+    audio selection or offsets.  ``accounting_check(clip_id, prompt)`` runs once per
+    entry, in request order, and its exception propagates unchanged.
+    """
+    requested = [_text(item) for item in (requested_ids or ())]
+    if len(set(requested)) != len(requested):
+        raise ValidationError("coverage", "The requested clip list contains a duplicate clip id.")
+    requested_set = set(requested)
+    clips = {}
+    for clip in getattr(scene, "clips", ()) or ():
+        fields = _clip_fields(clip)
+        if fields["clip_id"] and fields["clip_id"] not in clips:
+            clips[fields["clip_id"]] = fields
+
+    validated_entries = []
+    seen = set()
+    for entry in entries or ():
+        item = _entry_of(entry)
+        clip_id = item.clip_id
+        if not clip_id:
+            raise ValidationError("coverage", "The provider answer contains an entry without a clip id.")
+        if clip_id in seen:
+            raise ValidationError(
+                "coverage",
+                f"The provider answer contains more than one prompt for clip {clip_id}.",
+            )
+        seen.add(clip_id)
+        if clip_id not in requested_set:
+            raise ValidationError(
+                "coverage",
+                f"The provider answer contains a prompt for clip {clip_id}, which was not requested.",
+            )
+        fields = clips.get(clip_id)
+        if fields is None:
+            raise ValidationError(
+                "coverage",
+                f"The provider answer contains a prompt for clip {clip_id}, which is not part "
+                "of this scene.",
+            )
+        if fields["validated"]:
+            raise ValidationError(
+                "coverage",
+                f"The provider answer contains a prompt for clip {clip_id}, which is validated "
+                "and keeps its card prompt.",
+            )
+        prompt = item.prompt
+        if not prompt.strip():
+            raise ValidationError(
+                "coverage", f"The provider answer contains an empty prompt for clip {clip_id}."
+            )
+        if len(prompt) > MAX_OUTPUT_PROMPT_CHARS:
+            raise ValidationError(
+                "coverage",
+                f"The provider prompt for clip {clip_id} is {len(prompt)} characters; the limit "
+                f"is {MAX_OUTPUT_PROMPT_CHARS}.",
+            )
+        pictures = _slot_ints(fields["pictures"])
+        videos = _slot_ints(fields["videos"])
+        audio = _slot_ints(fields["audio"])
+        _reject_tags(clip_id, PICTURE_TAG_RE, prompt, pictures, "Picture")
+        _reject_tags(clip_id, VIDEO_TAG_RE, prompt, videos, "Video")
+        _reject_audio_tags(clip_id, prompt, audio)
+        if accounting_check is not None:
+            accounting_check(clip_id, prompt)
+        validated_entries.append(item)
+
+    for clip_id in requested:
+        if clip_id not in seen:
+            raise ValidationError(
+                "coverage", f"The provider answer contains no prompt for requested clip {clip_id}."
+            )
+    return tuple(validated_entries)
+
+
+# --------------------------------------------------------------------------------------
+# one request: resolve, build, post once, parse, validate
+# --------------------------------------------------------------------------------------
+def request_proposal(
+    scene: SceneRequest,
+    requested_ids: Sequence[str],
+    *,
+    transport=None,
+    env=None,
+    timeout=DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[ProposalEntry, ...]:
+    """One bounded POST to the fixed destination, returning validated entries.
+
+    ``transport`` and ``env`` are injection points for the brokered suite; the
+    production call site passes neither.  The payload is built and bounded first, so a
+    locally rejected scene never reads the credential; the credential is then read once,
+    immediately before the single call.  There is no retry.
+    """
+    body = build_request_body(scene, requested_ids)
+    api_key, url = resolve_provider_config(getattr(scene, "model", ""), env=_environment(env))
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": "Bearer " + api_key,
+    }
+    sender = urllib_transport if transport is None else transport
+    response = _single_post(
+        sender, url, headers, body, _timeout_seconds(timeout), api_key
+    )
+    return validate_entries(parse_response(response), scene=scene, requested_ids=requested_ids)
+
+
+def _environment(env):
+    """The caller's mapping, or the process environment read at call time."""
+    return os.environ if env is None else env
+
+
+# --------------------------------------------------------------------------------------
+# execution-copy application: never a write-back into the card text
+# --------------------------------------------------------------------------------------
+def applied_prompts(proposal, *, covered_ids) -> dict[str, str]:
+    """The execution-copy prompt map, restricted to the covered clip ids.
+
+    The caller's card text stays authoritative for state export, so this cannot become a
+    write-back loop.  Nothing in ``proposal`` or in the caller's clips is mutated.
+    """
+    wanted = [_text(clip_id) for clip_id in (covered_ids or ())]
+    available = {}
+    for entry in getattr(proposal, "entries", ()) or ():
+        clip_id = _text(getattr(entry, "clip_id", ""))
+        if clip_id and clip_id not in available:
+            available[clip_id] = _text(getattr(entry, "prompt", ""))
+    return {clip_id: available[clip_id] for clip_id in wanted if clip_id in available}
+
+
+def applied_entries_for_ui(proposal) -> list[dict]:
+    """The ordered read-only preview rows: ``clip_id``, sanitized ``label``, ``prompt``."""
+    rows = []
+    for entry in getattr(proposal, "entries", ()) or ():
+        clip_id = _text(getattr(entry, "clip_id", ""))
+        rows.append(
+            {
+                "clip_id": clip_id,
+                "label": _display_label(clip_id),
+                "prompt": _text(getattr(entry, "prompt", "")),
+            }
+        )
+    return rows
