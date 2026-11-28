@@ -5515,6 +5515,43 @@ def _enhancement_clip_labels(clips):
     return labels
 
 
+def _enhancement_no_work_reason(clips):
+    """Why the eligible set is empty, worded from the timeline this execution received.
+
+    An empty eligible set has two causes and they are not interchangeable: a timeline whose
+    clips are all Validated, and a timeline that holds no clip at all.  The wording is
+    derived from the same clip list the eligibility came from, so it can never describe an
+    empty timeline as an all-validated one.
+    """
+    return "the timeline has no clips" if not clips else "every clip is Validated"
+
+
+def _enhancement_no_work_message(*, status, categories, clips, nothing_to_do, has_proposal):
+    """The one bounded explanation for a pass that requested and published nothing.
+
+    ``status`` is ``ready`` for a kept proposal that is still current and ``stale`` for one
+    whose base has moved.  The out-of-date branch names the closed-vocabulary categories,
+    because that is exactly the state in which approval is refused; the ready branch says
+    what the user can do next.  Both stay inside the payload's bounded message length.
+    """
+    reason = _enhancement_no_work_reason(clips)
+    if status == "stale":
+        return (
+            "The current proposal is out of date: "
+            + ", ".join(categories)
+            + f". No clip is eligible ({reason}), so {nothing_to_do}. The previous text stays "
+            "visible but cannot be approved."
+        )
+    return (
+        f"No clip is eligible ({reason}), so {nothing_to_do}. "
+        + (
+            "The current proposal is unchanged."
+            if has_proposal
+            else "Add a clip or un-validate one to request prompts."
+        )
+    )
+
+
 def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id=""):
     """The read-only payload merged into ``h3_extender_state[0]``.
 
@@ -5791,6 +5828,32 @@ def _resolve_enhancement_execution(
             )
         return rebuilt
 
+    def change_categories_of(proposal):
+        """The closed-vocabulary categories that separate ``proposal`` from this base."""
+        previous = pe.record_comparison_inputs(proposal)
+        if previous is None:
+            return (pe.CHANGE_UNKNOWN,)
+        return pe.approval_change_categories(
+            previous,
+            {
+                "components": components,
+                "covered": pe.covered_clip_ids(proposal),
+                "eligible": eligible,
+            },
+        )
+
+    def kept_status(proposal):
+        """``ready`` while a kept proposal is current for this base, else ``stale`` + reasons.
+
+        A no-write pass keeps the stored proposal, but a record whose base fingerprint is no
+        longer this execution's is out of date: reporting it as ``ready`` would offer an
+        approval the node itself refuses as stale.  ``None`` (no record at all) is never out
+        of date.
+        """
+        if proposal is not None and str(getattr(proposal, "base_fingerprint", "")) != str(base):
+            return "stale", change_categories_of(proposal)
+        return "ready", ()
+
     if carrier_kind in ("prepare", "regenerate"):
         # The Manual prompt-only transaction: text in, a published proposal out, and no
         # renderer reachable from this branch.
@@ -5839,18 +5902,33 @@ def _resolve_enhancement_execution(
             if proposal is not None
             else {}
         )
-        if write == "none" and not eligible:
+        status, categories = ("ready", ())
+        if write == "none":
+            # A no-write pass keeps the reviewed proposal, but it must not claim the proposal
+            # is current when this execution's base has moved: the region would offer an
+            # approval the node would refuse as stale.
+            status, categories = kept_status(proposal)
+        nothing_to_do = (
+            "there is nothing to "
+            + ("regenerate" if carrier_kind == "regenerate" else "prepare")
+        )
+        if status == "stale":
+            message = _enhancement_no_work_message(
+                status=status,
+                categories=categories,
+                clips=clips,
+                nothing_to_do=nothing_to_do,
+                has_proposal=proposal is not None,
+            )
+        elif write == "none" and not eligible:
             # The bounded, non-fatal explanation for a no-work pass: the review text and the
             # Approve state stay exactly as the kept proposal defines them.
-            action_label = "regenerate" if carrier_kind == "regenerate" else "prepare"
-            message = (
-                f"No clip is eligible (every clip is Validated), so there is nothing to "
-                f"{action_label}. "
-                + (
-                    "The current proposal is unchanged."
-                    if record is not None
-                    else "Un-validate a clip to request prompts."
-                )
+            message = _enhancement_no_work_message(
+                status=status,
+                categories=(),
+                clips=clips,
+                nothing_to_do=nothing_to_do,
+                has_proposal=proposal is not None,
             )
         else:
             message = (
@@ -5861,9 +5939,10 @@ def _resolve_enhancement_execution(
             "kind": "prepare",
             "payload": _enhancement_payload(
                 mode=resolved_mode,
-                status="ready",
+                status=status,
                 clips=clips,
                 proposal=proposal,
+                change_categories=categories,
                 message=message,
                 request_id=request_identity,
             ),
@@ -5921,17 +6000,53 @@ def _resolve_enhancement_execution(
             proposal = pe.build_proposal(
                 base_fingerprint=base, entries=entries, components=components
             )
+            expected_identity = record.identity if record is not None else None
+            try:
+                proposal = publish(proposal, expected_identity, "full", entries)
+            except pe.EnhancementError:
+                admitted.pop(token, None)
+                raise
+        elif record is not None and pe.covered_clip_ids(record):
+            # Every eligible clip is gone, so this admitted run has nothing to request - and a
+            # `full` write of an empty proposal would replace the reviewed record with an
+            # empty one.  Keep the stored record byte-identically and answer the run from it:
+            # the reviewed text stays available, nothing is published and nothing renders.
+            # A record with no entries carries no reviewed text to protect, so it keeps the
+            # ordinary (harmless) render answer below.
+            proposal = record
+            admitted[token] = proposal.identity
+            status, categories = kept_status(proposal)
+            return {
+                "kind": "prepare",
+                "payload": _enhancement_payload(
+                    mode=resolved_mode,
+                    status=status,
+                    clips=clips,
+                    proposal=proposal,
+                    change_categories=categories,
+                    message=_enhancement_no_work_message(
+                        status=status,
+                        categories=categories,
+                        clips=clips,
+                        nothing_to_do="this Automatic run requests nothing",
+                        has_proposal=True,
+                    ),
+                    request_id=request_identity,
+                ),
+            }
         else:
+            # No stored record with reviewed text: binding the empty proposal to this base
+            # costs nothing and destroys nothing, so the run keeps its ordinary render answer.
             entries = ()
             proposal = pe.build_proposal(
                 base_fingerprint=base, entries=(), components=components
             )
-        expected_identity = record.identity if record is not None else None
-        try:
-            proposal = publish(proposal, expected_identity, "full", entries)
-        except pe.EnhancementError:
-            admitted.pop(token, None)
-            raise
+            expected_identity = record.identity if record is not None else None
+            try:
+                proposal = publish(proposal, expected_identity, "full", entries)
+            except pe.EnhancementError:
+                admitted.pop(token, None)
+                raise
         admitted[token] = proposal.identity
         applied = pe.applied_prompts(proposal, covered_ids=pe.covered_clip_ids(proposal))
         return _enhancement_render_decision(
@@ -5956,18 +6071,7 @@ def _resolve_enhancement_execution(
                 ),
                 message=f"Prompt enhancement applied: {len(record.entries or ())} reviewed prompt(s).",
             )
-        previous = pe.record_comparison_inputs(record)
-        if previous is None:
-            categories = (pe.CHANGE_UNKNOWN,)
-        else:
-            categories = pe.approval_change_categories(
-                previous,
-                {
-                    "components": components,
-                    "covered": pe.covered_clip_ids(record),
-                    "eligible": eligible,
-                },
-            )
+        categories = change_categories_of(record)
         message = (
             "Approval is out of date: "
             + ", ".join(categories)
@@ -5985,45 +6089,69 @@ def _resolve_enhancement_execution(
             ),
         }
 
+    wrote = True
     if verdict["action"] == "reuse":
         proposal = record
+        wrote = False
     elif verdict["action"] == "supplement":
         try:
             entries = request_entries(verdict["requested_ids"])
         except (pe.ProviderError, pe.ValidationError) as exc:
             return provider_failure(exc)
         proposal = pe.merge_coverage(record, entries)
-        pe.write_proposal(cache_root, owner, proposal)
+    elif pe.request_required(verdict):
+        try:
+            entries = request_entries(verdict["requested_ids"])
+        except (pe.ProviderError, pe.ValidationError) as exc:
+            return provider_failure(exc)
+        proposal = pe.build_proposal(
+            base_fingerprint=base, entries=entries, components=components
+        )
+    elif record is not None and pe.covered_clip_ids(record):
+        # The empty eligible set over a record that still covers clips: nothing was requested,
+        # so a `full` write could only replace the reviewed proposal with an empty one.  The
+        # record is kept exactly as it is (the same rule as the Manual action and the
+        # Automatic run) and the payload below reports the moved base honestly instead of
+        # offering an approval the node would refuse as stale.
+        proposal = record
+        wrote = False
     else:
-        if pe.request_required(verdict):
-            try:
-                entries = request_entries(verdict["requested_ids"])
-            except (pe.ProviderError, pe.ValidationError) as exc:
-                return provider_failure(exc)
-            proposal = pe.build_proposal(
-                base_fingerprint=base, entries=entries, components=components
-            )
-        else:
-            # The empty eligible set: no paid call, but the identity is still bound so a
-            # later approval of it is resolvable and a later un-validate is one supplement.
-            proposal = pe.build_proposal(
-                base_fingerprint=base, entries=(), components=components
-            )
+        # The empty eligible set with no reviewed text to protect: no paid call, but the
+        # identity is still bound so a later approval of it is resolvable and a later
+        # un-validate is one supplement.
+        proposal = pe.build_proposal(
+            base_fingerprint=base, entries=(), components=components
+        )
+    if wrote:
         pe.write_proposal(cache_root, owner, proposal)
 
     applied = pe.applied_prompts(proposal, covered_ids=pe.covered_clip_ids(proposal))
+    status, categories = ("ready", ())
+    if not wrote:
+        status, categories = kept_status(proposal)
     if review_first:
+        if status == "stale":
+            message = _enhancement_no_work_message(
+                status=status,
+                categories=categories,
+                clips=clips,
+                nothing_to_do="nothing was prepared",
+                has_proposal=proposal is not None,
+            )
+        else:
+            message = (
+                f"Prompt enhancement ready: {len(applied)} prompt(s). "
+                "Review and approve to generate."
+            )
         return {
             "kind": "prepare",
             "payload": _enhancement_payload(
                 mode=resolved_mode,
-                status="ready",
+                status=status,
                 clips=clips,
                 proposal=proposal,
-                message=(
-                    f"Prompt enhancement ready: {len(applied)} prompt(s). "
-                    "Review and approve to generate."
-                ),
+                change_categories=categories,
+                message=message,
                 request_id=request_identity,
             ),
         }

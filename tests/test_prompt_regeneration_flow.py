@@ -164,6 +164,8 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_cache_fields",
     "_enhancement_base_state",
     "_enhancement_clip_labels",
+    "_enhancement_no_work_reason",
+    "_enhancement_no_work_message",
     "_enhancement_payload",
     "_enhancement_ui_state",
     "_blocked_result",
@@ -1190,6 +1192,110 @@ def test_regenerate_all_over_an_all_validated_set_keeps_the_record(tmp_path):
         "clip2": revealed[1]["prompt"],
     }
     assert scene.state(approved)["enhancement_status"] == "done"
+
+
+# --------------------------------------------------------------------------------------
+# scenario 4c: a no-write pass over a moved base reports the kept proposal as out of date
+# --------------------------------------------------------------------------------------
+def test_a_no_write_pass_over_a_moved_base_reports_the_kept_record_as_out_of_date(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
+    first = prepare_record(scene, "nonce-first")
+    identity = scene.state(first)["enhancement_identity"]
+    before = scene.record_bytes()
+    reviewed = list(scene.state(first)["enhancement_entries"])
+    assert [row["clip_id"] for row in reviewed] == ["clip1", "clip2"]
+    assert len(scene.transport.calls) == 1
+
+    # Nothing is eligible (every clip is Validated), so nothing may be requested or
+    # published - and the brief changed, so the kept record no longer matches this base.
+    all_validated = [make_clip("clip1", validated=True), make_clip("clip2", validated=True)]
+    moved_brief = BRIEF + " with a changed camera direction"
+    result = scene.call(
+        mode="review_first",
+        clips=all_validated,
+        brief=moved_brief,
+        approval=action_carrier("prepare", pe.SCOPE_ALL, "nonce-moved"),
+    )
+
+    assert len(scene.transport.calls) == 1
+    assert scene.record_bytes() == before
+    assert scene.renderer.calls == []
+    state = scene.state(result)
+    assert state["enhancement_status"] != "ready", "an out-of-date kept proposal is never ready"
+    assert state["enhancement_status"] == "stale"
+    assert state["enhancement_change_categories"] == [pe.CHANGE_BRIEF]
+    assert state["enhancement_identity"] == identity
+    assert state["enhancement_entries"] == reviewed, "the reviewed text stays available"
+    assert state["enhancement_request_id"] == "nonce-moved"
+    assert "out of date" in state["enhancement_message"].lower()
+    assert "brief" in state["enhancement_message"]
+    assert 0 < len(state["enhancement_message"]) <= 400
+
+    # Approving that kept identity is refused as stale with the same category and no render,
+    # which is exactly the refusal the payload now warns about.
+    refused = scene.call(
+        mode="review_first", clips=all_validated, brief=moved_brief, approval=identity
+    )
+    assert len(scene.transport.calls) == 1
+    assert scene.renderer.calls == []
+    refused_state = scene.state(refused)
+    assert refused_state["enhancement_status"] == "stale"
+    assert refused_state["enhancement_change_categories"] == [pe.CHANGE_BRIEF]
+
+
+# --------------------------------------------------------------------------------------
+# scenario 4d: an empty-eligible pass over a timeline with no clips names the empty timeline
+# --------------------------------------------------------------------------------------
+def test_a_no_work_pass_over_a_timeline_with_no_clips_names_the_empty_timeline(tmp_path):
+    scene = Scene(tmp_path, [], refs=())
+    result = scene.call(
+        mode="review_first", approval=action_carrier("prepare", pe.SCOPE_ALL, "nonce-empty")
+    )
+
+    assert scene.transport.calls == []
+    assert scene.renderer.calls == []
+    state = scene.state(result)
+    assert state["enhancement_status"] == "ready"
+    assert state["enhancement_entries"] == []
+    assert "no clips" in state["enhancement_message"]
+    assert "Validated" not in state["enhancement_message"]
+    assert "Un-validate" not in state["enhancement_message"]
+    assert 0 < len(state["enhancement_message"]) <= 400
+
+
+# --------------------------------------------------------------------------------------
+# scenario 4e: an ordinary Queue over a moved base keeps the reviewed record (R2-B1 class)
+# --------------------------------------------------------------------------------------
+def test_an_ordinary_queue_over_a_moved_base_keeps_the_reviewed_record(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
+    first = prepare_record(scene, "nonce-first")
+    identity = scene.state(first)["enhancement_identity"]
+    before = scene.record_bytes()
+    reviewed = list(scene.state(first)["enhancement_entries"])
+
+    # The ordinary Review-first Queue (no carrier, no approval) over an all-validated timeline
+    # whose brief moved: nothing is eligible, so nothing may be requested or published.
+    all_validated = [make_clip("clip1", validated=True), make_clip("clip2", validated=True)]
+    result = scene.call(
+        mode="review_first", clips=all_validated, brief=BRIEF + " changed direction"
+    )
+
+    assert len(scene.transport.calls) == 1
+    assert scene.record_bytes() == before, "the reviewed record is kept byte-identically"
+    stored = scene.stored()
+    assert stored.identity == identity
+    assert [entry.clip_id for entry in stored.entries] == ["clip1", "clip2"]
+    assert scene.renderer.calls == []
+
+    # The payload is the bounded out-of-date explanation with the kept text, never `ready`.
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale"
+    assert state["enhancement_change_categories"] == [pe.CHANGE_BRIEF]
+    assert state["enhancement_identity"] == identity
+    assert state["enhancement_entries"] == reviewed
+    assert state["enhancement_request_id"] == ""
+    assert "out of date" in state["enhancement_message"].lower()
+    assert 0 < len(state["enhancement_message"]) <= 400
 
 
 # --------------------------------------------------------------------------------------

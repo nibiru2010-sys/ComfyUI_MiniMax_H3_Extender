@@ -575,6 +575,64 @@ test("(a) a correlated executed frame publishes the proposal and releases exactl
     assert.deepEqual(f.inFlightKeys(), []);
 });
 
+// ---------------------------------------------------------------- 5a. out-of-date kept proposal
+
+// A no-write prompt-only pass over a moved base keeps the reviewed proposal (R2-B1) but it is
+// out of date (R2-N4): the node publishes the kept identity, the kept entries and the `stale`
+// status with its categories. The region must keep the reviewed text readable while closing
+// Approve at both layers - the control and the action - because the server refuses a stale
+// identity. The reviewed-but-current payload of the same shape stays approvable, which is what
+// makes the status token, not the identity, the load-bearing gate.
+test("(a2) an out-of-date kept proposal stays readable and never enables Approve", async () => {
+    const f = await fixture();
+    f.readyProposal();
+    assert.equal(f.enhancement().status, "ready");
+    assert.equal(f.byNav(APPROVE).disabled, false, "a current proposal is approvable");
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt);
+
+    // The payload of a no-write pass whose kept record no longer matches the recomputed base.
+    const outOfDate = {
+        enhancement_mode: "review_first",
+        enhancement_status: "stale",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: ENTRIES,
+        enhancement_change_categories: ["brief"],
+        enhancement_message: "The current proposal is out of date: brief.",
+    };
+    f.publish(outOfDate);
+
+    assert.equal(f.enhancement().status, "stale", "the region reports out of date, not ready");
+    assert.equal(f.enhancement().identity, IDENTITY, "the kept identity is still shown");
+    assert.deepEqual(Array.from(f.enhancement().changeCategories), ["brief"]);
+    // Approve is closed at both layers: the control and the action itself.
+    assert.equal(f.byNav(APPROVE).disabled, true,
+        "Approve is disabled for an out-of-date proposal");
+    assert.equal(f.run("enhancementApproveAllowed(node.__h3Extender)"), false);
+    assert.equal(await f.run("submitEnhancementApproval(node, node.__h3Extender)"), false);
+    assert.equal(f.host.submissions.length, 0, "an out-of-date approval never queues");
+    // The reviewed text stays on the user-facing card surface and reads as out of date.
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt);
+    assert.equal(f.reviewText("clip_2"), ENTRIES[1].prompt);
+    assert.ok(f.statusText().toLowerCase().includes("out of date"), f.statusText());
+    assert.ok(f.statusText().includes("brief"), f.statusText());
+
+    // The neighbouring empty-eligible case that keeps a *current* proposal stays approvable:
+    // the gate is the payload's status token, not the presence of entries and an identity.
+    f.publish({
+        enhancement_mode: "review_first",
+        enhancement_status: "ready",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: ENTRIES,
+        enhancement_message: "No clip is eligible (every clip is Validated), so there is nothing to prepare. The current proposal is unchanged.",
+    });
+    assert.equal(f.byNav(APPROVE).disabled, false,
+        "a current kept proposal is still approvable");
+    await f.submit("prepare", "all");
+    assert.equal(f.host.submissions.length, 1, "a current proposal can be prepared from again");
+    f.executed("prompt-1");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+});
+
 test("(b) an execution error settles only the matching record", async () => {
     const f = await fixture();
     await f.submit("prepare", "all");

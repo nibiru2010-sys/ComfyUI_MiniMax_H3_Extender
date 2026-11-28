@@ -202,6 +202,8 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_cache_fields",
     "_enhancement_base_state",
     "_enhancement_clip_labels",
+    "_enhancement_no_work_reason",
+    "_enhancement_no_work_message",
     "_enhancement_payload",
     "_enhancement_ui_state",
     "_blocked_result",
@@ -1660,6 +1662,61 @@ def test_empty_eligible_set_makes_no_paid_call(tmp_path):
     assert state["enhancement_entries"] == []
     assert review.renderer.calls == []
     assert len(prepared["result"]) == 6
+
+
+# --------------------------------------------------------------------------------------
+# scenario 17b: an Automatic Run over an empty eligible set keeps the reviewed record (R2-B1)
+# --------------------------------------------------------------------------------------
+def test_automatic_run_over_an_all_validated_set_keeps_the_reviewed_record(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
+    prepared = scene.call(mode="review_first")
+    stored = pe.read_proposal(scene.cache, OWNER)
+    assert stored is not None
+    assert [entry.clip_id for entry in stored.entries] == ["clip1", "clip2"]
+    reviewed = list(scene.state(prepared)["enhancement_entries"])
+    assert [row["clip_id"] for row in reviewed] == ["clip1", "clip2"]
+    before = scene.record_bytes()
+    assert len(scene.transport.calls) == 1
+    scene.renderer.calls.clear()
+
+    all_validated = [make_clip("clip1", validated=True), make_clip("clip2", validated=True)]
+    token = unique_auto_token("empty-kept")
+    result = scene.call(
+        mode="automatic",
+        clips=all_validated,
+        approval=auto_carrier(token),
+        env=RaisingEnv(),
+    )
+
+    # An empty eligible set has no work: no request, no publication, no render, and the
+    # reviewed record is byte-identical instead of being replaced by an empty proposal.
+    assert len(scene.transport.calls) == 1
+    assert scene.record_bytes() == before
+    kept = pe.read_proposal(scene.cache, OWNER)
+    assert kept is not None
+    assert kept.identity == stored.identity
+    assert [entry.clip_id for entry in kept.entries] == ["clip1", "clip2"]
+    assert [entry.prompt for entry in kept.entries] == [entry.prompt for entry in stored.entries]
+    assert scene.renderer.calls == [], "an empty eligible set renders nothing"
+
+    # The bounded payload reflects the unchanged proposal, not a fresh empty one.
+    state = scene.state(result)
+    assert state["enhancement_status"] == "ready"
+    assert state["enhancement_identity"] == stored.identity
+    assert state["enhancement_entries"] == reviewed
+    assert state["enhancement_request_id"] == token
+    assert "Validated" in state["enhancement_message"]
+    assert 0 < len(state["enhancement_message"]) <= 400
+
+    # The kept proposal still renders its exact reviewed text when it is approved.
+    approved = scene.call(
+        mode="review_first", clips=all_validated, approval=stored.identity
+    )
+    assert len(scene.transport.calls) == 1
+    assert len(scene.renderer.calls) == 1
+    assert scene.renderer.calls[0][1]["applied_prompts"] == {
+        row["clip_id"]: row["prompt"] for row in reviewed
+    }
 
 
 # --------------------------------------------------------------------------------------
