@@ -1,0 +1,58 @@
+{
+  "cache_mode": "default",
+  "steps": [
+    {
+      "step": "G'1 normal queue (base)",
+      "http": 200,
+      "status": "success",
+      "counters": [
+        "PUnrelated:base",
+        "PExtra:base",
+        "PSource:base",
+        "PRenderOnly:base",
+        "PConsumer:",
+        "PExport:rendered"
+      ],
+      "outputs": [
+        "3",
+        "5",
+        "6"
+      ]
+    },
+    {
+      "step": "G'2 normal queue identical",
+      "http": 200,
+      "status": "success",
+      "counters": [],
+      "outputs": [
+        "5",
+        "6"
+      ]
+    },
+    {
+      "step": "G'3 partial action=N1",
+      "http": 200,
+      "status": "success",
+      "counters": [
+        "PConsumer:N1"
+      ],
+      "outputs": [
+        "3"
+      ]
+    },
+    {
+      "step": "G'4 normal queue identical after partial",
+      "http": 200,
+      "status": "success",
+      "counters": [
+        "PConsumer:",
+        "PExport:rendered"
+      ],
+      "outputs": [
+        "3",
+        "5",
+        "6"
+      ]
+    }
+  ]
+}

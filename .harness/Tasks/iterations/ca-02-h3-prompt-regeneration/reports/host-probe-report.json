@@ -1,0 +1,387 @@
+{
+  "base": "http://127.0.0.1:8192",
+  "steps": [
+    {
+      "step": "A normal queue",
+      "note": "baseline: consumers run normally",
+      "targets": null,
+      "http": 200,
+      "response": {
+        "prompt_id": "4e78942d-6876-4875-9330-0a17c4946657",
+        "number": 0,
+        "node_errors": {}
+      },
+      "counters": [
+        "PUnrelated:v1",
+        "PExtra:v1",
+        "PSource:v1",
+        "PRenderOnly:v1",
+        "PConsumer:",
+        "PExport:rendered"
+      ],
+      "status": "success",
+      "outputs": [
+        "3",
+        "5",
+        "6"
+      ],
+      "ui_nodes": {
+        "6": [
+          "unrelated"
+        ],
+        "3": [
+          "probe"
+        ],
+        "5": [
+          "export"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840917589
+      }
+    },
+    {
+      "step": "B partial sink + action, every dependency tag bumped",
+      "note": "decisive: bumped tags must NOT execute render-only/source/extra/unrelated",
+      "targets": [
+        "7"
+      ],
+      "http": 200,
+      "response": {
+        "prompt_id": "ef3920ee-5181-4bea-92bd-3720f224b7fe",
+        "number": 1,
+        "node_errors": {}
+      },
+      "counters": [
+        "PSource:v2",
+        "PConsumer:N1"
+      ],
+      "status": "success",
+      "outputs": [
+        "3"
+      ],
+      "ui_nodes": {
+        "3": [
+          "probe"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840917839
+      }
+    },
+    {
+      "step": "C repeat B verbatim",
+      "note": "cache hit: no counters, no UI payload",
+      "targets": [
+        "7"
+      ],
+      "http": 200,
+      "response": {
+        "prompt_id": "b596e68f-c8f5-413d-a4e8-c4432c215873",
+        "number": 2,
+        "node_errors": {}
+      },
+      "counters": [],
+      "status": "success",
+      "outputs": [],
+      "ui_nodes": {},
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840918120
+      }
+    },
+    {
+      "step": "D new nonce, dependency tags bumped again",
+      "note": "nonce forces the consumer to re-run and deliver UI",
+      "targets": [
+        "7"
+      ],
+      "http": 200,
+      "response": {
+        "prompt_id": "6812ef34-a1c8-412b-a635-68ad59118f70",
+        "number": 3,
+        "node_errors": {}
+      },
+      "counters": [
+        "PSource:v3",
+        "PConsumer:N2"
+      ],
+      "status": "success",
+      "outputs": [
+        "3"
+      ],
+      "ui_nodes": {
+        "3": [
+          "probe"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840918137
+      }
+    },
+    {
+      "step": "E partial targets name sink AND unrelated output",
+      "note": "multi-target admission",
+      "targets": [
+        "7",
+        "6"
+      ],
+      "http": 200,
+      "response": {
+        "prompt_id": "cbfe42cb-8c0c-4c2f-ad5a-4b092fdea603",
+        "number": 4,
+        "node_errors": {}
+      },
+      "counters": [
+        "PUnrelated:v4",
+        "PSource:v4",
+        "PConsumer:N3"
+      ],
+      "status": "success",
+      "outputs": [
+        "3",
+        "6"
+      ],
+      "ui_nodes": {
+        "6": [
+          "unrelated"
+        ],
+        "3": [
+          "probe"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840918394
+      }
+    },
+    {
+      "step": "F partial targets name a non-output node",
+      "note": "expected rejection: prompt_no_outputs",
+      "targets": [
+        "3"
+      ],
+      "http": 400,
+      "response": {
+        "error": {
+          "type": "prompt_no_outputs",
+          "message": "Prompt has no outputs",
+          "details": "",
+          "extra_info": {}
+        },
+        "node_errors": {}
+      },
+      "counters": [],
+      "status": "REJECTED"
+    },
+    {
+      "step": "G normal queue after partials",
+      "note": "full render path again",
+      "targets": null,
+      "http": 200,
+      "response": {
+        "prompt_id": "17493cce-493a-46ff-add5-558b2dbe096e",
+        "number": 6,
+        "node_errors": {}
+      },
+      "counters": [
+        "PUnrelated:v6",
+        "PExtra:v6",
+        "PSource:v6",
+        "PRenderOnly:v6",
+        "PConsumer:",
+        "PExport:rendered"
+      ],
+      "status": "success",
+      "outputs": [
+        "3",
+        "5",
+        "6"
+      ],
+      "ui_nodes": {
+        "6": [
+          "unrelated"
+        ],
+        "3": [
+          "probe"
+        ],
+        "5": [
+          "export"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840918450
+      }
+    },
+    {
+      "step": "H partial submitted while a slow job runs",
+      "note": "queue ordering under contention",
+      "targets": [
+        "7"
+      ],
+      "http": 200,
+      "response": {
+        "prompt_id": "0fe54062-9ab2-4ef8-babd-25eb42c30d9c",
+        "number": 8,
+        "node_errors": {}
+      },
+      "counters": [
+        "PSource:v7",
+        "PConsumer:N5"
+      ],
+      "status": "success",
+      "outputs": [
+        "3"
+      ],
+      "ui_nodes": {
+        "3": [
+          "probe"
+        ]
+      },
+      "history_extra_data": {
+        "extra_pnginfo": {
+          "workflow": {
+            "marker": "PROBE-WF-V2"
+          }
+        },
+        "client_id": "probe-client",
+        "create_time": 1795840919478
+      },
+      "queue_while_slow": {
+        "running": [
+          "11c76da7-3fc6-4437-a39a-2502b8f5d0ba"
+        ],
+        "pending": [],
+        "slow_prompt_id": "11c76da7-3fc6-4437-a39a-2502b8f5d0ba",
+        "slow_http": 200
+      },
+      "counters_after_slow_finished": [
+        "PSlow:8.0s",
+        "PSource:v7",
+        "PConsumer:N5"
+      ]
+    }
+  ],
+  "system_stats": {
+    "os": "win32",
+    "ram_total": 67737919488,
+    "ram_free": 9114628096,
+    "comfyui_version": "0.46.3",
+    "required_frontend_version": "1.59.6",
+    "installed_templates_version": "0.11.118",
+    "required_templates_version": "0.11.118",
+    "comfy_package_versions": [
+      {
+        "name": "comfyui-frontend-package",
+        "installed": "1.59.6",
+        "required": "1.59.6"
+      },
+      {
+        "name": "comfyui-workflow-templates",
+        "installed": "0.11.118",
+        "required": "0.11.118"
+      },
+      {
+        "name": "comfyui-embedded-docs",
+        "installed": "0.5.17",
+        "required": "0.5.17"
+      },
+      {
+        "name": "comfy-aimdo",
+        "installed": "0.6.0",
+        "required": "0.6.0"
+      },
+      {
+        "name": "comfy-kitchen",
+        "installed": "0.2.41",
+        "required": "0.2.41"
+      }
+    ],
+    "python_version": "3.13.14 (tags/v3.13.14:fd17997, Jun 10 2026, 13:03:48) [MSC v.1944 64 bit (AMD64)]",
+    "pytorch_version": "2.13.0+cu130",
+    "embedded_python": true,
+    "deploy_environment": "local-portable",
+    "argv": [
+      "D:\\Comfyui-new-1\\ComfyUI\\main.py",
+      "--cpu",
+      "--listen",
+      "127.0.0.1",
+      "--port",
+      "8192",
+      "--disable-auto-launch",
+      "--user-directory",
+      "D:\\Comfyui-new-1\\agent-server\\probe\\user",
+      "--database-url",
+      "sqlite:///D:/Comfyui-new-1/agent-server/probe/probe.db",
+      "--output-directory",
+      "D:\\Comfyui-new-1\\agent-server\\probe\\output",
+      "--input-directory",
+      "D:\\Comfyui-new-1\\agent-server\\probe\\input",
+      "--temp-directory",
+      "D:\\Comfyui-new-1\\agent-server\\probe\\temp",
+      "--previews-directory",
+      "D:\\Comfyui-new-1\\agent-server\\probe\\previews",
+      "--disable-all-custom-nodes",
+      "--whitelist-custom-nodes",
+      "probe_h3_sink"
+    ]
+  },
+  "full_log": [
+    "PUnrelated:v1",
+    "PExtra:v1",
+    "PSource:v1",
+    "PRenderOnly:v1",
+    "PConsumer:",
+    "PExport:rendered",
+    "PSource:v2",
+    "PConsumer:N1",
+    "PSource:v3",
+    "PConsumer:N2",
+    "PUnrelated:v4",
+    "PSource:v4",
+    "PConsumer:N3",
+    "PUnrelated:v6",
+    "PExtra:v6",
+    "PSource:v6",
+    "PRenderOnly:v6",
+    "PConsumer:",
+    "PExport:rendered",
+    "PSlow:8.0s",
+    "PSource:v7",
+    "PConsumer:N5"
+  ]
+}
