@@ -206,6 +206,7 @@ EXTRACTED_FUNCTIONS = (
     "_blocked_result",
     "_enhancement_render_result",
     "_enhancement_render_decision",
+    "_auto_admitted",
     "_resolve_enhancement_execution",
     "_extend_enhanced",
 )
@@ -214,6 +215,9 @@ EXTRACTED_ASSIGNMENTS = (
     "_AUDIO_TAG_RE",
     "_ENHANCEMENT_SCOPE_SUPPORTED",
     "_ENHANCEMENT_BLOCKED_COUNT",
+    "_AUTO_ADMITTED",
+    "_AUTO_ADMITTED_MAX_OWNERS",
+    "_AUTO_ADMITTED_MAX_TOKENS",
 )
 
 
@@ -518,6 +522,20 @@ def chat_answer(prompts):
         {"prompts": [{"clip_id": clip_id, "prompt": prompt} for clip_id, prompt in prompts]}
     )
     return json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+
+def auto_carrier(token):
+    """The one-shot Automatic Run envelope: one fresh token per deliberate Run."""
+    return json.dumps({"kind": "auto", "token": token})
+
+
+_AUTO_TOKEN_SEQUENCE = [0]
+
+
+def unique_auto_token(label):
+    """A process-unique Automatic token (the admitted-run cache is process-lifetime)."""
+    _AUTO_TOKEN_SEQUENCE[0] += 1
+    return f"{label}-{_AUTO_TOKEN_SEQUENCE[0]}"
 
 
 class RecordingTransport:
@@ -835,7 +853,7 @@ def renderer_limit_message(clip_index, mixed, max_items=MAX_MIXED_REF_ITEMS):
 def test_preflight_fails_before_network_with_the_renderer_message(tmp_path):
     scene = overfull_scene(tmp_path)
     with pytest.raises(pe.PreflightError) as info:
-        scene.call(mode="automatic")
+        scene.call(mode="automatic", approval=auto_carrier("token-preflight"))
     assert info.value.message == renderer_limit_message(0, 13)
     assert scene.transport.calls == []
     assert scene.renderer.calls == []
@@ -844,7 +862,9 @@ def test_preflight_fails_before_network_with_the_renderer_message(tmp_path):
 
 def test_preflight_skips_a_validated_clip_at_the_same_accounting(tmp_path):
     scene = overfull_scene(tmp_path, validated=True)
-    result = scene.call(mode="automatic", env=RaisingEnv())
+    result = scene.call(
+        mode="automatic", approval=auto_carrier("token-preflight"), env=RaisingEnv()
+    )
     # A Validated clip is not eligible: the empty eligible set makes no paid call and the
     # render proceeds exactly as Off would (zero calls, no credential read).
     assert scene.transport.calls == []
@@ -1149,23 +1169,38 @@ def test_lock_only_change_keeps_identity_and_approval(tmp_path):
 
 
 # --------------------------------------------------------------------------------------
-# scenario 6: coverage expansion renders through with one supplemental call
+# scenario 6: an admitted Automatic run always requests every eligible clip
 # --------------------------------------------------------------------------------------
-def test_coverage_expansion_calls_once_for_uncovered_clips_only(tmp_path):
+def test_automatic_admitted_run_requests_every_eligible_clip(tmp_path):
+    """Supersedes CA-01's Automatic coverage completion (see the Replaces declaration).
+
+    An Automatic Run is one fresh full proposal per admitted run, so a second run with a
+    distinct token asks for every eligible clip again instead of only the newly eligible
+    one.  Coverage completion itself survives on the Review-first path
+    (``test_a_reuse_pass_never_rewrites_the_record_then_expands_coverage``) and in the
+    fresh-Run oracle of ``tests/test_prompt_regeneration_flow.py``.
+    """
     scene = Scene(tmp_path, four_clips(validated=(2,)), refs=("alpha",))
-    first = scene.call(mode="automatic")
+    first = scene.call(mode="automatic", approval=auto_carrier("token-run-1"))
     assert len(scene.transport.calls) == 1
     assert len(scene.renderer.calls) == 1
     assert scene.transport.calls[0]["ids"] == ["clip1", "clip3", "clip4"]
     identity = scene.state(first)["enhancement_identity"]
 
-    expanded = scene.call(mode="automatic", clips=four_clips())
+    expanded = scene.call(
+        mode="automatic", approval=auto_carrier("token-run-2"), clips=four_clips()
+    )
     assert len(scene.transport.calls) == 2
-    assert scene.transport.calls[1]["ids"] == ["clip2"]
+    assert scene.transport.calls[1]["ids"] == ["clip1", "clip2", "clip3", "clip4"]
     assert len(scene.renderer.calls) == 2
     assert scene.state(expanded)["enhancement_identity"] != identity
     covered = pe.read_proposal(scene.cache, OWNER)
-    assert [entry.clip_id for entry in covered.entries] == ["clip1", "clip3", "clip4", "clip2"]
+    assert [entry.clip_id for entry in covered.entries] == [
+        "clip1",
+        "clip2",
+        "clip3",
+        "clip4",
+    ]
 
 
 # --------------------------------------------------------------------------------------
@@ -1205,12 +1240,13 @@ def test_true_base_edits_request_one_full_proposal(tmp_path, label, call_kwargs,
         refs=("alpha", "beta"),
         extra_inputs={"ref_audio_1": "audio-one", "ref_audio_2": "audio-two"},
     )
-    scene.call(mode="automatic")
+    scene.call(mode="automatic", approval=auto_carrier(unique_auto_token("token-edit-a")))
     assert len(scene.transport.calls) == 1
     assert scene.transport.calls[0]["ids"] == ["clip1", "clip2"]
 
     scene.call(
         mode="automatic",
+        approval=auto_carrier(unique_auto_token("token-edit-b")),
         clips=clips,
         refs_json=edited_refs,
         **call_kwargs,
@@ -1229,12 +1265,15 @@ def test_audio_content_replacement_makes_zero_provider_calls(tmp_path):
         refs=("alpha",),
         extra_inputs={"ref_audio_1": "audio-A"},
     )
-    first = scene.call(mode="automatic")
+    # The same token twice is one admitted run: the second delivery answers from the
+    # remembered proposal with no provider call (the replacement AUDIO value is a
+    # renderer-side fact, not a proposal input).
+    first = scene.call(mode="automatic", approval=auto_carrier("token-audio"))
     assert len(scene.transport.calls) == 1
     assert len(scene.renderer.calls) == 1
 
     scene.extra_inputs = {"ref_audio_1": "audio-B"}
-    second = scene.call(mode="automatic")
+    second = scene.call(mode="automatic", approval=auto_carrier("token-audio"))
     assert len(scene.transport.calls) == 1
     assert len(scene.renderer.calls) == 2
     assert scene.state(second)["enhancement_identity"] == scene.state(first)["enhancement_identity"]
@@ -1346,27 +1385,47 @@ def test_composed_end_to_end_down_to_the_render_spy(tmp_path):
 
 
 # --------------------------------------------------------------------------------------
-# scenario 12: Automatic applies in the same execution, unchanged retries make no call
+# scenario 12: the fresh-Run oracle (replaces the superseded Automatic-reuse assertion)
 # --------------------------------------------------------------------------------------
-def test_automatic_renders_in_the_same_execution_and_retries_free(tmp_path):
+def test_automatic_requires_a_token_and_a_duplicate_token_never_re_requests(tmp_path):
+    """CA-02: an Automatic Run is one fresh proposal per admitted-run token.
+
+    A token-less Automatic submission is a named refusal with zero work; one token requests
+    exactly once and renders only the proposal its own run published; a duplicate delivery
+    of that token makes no further request and answers from the remembered proposal.
+    """
     scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
-    first = scene.call(mode="automatic")
+
+    # A submission the client never produced (no token) is refused before any work.
+    with pytest.raises(pe.ConfigurationError) as info:
+        scene.call(mode="automatic", approval="", env=RaisingEnv())
+    assert info.value.category == "carrier"
+    assert "Run button" in info.value.message
+    assert scene.transport.calls == []
+    assert scene.renderer.calls == []
+    assert not scene.record_path().exists()
+
+    # One token: exactly one request, and the renderer receives exactly what it published.
+    scene.transport.prompt_for = lambda clip_id: f"Admitted run prompt for {clip_id}."
+    state = scene.state(scene.call(mode="automatic", approval=auto_carrier("token-a")))
     assert len(scene.transport.calls) == 1
     assert len(scene.renderer.calls) == 1
-    state = scene.state(first)
     assert state["enhancement_status"] == "done"
+    assert state["enhancement_request_id"] == "token-a"
     assert [row["clip_id"] for row in state["enhancement_entries"]] == ["clip1", "clip2"]
-
-    spy_call = scene.renderer.calls[0][1]
-    assert spy_call["enhancement_active"] is True
-    assert spy_call["applied_prompts"] == {
+    assert scene.renderer.calls[0][1]["applied_prompts"] == {
         row["clip_id"]: row["prompt"] for row in state["enhancement_entries"]
     }
 
-    retry = scene.call(mode="automatic")
+    # A duplicate delivery of the same token never re-requests and keeps the same text.
+    retry = scene.state(scene.call(mode="automatic", approval=auto_carrier("token-a")))
     assert len(scene.transport.calls) == 1
     assert len(scene.renderer.calls) == 2
-    assert scene.state(retry)["enhancement_identity"] == state["enhancement_identity"]
+    assert retry["enhancement_identity"] == state["enhancement_identity"]
+    assert retry["enhancement_entries"] == state["enhancement_entries"]
+    assert scene.renderer.calls[1][1]["applied_prompts"] == scene.renderer.calls[0][1][
+        "applied_prompts"
+    ]
 
 
 # --------------------------------------------------------------------------------------
@@ -1380,7 +1439,7 @@ def test_validation_failure_is_a_silent_error_payload(tmp_path):
         extra_inputs={"ref_audio_1": "audio-one"},
     )
     scene.transport.prompt_for = lambda clip_id: "Names <Audio 2>, outside the fixed selection."
-    result = scene.call(mode="automatic")
+    result = scene.call(mode="automatic", approval=auto_carrier("token-invalid"))
 
     state = scene.state(result)
     assert state["enhancement_status"] == "error"
@@ -1396,7 +1455,7 @@ def test_validation_failure_is_a_silent_error_payload(tmp_path):
 def test_provider_failure_is_a_bounded_silent_error_payload(tmp_path):
     scene = Scene(tmp_path, [make_clip("clip1")], refs=("alpha",))
     scene.transport.failure = (500, b'{"error": "synthetic upstream failure"}')
-    result = scene.call(mode="automatic")
+    result = scene.call(mode="automatic", approval=auto_carrier("token-failure"))
 
     state = scene.state(result)
     assert state["enhancement_status"] == "error"
@@ -1570,7 +1629,9 @@ def test_empty_eligible_set_makes_no_paid_call(tmp_path):
 
     # (c) with no record: zero calls, an empty-entry proposal written and reused.
     automatic = Scene(tmp_path / "auto", all_validated, refs=("alpha",))
-    first = automatic.call(mode="automatic", env=RaisingEnv())
+    first = automatic.call(
+        mode="automatic", approval=auto_carrier("token-empty-1"), env=RaisingEnv()
+    )
     assert automatic.transport.calls == []
     assert len(automatic.renderer.calls) == 1
     assert automatic.state(first)["enhancement_status"] == "done"
@@ -1580,7 +1641,9 @@ def test_empty_eligible_set_makes_no_paid_call(tmp_path):
     first_identity = automatic.state(first)["enhancement_identity"]
     assert first_identity == stored.identity
 
-    second = automatic.call(mode="automatic", env=RaisingEnv())
+    second = automatic.call(
+        mode="automatic", approval=auto_carrier("token-empty-2"), env=RaisingEnv()
+    )
     assert automatic.transport.calls == []
     assert len(automatic.renderer.calls) == 2
     assert automatic.state(second)["enhancement_identity"] == first_identity
@@ -1863,7 +1926,7 @@ def test_no_payload_string_contains_the_brief_system_prompt_or_model(tmp_path):
     scene = Scene(tmp_path, [make_clip("clip1")], refs=("alpha",))
     for result in (
         scene.call(mode="review_first"),
-        scene.call(mode="automatic"),
+        scene.call(mode="automatic", approval=auto_carrier("token-privacy")),
         scene.call(mode="review_first", approval=content_id("missing")),
     ):
         for text in payload_strings(result["ui"]):

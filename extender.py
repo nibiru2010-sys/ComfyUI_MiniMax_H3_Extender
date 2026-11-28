@@ -5515,12 +5515,15 @@ def _enhancement_clip_labels(clips):
     return labels
 
 
-def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message=""):
+def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id=""):
     """The read-only payload merged into ``h3_extender_state[0]``.
 
     It carries no raw provider body, no credential, no path, no digest and no brief,
     system-prompt or model text: only the mode, the status token, the opaque identity, the
     ordered read-only rows, closed-vocabulary change categories and one bounded human line.
+    ``enhancement_request_id`` is the one-shot carrier nonce (or Automatic token) this
+    execution answered, so the client can reject a late or foreign payload; it is the
+    client's own transient value, never the raw carrier text and never a secret.
     """
     labels = _enhancement_clip_labels(clips)
     rows = []
@@ -5542,6 +5545,7 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
         "enhancement_entries": rows,
         "enhancement_change_categories": [str(item) for item in (change_categories or ())],
         "enhancement_message": text,
+        "enhancement_request_id": str(request_id or ""),
         "status": text,
     }
 
@@ -5558,6 +5562,9 @@ def _enhancement_ui_state(base_state, payload):
         str(item) for item in (view.get("enhancement_change_categories") or ())
     ]
     state["enhancement_message"] = str(view.get("enhancement_message") or "")
+    # The submission's request identity travels with every payload (empty for an approval or
+    # an ordinary submission), so a client can ignore a late or foreign delivery.
+    state["enhancement_request_id"] = str(view.get("enhancement_request_id") or "")
     # A renderer's own status line is never replaced: the human enhancement line is only
     # used where no renderer ran (a blocked prepare/stale/error pass).
     if str(view.get("status") or "") and not str(state.get("status") or ""):
@@ -5599,7 +5606,7 @@ def _enhancement_render_result(render_result, payload):
     return merged
 
 
-def _enhancement_render_decision(*, mode, clips, proposal, applied, message):
+def _enhancement_render_decision(*, mode, clips, proposal, applied, message, request_id=""):
     """One ``render`` decision carrying the execution-copy prompt map."""
     return {
         "kind": "render",
@@ -5609,10 +5616,39 @@ def _enhancement_render_decision(*, mode, clips, proposal, applied, message):
             clips=clips,
             proposal=proposal,
             message=message,
+            request_id=request_id,
         ),
         "proposal": proposal,
         "applied_prompts": dict(applied or {}),
     }
+
+
+# Process-lifetime admission bookkeeping for the Automatic Run token.  It is deliberately
+# not durable: it answers a repeat delivery of one admitted run inside a single server
+# session and carries no persisted state.  A restarted server forgets every token, and a
+# re-delivered run then takes the ordinary path instead of re-requesting (the client never
+# re-submits a token run).  Both bounds are small and fixed, so a hand-edited carrier value
+# can never grow the map: the oldest token of an owner and the oldest owner are evicted.
+_AUTO_ADMITTED_MAX_OWNERS = 64
+_AUTO_ADMITTED_MAX_TOKENS = 8
+_AUTO_ADMITTED = {}
+
+
+def _auto_admitted(owner):
+    """The bounded ordered ``token -> remembered proposal identity`` map for one owner.
+
+    A plain ``dict`` is insertion-ordered, which is the whole ordering requirement: a new
+    token is appended and the oldest one is evicted at the bound.  Nothing here touches
+    disk, the environment or the network.
+    """
+    key = str(owner if owner is not None else "")
+    admitted = _AUTO_ADMITTED.get(key)
+    if admitted is None:
+        admitted = {}
+        _AUTO_ADMITTED[key] = admitted
+        while len(_AUTO_ADMITTED) > _AUTO_ADMITTED_MAX_OWNERS:
+            _AUTO_ADMITTED.pop(next(iter(_AUTO_ADMITTED)))
+    return admitted
 
 
 def _resolve_enhancement_execution(
@@ -5631,19 +5667,34 @@ def _resolve_enhancement_execution(
     accounting_check,
     transport=None,
     env=None,
+    carrier=None,
+    request_id="",
 ):
     """The proposal lifecycle as one decision (record I/O plus at most one provider call).
 
     Returns ``{"kind": "off"}``, ``{"kind": "prepare"|"stale"|"error", "payload": ...}`` or
     ``{"kind": "render", "payload": ..., "proposal": ..., "applied_prompts": {...}}``.  A
-    record is written only when this execution produced a proposal (``full``/``supplement``);
-    a ``reuse`` pass renders the cached entries and leaves the record byte-identical.
+    record is written only when this execution produced or replaced a proposal; a ``reuse``
+    pass renders the cached entries and leaves the record byte-identical.
     ``scene_factory`` is called at most once, and only when this pass really sends a request,
     which is what keeps a zero-call pass free of reference-image I/O.
+
+    ``carrier`` is the parsed one-shot envelope; the node parses it once (before any
+    credential or record read) and passes it here so an approval, an Automatic Run and a
+    Manual prompt-only action all route from one value.  A direct call without a carrier
+    parses ``approval`` with the same grammar.
     """
     resolved_mode = _enhancement_mode(mode)
     if resolved_mode == pe.MODE_OFF:
         return {"kind": "off"}
+
+    resolved_carrier = pe.parse_carrier(approval) if carrier is None else dict(carrier)
+    carrier_kind = str(resolved_carrier.get("kind") or "")
+    request_identity = str(request_id or "")
+    if not request_identity:
+        request_identity = str(
+            resolved_carrier.get("nonce") or resolved_carrier.get("token") or ""
+        )
 
     components = pe.component_digests(
         brief=brief,
@@ -5663,7 +5714,217 @@ def _resolve_enhancement_execution(
     record = pe.read_proposal(cache_root, owner)
     verdict = pe.resolve_proposal(record, base_fingerprint=base, eligible=eligible)
     review_first = resolved_mode == pe.MODE_REVIEW_FIRST
-    approval_text = str(approval if approval is not None else "").strip()
+    approval_text = (
+        str(resolved_carrier.get("identity") or "") if carrier_kind == "approval" else ""
+    )
+
+    def request_entries(requested_ids):
+        scene = scene_factory()
+        entries = pe.request_proposal(scene, requested_ids, transport=transport, env=env)
+        return pe.validate_entries(
+            entries,
+            scene=scene,
+            requested_ids=requested_ids,
+            accounting_check=accounting_check,
+        )
+
+    def provider_failure(exc):
+        return {
+            "kind": "error",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="error",
+                clips=clips,
+                message=exc.message,
+                request_id=request_identity,
+            ),
+        }
+
+    def publish(proposal, expected_identity, write, entries, replace_clip_id=None):
+        """Compare-and-swap publication with exactly one bounded re-resolve on a race.
+
+        The record is replaced only when the record the proposal was derived from is still
+        the stored one.  A mismatch re-reads the record once and re-applies the same write to
+        it, which keeps every peer entry intact when another submission published in between;
+        a base that moved (or a second mismatch) surfaces the bounded write error and writes
+        nothing at all.  No re-resolve ever sends a second provider request.
+        """
+        if pe.publish_proposal(
+            cache_root, owner, proposal, expected_identity=expected_identity
+        ):
+            return proposal
+        refreshed = pe.read_proposal(cache_root, owner)
+        if refreshed is None or str(refreshed.base_fingerprint) != str(base):
+            raise pe.EnhancementError(
+                "write",
+                "The stored proposal changed while this action was publishing it; nothing "
+                "was written.",
+            )
+        rebuilt_expected = refreshed.identity
+        if write == "full":
+            rebuilt = pe.build_proposal(
+                base_fingerprint=base, entries=entries, components=components
+            )
+        elif write == "merge":
+            covered = set(pe.covered_clip_ids(refreshed))
+            remaining = tuple(
+                entry
+                for entry in (entries or ())
+                if str(getattr(entry, "clip_id", "")) not in covered
+            )
+            rebuilt = pe.merge_coverage(refreshed, remaining)
+        elif write == "replace":
+            rebuilt = pe.replace_entry(
+                refreshed,
+                replace_clip_id,
+                getattr(entries[0], "prompt", "") if entries else "",
+            )
+        else:
+            rebuilt = refreshed
+        if not pe.publish_proposal(
+            cache_root, owner, rebuilt, expected_identity=rebuilt_expected
+        ):
+            raise pe.EnhancementError(
+                "write",
+                "The stored proposal kept changing while this action was publishing it; "
+                "nothing was written.",
+            )
+        return rebuilt
+
+    if carrier_kind in ("prepare", "regenerate"):
+        # The Manual prompt-only transaction: text in, a published proposal out, and no
+        # renderer reachable from this branch.
+        plan = pe.action_plan(
+            record,
+            base_fingerprint=base,
+            eligible=eligible,
+            action=resolved_carrier,
+        )
+        write = str(plan.get("write") or "none")
+        entries = ()
+        if pe.request_required(plan):
+            try:
+                entries = request_entries(plan["requested_ids"])
+            except (pe.ProviderError, pe.ValidationError) as exc:
+                return provider_failure(exc)
+        if write == "none":
+            # A current complete proposal for a prepare: no request, no write.
+            proposal = record
+        else:
+            if write == "full":
+                proposal = pe.build_proposal(
+                    base_fingerprint=base,
+                    entries=entries if plan["requested_ids"] else (),
+                    components=components,
+                )
+            elif write == "merge":
+                proposal = pe.merge_coverage(record, entries)
+            else:
+                proposal = pe.replace_entry(
+                    record,
+                    plan.get("replace_clip_id"),
+                    getattr(entries[0], "prompt", "") if entries else "",
+                )
+            proposal = publish(
+                proposal,
+                plan.get("expected_identity"),
+                write,
+                entries,
+                plan.get("replace_clip_id"),
+            )
+        applied = (
+            pe.applied_prompts(proposal, covered_ids=pe.covered_clip_ids(proposal))
+            if proposal is not None
+            else {}
+        )
+        return {
+            "kind": "prepare",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="ready",
+                clips=clips,
+                proposal=proposal,
+                message=(
+                    f"Prompt enhancement ready: {len(applied)} prompt(s). "
+                    "Review and approve to generate."
+                ),
+                request_id=request_identity,
+            ),
+        }
+
+    if carrier_kind == "auto":
+        # One deliberate Automatic Run per token.  A repeat delivery of the same token is the
+        # same admitted run: it may never become a second provider request.
+        token = str(resolved_carrier.get("token") or "")
+        admitted = _auto_admitted(owner)
+        remembered = admitted.get(token)
+        if remembered is not None:
+            still_current = (
+                record is not None
+                and str(record.identity) == str(remembered)
+                and verdict["action"] == "reuse"
+            )
+            if still_current:
+                applied = pe.applied_prompts(
+                    record, covered_ids=pe.covered_clip_ids(record)
+                )
+                return _enhancement_render_decision(
+                    mode=resolved_mode,
+                    clips=clips,
+                    proposal=record,
+                    applied=applied,
+                    message=f"Prompt enhancement applied: {len(applied)} prompt(s).",
+                    request_id=request_identity,
+                )
+            # The remembered proposal is no longer current: release the token and keep the
+            # previous proposal instead of spending a second request.
+            admitted.pop(token, None)
+            return {
+                "kind": "stale",
+                "payload": _enhancement_payload(
+                    mode=resolved_mode,
+                    status="stale",
+                    clips=clips,
+                    message=(
+                        "The Automatic run's proposal is no longer current. Run again."
+                    ),
+                    request_id=request_identity,
+                ),
+            }
+
+        admitted[token] = ""
+        while len(admitted) > _AUTO_ADMITTED_MAX_TOKENS:
+            admitted.pop(next(iter(admitted)))
+        if eligible:
+            try:
+                entries = request_entries(eligible)
+            except (pe.ProviderError, pe.ValidationError) as exc:
+                admitted.pop(token, None)
+                return provider_failure(exc)
+            proposal = pe.build_proposal(
+                base_fingerprint=base, entries=entries, components=components
+            )
+        else:
+            entries = ()
+            proposal = pe.build_proposal(
+                base_fingerprint=base, entries=(), components=components
+            )
+        expected_identity = record.identity if record is not None else None
+        try:
+            proposal = publish(proposal, expected_identity, "full", entries)
+        except pe.EnhancementError:
+            admitted.pop(token, None)
+            raise
+        admitted[token] = proposal.identity
+        applied = pe.applied_prompts(proposal, covered_ids=pe.covered_clip_ids(proposal))
+        return _enhancement_render_decision(
+            mode=resolved_mode,
+            clips=clips,
+            proposal=proposal,
+            applied=applied,
+            message=f"Prompt enhancement applied: {len(applied)} prompt(s).",
+            request_id=request_identity,
+        )
 
     if review_first and approval_text:
         # An approval is resolved with no network access: it either matches the current
@@ -5673,7 +5934,9 @@ def _resolve_enhancement_execution(
                 mode=resolved_mode,
                 clips=clips,
                 proposal=record,
-                applied=pe.applied_prompts(record, covered_ids=pe.covered_clip_ids(record)),
+                applied=pe.applied_prompts(
+                    record, covered_ids=pe.covered_clip_ids(record)
+                ),
                 message=f"Prompt enhancement applied: {len(record.entries or ())} reviewed prompt(s).",
             )
         previous = pe.record_comparison_inputs(record)
@@ -5701,27 +5964,7 @@ def _resolve_enhancement_execution(
                 clips=clips,
                 change_categories=categories,
                 message=message,
-            ),
-        }
-
-    def request_entries(requested_ids):
-        scene = scene_factory()
-        entries = pe.request_proposal(scene, requested_ids, transport=transport, env=env)
-        return pe.validate_entries(
-            entries,
-            scene=scene,
-            requested_ids=requested_ids,
-            accounting_check=accounting_check,
-        )
-
-    def provider_failure(exc):
-        return {
-            "kind": "error",
-            "payload": _enhancement_payload(
-                mode=resolved_mode,
-                status="error",
-                clips=clips,
-                message=exc.message,
+                request_id=request_identity,
             ),
         }
 
@@ -5764,6 +6007,7 @@ def _resolve_enhancement_execution(
                     f"Prompt enhancement ready: {len(applied)} prompt(s). "
                     "Review and approve to generate."
                 ),
+                request_id=request_identity,
             ),
         }
     return _enhancement_render_decision(
@@ -5772,6 +6016,7 @@ def _resolve_enhancement_execution(
         proposal=proposal,
         applied=applied,
         message=f"Prompt enhancement applied: {len(applied)} prompt(s).",
+        request_id=request_identity,
     )
 
 
@@ -5793,6 +6038,8 @@ def _extend_enhanced(
     model,
     refresh_revision,
     approval,
+    prompt=None,
+    refine_enabled=False,
     cache_root,
     manifest,
     render_inputs,
@@ -5802,11 +6049,12 @@ def _extend_enhanced(
     transport=None,
     env=None,
 ):
-    """The whole enabled branch: gate, scene resolution, preflight, lifecycle, render handoff.
+    """The whole enabled branch: gate, carrier, scene resolution, preflight, render handoff.
 
     Called exactly once from ``extend()``.  Its first statement is the unsupported-
     combination gate, so no credential read, proposal-record read, request build, prompt-pack
-    synchronization or sampling can precede it.
+    synchronization or sampling can precede it.  The submitted graph (``prompt``) is only
+    read for the two prompt-side configuration refusals below; it is never transmitted.
     """
     scope_error = _enhancement_scope_error(
         mode=mode,
@@ -5817,6 +6065,46 @@ def _extend_enhanced(
     )
     if scope_error is not None:
         raise pe.ConfigurationError("configuration", scope_error)
+
+    # The render side refuses Latent Refine together with a configured Clip 0.  Once
+    # ``continue_existing_video`` is lazy, a prompt-only pass never reaches that guard, so the
+    # same configuration is refused here - before any record read, credential read, request
+    # build or reference work - instead of spending a paid call on a run that cannot render.
+    if refine_enabled:
+        submitted_node = (
+            prompt.get(str(owner)) if isinstance(prompt, Mapping) else None
+        )
+        submitted_inputs = (
+            submitted_node.get("inputs")
+            if isinstance(submitted_node, Mapping)
+            else None
+        )
+        linked_continue = (
+            submitted_inputs.get("continue_existing_video")
+            if isinstance(submitted_inputs, Mapping)
+            else None
+        )
+        if isinstance(linked_continue, (list, tuple)) and len(linked_continue) >= 2:
+            raise pe.ConfigurationError(
+                "configuration",
+                "MiniMax H3 Extender 3.0: Latent Refine is not yet available with Clip 0 / "
+                "continue_existing_video, because Clip 0 must share the refined output "
+                "resolution for final concatenation.",
+            )
+
+    # The one-shot carrier is parsed once, before any record read, credential read, scene
+    # build or request build: a malformed value is a named configuration refusal and never
+    # spends a call.  A token-less Automatic submission has no admitted-run identity, so it is
+    # refused rather than silently answered from the stored proposal (which would let a
+    # duplicate delivery double-charge).
+    carrier = pe.parse_carrier(approval)
+    if _enhancement_mode(mode) == pe.MODE_AUTOMATIC and str(carrier.get("kind") or "") == "empty":
+        raise pe.ConfigurationError(
+            "carrier",
+            "Automatic runs must be started from the Extender's Run button: this submission "
+            "carried no Automatic token.",
+        )
+    request_id = str(carrier.get("nonce") or carrier.get("token") or "")
 
     # A wired Prompt Pack was refused above, so nothing is imported, reported or
     # synchronized here: this path returns before ``_sync_clips_from_prompt_pack``.
@@ -5917,6 +6205,8 @@ def _extend_enhanced(
         ),
         transport=transport,
         env=env,
+        carrier=carrier,
+        request_id=request_id,
     )
     payload = decision.get("payload") or {}
 
@@ -6293,6 +6583,7 @@ class MiniMaxH3Extender:
         ref_video_audio_3=_LAZY_UNCONNECTED,
         sigmas=_LAZY_UNCONNECTED,
         continue_existing_video=_LAZY_UNCONNECTED,
+        enhancement_approval="",
         **_,
     ):
         """Evaluate only the H3 checkpoint required by the active mode.
@@ -6304,14 +6595,33 @@ class MiniMaxH3Extender:
 
         The eleven render-only inputs (``clip``, ``vae``, ``audio_vae``,
         ``sigmas``, ``ref_video_fps_1..3``, ``ref_video_audio_1..3`` and
-        ``continue_existing_video``) are lazy only so a later prompt-only pass can
+        ``continue_existing_video``) are lazy only so a prompt-only pass can
         skip them.  In an ordinary run each one is requested exactly when it is
         linked-but-unresolved (``None``), which gives the same resolution a
-        non-lazy input would get, so a normal Queue resolves all eleven unchanged.
+        non-lazy input would get, so a normal Queue resolves all eleven unchanged
+        and an ordinary Review-first Queue without an approval does too.
         A name is never requested when its value is ``_LAZY_UNCONNECTED``: that key
         is absent from the submitted prompt, and the host raises ``NodeInputError``
         for a requested name that is not a link in the submitted node.
+
+        A ``prepare`` or ``regenerate`` carrier is the Manual prompt-only action: that pass
+        requests text and renders nothing, so none of the eleven render-only inputs and
+        neither model input may be resolved.  Every other value - including an unparseable
+        one - falls through to the ordinary request set; this hook never raises, because a
+        hook exception would surface as an execution error instead of ``extend()``'s readable
+        carrier refusal.
         """
+        try:
+            # The carrier parser raises its own typed refusal for a malformed value; this
+            # hook deliberately swallows every failure (including a value the host never
+            # supplies) so it can never turn a readable ``extend()`` refusal into an
+            # execution error, and so an unknown value falls through to the ordinary set.
+            action_kind = str(pe.parse_carrier(enhancement_approval).get("kind") or "")
+        except Exception:
+            action_kind = ""
+        if action_kind in ("prepare", "regenerate"):
+            return []
+
         mode = _normalize_generation_mode(generation_mode)
         name = "fl2va_model" if mode == "fl2va" else "model"
         value = fl2va_model if mode == "fl2va" else model
@@ -7076,6 +7386,11 @@ class MiniMaxH3Extender:
                 model=enhancement_model,
                 refresh_revision=enhancement_refresh,
                 approval=enhancement_approval,
+                # The submitted graph identifies the node this execution belongs to, which is
+                # what the prompt-side refine refusal reads; ``refine_enabled`` is already
+                # normalised above.
+                prompt=prompt,
+                refine_enabled=refine_enabled,
                 cache_root=_ensure_cache_root(),
                 manifest=(_ref2va_cache_state(owner) or {}).get("manifest") or {},
                 render_inputs={
