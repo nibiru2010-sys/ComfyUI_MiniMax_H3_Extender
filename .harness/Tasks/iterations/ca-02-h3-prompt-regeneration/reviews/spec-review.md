@@ -204,3 +204,130 @@ Amender: the specification phase's document amender, delegated session `h3-02-sp
 No user decision was reopened: the immediate single Manual action family (one clip or all), Manual reuse without regenerating, Automatic refreshing on Run, full on-card text with explicit copy, field placement, the dropdown picker, the bulk seed toggle, the LoRA-stack test graphs and the Motion On exclusion are unchanged. The chosen host mechanism (injected sink plus `partial_execution_targets`) and the documented cache cost are unchanged.
 
 Post-edit verification: the saved spec was re-read end-to-end; no stale "socket-only action input" or "action socket" wording remains, no inverse claim about the carrier's cacheability survives, and premise references are continuous (P-spec-01 to P-spec-16). `git status` shows only `specs/CA-02-specs.md`, `specs/prompt-regeneration.excalidraw` and the untracked `reviews/` folder; the amended spec keeps its UTF-8 BOM, LF endings and the pre-existing double-encoded sequences in untouched text (new text was written in ASCII rather than normalised, since normalisation is outside these findings). No product, provider, ComfyUI server, GPU or test run was executed.
+
+## Round 2 — APPROVED-WITH-MINOR — 88d38a14bea45a91359b533831780cdaa6a929e8463c9014e13bcb543cdd4f2d
+
+Reviewer: stable inline second reviewer `h3-02-spec-reviewer` (delegated session in the `lead` collaboration tree), Round 2 of the CA-02 specification phase. Address: agent name `h3-02-spec-reviewer`.
+Independence: independence_basis — a separate reviewer session and context from the spec author, from Round 1's advisor (`advisor-cd700134`), from the amender (`h3-02-spec-amender-r1`) and from the two pre-spec mechanism consultations (`advisor-409049ea`, `advisor-23e80646`); the reviewer took no part in the reviewed decisions and read no advisor advice file. Round 1's findings were carried forward from the review artifact, not adopted from the amender's summary.
+Model/route: DeepSeek Harness (DSH) inline second-reviewer route, model `deepseek-v4.1-flash`; separate session and context from the author. No substitution.
+Reviewed identity: SHA-256 `88d38a14bea45a91359b533831780cdaa6a929e8463c9014e13bcb543cdd4f2d` of the whole working-tree file (52767 bytes, UTF-8 with BOM, CRLF). `git hash-object` and the committed blob at `8f5ca73` agree with the worktree. Round 1's identity `4a8911d390f09aaf892c91924a6c97b0761ddbf7334675d11d4215dc5c19603c` was recomputed from `git cat-file blob 5b81316:<path>` and reproduced exactly, so the bound-hash method is unchanged.
+Pinned sources: fork `6e1c77085bf4879d10abebebcb8a32542f5313a9` (ancestry of the worktree at `8f5ca73` verified); host ComfyUI 0.46.3 at `D:\Comfyui-new-1\ComfyUI` (read-only, `comfyui_version.py`: `__version__ = "0.46.3"`); installed frontend `comfyui_frontend_package-1.59.6`.
+
+### Reviewer verdict
+
+**APPROVED-WITH-MINOR.** All three Round-1 blockers are closed by the amended text, verified against host and fork source and against the probe receipts rather than against the amender's summary. The dependent premises the fixes added — P-spec-14, P-spec-15, P-spec-16, AC8, the closed carrier grammar and the history-reconciliation release rule — are true at the pinned revisions and mutually consistent, and none of the fixes moves the problem. The encoding-only normalization changed no meaning and left no double-encoded text. No new blocker and no new contradiction between the Integration Pattern, Key Decisions, the ACs and the frontend manifest; what remains is five non-blocking clarity/bookkeeping notes (R2-N1…R2-N5) plus one carried R1-M2 remainder.
+
+#### Blocker closure, checked against source
+
+- **R1-F1 closed — the Automatic carrier really reaches the Extender and really defeats the host cache.**
+  - The carrier exists at the pinned fork: `extender.py:6232-6238` declares `enhancement_approval` as an optional `STRING` (default `""`), and `extender.py:5666-5678` is the approval path the spec cites, so the named carrier is the existing widget rather than a claimed new one.
+  - A per-submission literal does change the cache key: host `comfy_execution/caching.py` `CacheKeySetInputSignature.get_immediate_node_signature` appends every non-link `node["inputs"]` value to the node signature (`signature.append((key, inputs[key]))`) and `get_node_signature` folds the ordered ancestry into the same signature — a changed token therefore re-executes the Extender and, as G′4 shows, everything downstream of it. So the carrier reaches the Extender *through* the host cache path, not around it.
+  - The counterfactual is probed, not assumed: `host-probe-report.json` step C ("repeat B verbatim") returns `outputs: []`, step D ("new nonce, dependency tags bumped again") returns `outputs: ["3"]`, and G′2 is a silent cache hit under both cache modes (`host-probe-cache-default.json`, `host-probe-cache-classic.json`: no counters, `outputs: []`).
+  - The "only other per-Run change" premise holds: `web/extender.js:8381-8402` advances seeds only for unvalidated clips, and `advanceSeedAfterGenerate` (`web/extender.js:2265-2281`) has no `fixed` branch — its last line states "fixed deliberately does nothing" (`2280`) — so `after: fixed` plus bulk override Off is a genuine no-op and AC3's fixed-seed case tests the carrier itself, not a seed.
+  - The pre-serialization write is implementable on an existing seam: the installed frontend 1.59.6 drains each queued item with `for (let t of e.widgets ?? []) t.beforeQueued?.({isPartialExecution:p})` immediately before `await this.graphToPrompt(this.rootGraph)` (`static/assets/app-CfkZixD5.js`), so a widget `beforeQueued` writes the token before serialization. The write-then-clear discipline matches the merged Approve path (`web/extender.js:7512`, cleared in `finally` at `7529`), and the load-time (`7567-7569`) and `afterQueued` (`8405-8408`) clears keep a saved value inert.
+  - The admitted-run identity is stated and cannot double-charge: one token per deliberate Run, a session-scoped admitted-token set answering a repeat delivery from the existing proposal, no re-request on reconnect — consistent with AC3's "distinct token per Run, zero extra calls for duplicate delivery".
+- **R1-F2 closed — client id, missed frames and queue-exit all have a real host basis.**
+  - Client id: installed `static/assets/api-JLcAOZTz.js` `queuePrompt` posts `client_id: this.clientId ?? ""` together with the caller's `partial_execution_targets`, and `clientId` is assigned only from the websocket `status` frame's `sid` (`case 'status': if(t.data.sid){ … this.clientId = e … }`); `resetSocket` merely clears it. P-spec-16 holds, including the `partialExecutionTargets` option forwarding.
+  - Client-scoped delivery: `execution.py:756-759` takes `client_id` from `extra_data`; `execution.py:587-595` gates `executed` on it; `execution.py:732` and `execution.py:856` send `execution_error`/`execution_success` through `add_message(..., broadcast=False)`, which addresses only `server.client_id` (`execution.py:697-703`); `server.py:1492-1499` sends a sid-addressed frame only when that sid is a live socket, so an unknown id delivers nothing. `server.py:336-356` reuses the `?clientId=` sid on reconnect and re-sends `status` carrying it.
+  - History recovery: `execution.py:858-866` keeps every executed node's `ui` in `history_result`, `PromptQueue.task_done` writes it (`execution.py:1383-1388`), and `/history/{prompt_id}` exists (`server.py:1151-1154`) — so "publish if present, else release as failed with the last valid proposal kept" is grounded.
+  - Queue-exit is observable: every queue mutation (put, get, delete, wipe) calls `queue_updated()` → `send_sync("status", get_queue_info())` (`execution.py:1345-1366`, `1429-1441`; `server.py:1522-1523`), and `/queue` exposes running and pending (`server.py:1156-1162`). The amended rule names the condition rather than its mechanism, but the trigger exists and AC7 pins the observable for the cancelled, dropped-frame, error and pending-behind-a-job cases, so no hang path remains inside what the client can observe.
+  - Boundary of the claim (stated, not claimed away): a host that never finishes and never fails is released by none of the five triggers; no client-side rule can settle host state without a timeout, and the spec promises none.
+- **R1-F3 closed — AC8 is a real oracle over real inputs.**
+  - All eleven are Extender inputs: `clip` (`extender.py:5969`), `vae` (`5970`), `audio_vae` (`6070`), `sigmas` (`6175`), `ref_video_fps_1..3` (`6106`, `6127`, `6148`), `ref_video_audio_1..3` (`6113`, `6134`, `6155`), `continue_existing_video` (`6183`); `model` (`5962-5968`) and `fl2va_model` (`6062-6069`) are the two already lazy, so "thirteen render-only minus two" is the correct eleven.
+  - "absent/None" is exactly the host contract: `execution.py:176-178` `mark_missing()` sets `input_data_all[x] = (None,)`, so a skipped lazy input arrives as `None` — including for the required `clip`/`vae`, which keeps the call signature valid — while `sigmas`, `audio_vae` and `continue_existing_video` are read through `kwargs.get` (`extender.py:6977-6979`, `7026`). The criterion is therefore testable at `extend()`'s boundary rather than at a proxy.
+  - The classification the AC keys on survives the one input I re-checked in the prompt path: `ref_video_audio_1..3` is passed to `_enhancement_slot_facts` (`extender.py:5888`) but the function never reads it (docstring `5272-5275`: "conditioning input the request never carries"); it reaches only `assignment.soundtrack_slots` (`ref2va_independent.py:682-686`, `716`), and `clip_media_accounting` counts only `picture_slots`/`video_slots`/`audio_slots`, so neither the prompt facts nor the media preflight changes when it is skipped.
+
+#### Dependent premises added by the fixes
+
+- P-spec-14: probe steps C/D, G′2 in both cache modes and `web/extender.js:8381-8402` verified as above; true.
+- P-spec-15: every cited host range verified — `execution.py:750-762`, `587-595`, `732`, `856`, `858-866`; `server.py:1209-1210`, `336-356`, `1151-1154`; true, and the history claim is the same path `/history/{prompt_id}` actually returns.
+- P-spec-16: the named bundle `static/assets/api-JLcAOZTz.js` exists in the installed 1.59.6 package and contains the `queuePrompt`/`clientId`/`status`-`sid` code quoted above; true.
+- Carrier grammar: closed and consistent with the code it reuses — `enhancement_approval` is the existing one-shot approval carrier (`extender.py:6232-6238`, `5666-5678`), a stale identity stays the ordinary stale path (nothing relitigated), and Hard Constraint bullet 3 repeats the closed-set refusal. "No new widget position" follows directly from reusing the widget (`extender.py:6190-6192`; `CHANGES.md:29`).
+- Lifecycle reconciliation: each of the five release members is observable on the paths verified above, and AC7's dropped-frame case is exactly the history read the host supports. The queued phase, the Approve-disable and the "never submit with an unknown or empty client id" clause contradict neither the manifest nor the BE↔FE contract.
+
+#### Encoding-only normalization
+
+Verified on the reviewed bytes, not on the amender's report:
+
+- No double-encoded text remains. The non-ASCII inventory is exactly en dash 26, rightwards arrow 5, em dash 4, right double quotation mark 2, horizontal ellipsis 2, left-right arrow 1 and prime 1, and the scan finds zero double-encoded lead characters (U+00C3/U+00C2), zero replacement characters and no BOM-in-body sequence. Round 1's text carried the classic double-encoded forms of the em dash and of the left and right double quotation marks; those are gone.
+- Meaning is intact. Repairing Round 1's mojibake (cp1252→UTF-8) and diffing against the reviewed bytes yields a 149-line delta in which every hunk is either one of the documented amendment edits (Key Decisions rows, premise register, Files Affected, Test-Migration, Dependencies > Integration, the Integration Pattern paragraphs, the Automatic bullet, Constraints, AC1/AC3/AC4/AC7/AC8, manifest transitions/notes, sketch paragraph, Implementation Order, Notes) or a pure typographic normalization of a dash/quote. No reviewed sentence changed meaning and no wording was dropped.
+- Bookkeeping (see R2-N3): the amender recorded `amended identity: ebcdc8f6…`, which is not the reviewed identity; the normalization happened after that record. Approval must bind `88d38a14…`.
+
+#### Regression check
+
+- Integration Pattern "Host mechanism" ↔ Key Decisions rows 1-2 ↔ Hard Constraint bullet 3 ↔ AC3/AC7: consistent (same carrier, same closed grammar, same write-then-clear, same admitted-token identity).
+- Skip-set paragraph ↔ AC1 ↔ AC8: the forbidden set and the eleven names agree, and AC1's `render-only` and `both (content)` group references exist in `reports/input-classification.md` (`ref_video_1..3` and `ref_pack` are the `both (content)` rows). One mapping imprecision remains (R2-N5).
+- Refine/continue paragraph ↔ the existing guard (`extender.py:6986-6990`) and the hidden `prompt` input (`6995`, declared at `6244`): consistent.
+- Inert refresh integer ↔ P-spec-12 ↔ AC4: `enhancement_refresh` stays a `base_fingerprint` component (`extender.py:5648-5661`, `6223-6231`) and no control increments it.
+- Manifest ↔ Client lifecycle: the five queued transitions and the notes carry the new phase, and the sketch's clip-2 label now reads "Regenerating - queued" (`specs/prompt-regeneration.excalidraw`, verified).
+- No stale "socket-only action input" / "action socket" wording remains; all 16 premise ids are continuous (`P-spec-01`…`P-spec-16`) with no blank line detaching a row.
+- Deviation introduced by the fix, non-blocking: R2-N1 (the Automatic bullet's re-render clause). AC3 remains the operative oracle, so there is no acceptance conflict.
+
+#### Minor issues (non-blocking)
+
+- **R2-N1 — [Integration Pattern, *Automatic*] "Automatic refreshes prompts; it does not imply an unnecessary re-render if effective render inputs, including seed, still match" is now stale.** With the per-Run token the Extender's input signature changes on every Automatic Run and, per probe G′4, its downstream re-executes with it even when the seed matches, so the sentence invites a cache-reuse reading the carrier defeats; the carrier's own cache cost also sits unstated beside the documented prompt-only cost. Reword as "one render per deliberate Run, and no extra render caused by the refresh", or add one line acknowledging the token's cost. — label: non-blocking — operative_surface: yes — failure_scenario: an implementer optimizing to that sentence could skip the second Run's render, which AC3 fails, so the requirement stays verifiable.
+- **R2-N2 — [Q&A Log, both user-directive quotes] mixed quotation marks.** The normalization left `"…all”` and `"…process.”` (straight opening, curly closing); meaning is intact. Cosmetic polish for the next substantive edit, which could also convert the amendment's ASCII hyphens to the document's en dashes. — label: non-blocking — operative_surface: no
+- **R2-N3 — [Amendment record] the amender's `amended identity: ebcdc8f6…` does not match the reviewed bytes.** The difference is the subsequent encoding-only normalization (verified above). Bind approval to `88d38a14…` and supersede the stale value rather than reusing it. — label: non-blocking — operative_surface: no
+- **R2-N4 — [Notes] "the four non-blocking notes (R1-N1 to R1-N3, R1-M1 to R1-M4)" lists seven.** Correct the count at the next edit. — label: non-blocking — operative_surface: no
+- **R2-N5 — [AC1 and AC8] group-vs-prose mapping is imprecise.** AC8's coverage sentence names the `render-only` group while its eleven names exclude the two already-lazy inputs; AC1 says the forbidden set *is* the `render-only` and `both (content)` groups yet also names the sampler, decode and export, which are downstream nodes and not Extender inputs in any group. Both ACs stay testable as written; state "the `render-only` input group minus the two already-lazy inputs, plus the sampler/decode/export nodes downstream of the Extender" to remove the looseness. — label: non-blocking — operative_surface: no
+- **R1-M2 remainder (carried, non-blocking)** — the manifest now carries the queued state, its five transitions, the notes and the sketch label, but it still has no exit from `queued` into run progress (`preparing-then-rendering`/`rendering`) for the Automatic case; the notes correctly defer the remaining variants to UI review.
+
+#### Checked with no issues
+
+- Each of the three fixes is substantive rather than cosmetic, and none moves the problem: the carrier is a real input on the real cache path, the release rule has a real trigger for every case the client can observe, and AC8 observes the real `extend()` boundary for real inputs.
+- Every amended citation the closure depends on resolves at the pinned revision (list in `certification_scope`).
+- Premise-register integrity: ids continuous, no detached row, every amended premise row carries an evidence binding.
+- Document level: Environmental Impact still present with all six mitigations; Test-Migration Summary covers all seven intents; Test-Health gate, sizing, plan-step lifecycle contract and Benefit-to-Evidence classes intact; AC1 remains the composed-outcome scenario.
+- User directives: nothing reopened — immediate one-or-all Manual action family, Manual reuse, Automatic refresh on Run, per-card full text with explicit Copy, field hierarchy, hidden integer, dropdown picker, bulk seed toggle, LoRA-stack test graphs, Motion On exclusion, the chosen host mechanism and the documented cache cost are unchanged.
+
+#### Questions for Author
+
+None. The five notes need no answer before planning; R2-N1 is the only one worth a sentence of rework, and it can ride the next substantive edit.
+
+### Finding Continuity
+
+| id | material_signature | severity | blocking label | failure scenario | status | verified fix-attempt count |
+|---|---|---|---|---|---|---|
+| R1-F1 | Automatic fresh-per-Run has no input carrier; identical Run is a silent host cache hit | major | blocking | Fixed-seed, unchanged Automatic Run 2 executes nothing; AC3 cannot pass | closed — carrier on the real cache-key path, AC3 extended to the fixed-seed/override-Off case | 0 |
+| R1-F2 | In-flight release lacks a missed-event/reconnect path; client id unspecified | major | blocking | Dropped `executed`/`execution_success` leaves the node in flight; Approve disabled until reload | closed — `api.clientId` required, five-member release set, `/history` reconciliation | 0 |
+| R1-F3 | No oracle for non-action resolution of the eleven newly-lazy inputs | major | blocking | Connected `sigmas`/continue video silently dropped on a normal render; all ACs pass | closed — AC8 added over the classification's render-only group, both modes | 0 |
+| R1-N1 | AC1 "video" exclusion ambiguous vs. required ref-media resolution | moderate | non-blocking | Correct impl fails a literal AC1, or `ref_video` skipping passes it | addressed — skip set named, AC1 rewritten with the ref-media positive control | 0 |
+| R1-N2 | Action socket and sink are user-reachable; saved-slot wording | moderate | non-blocking | A user-linked STRING makes every Queue prompt-only | addressed — closed grammar refusal, `DEV_ONLY` sink (`server.py:879-880`; frontend `dev_only → skip_list`), reworded saved-workflow claim | 0 |
+| R1-N3 | Lazy continue video bypasses the refine/continue guard in prompt-only passes | minor | non-blocking | Prepare spends a call that Approve then refuses | addressed — prompt-side refusal from link presence (`extender.py:6995`) | 0 |
+| R1-M1 | P-spec-09 `executed` claim cites the probe, not the host source | minor | non-blocking | — | addressed — host `execution.py:587-595` cited, inference still stated | 0 |
+| R1-M2 | Queued state unprobed and absent from manifest/sketch; sketch shows only ready | minor | non-blocking | — | addressed in part — state, transitions, notes and sketch label added; no `queued → run progress` exit (remainder carried) | 0 |
+| R1-M3 | Refresh integer's fingerprint role unstated | minor | non-blocking | — | addressed — inert-integer paragraph (`extender.py:5648-5661`) | 0 |
+| R1-M4 | Premise table split and ID gap | minor | non-blocking | — | addressed — table continuous, ids `P-spec-01`…`P-spec-16` | 0 |
+| R2-N1 | Automatic bullet's "no unnecessary re-render if … seed still match" is stale against the per-Run token | minor | non-blocking | An implementer could skip the second Run's render; AC3 fails it, so the requirement stays verifiable | open | 0 |
+| R2-N2 | Mixed straight/curly quotation marks in the two Q&A user-directive quotes | minor | non-blocking | — | open | 0 |
+| R2-N3 | Amender-recorded amended identity `ebcdc8f6…` ≠ reviewed identity | minor | non-blocking | — | open | 0 |
+| R2-N4 | Notes miscounts the applied non-blocking notes as four (seven) | minor | non-blocking | — | open | 0 |
+| R2-N5 | AC1/AC8 group-vs-prose mapping (render-only group vs. the eleven names; downstream sampler/decode/export) | minor | non-blocking | — | open | 0 |
+
+### certification_scope
+
+At fork `6e1c770` and host 0.46.3 / frontend 1.59.6, this review source-verified:
+
+**Host (0.46.3, `D:\Comfyui-new-1\ComfyUI`, read-only):** `execution.py:176-178` (a missing/lazy input is delivered as `None`), `528-541` (lazy request and strong-link loop), `587-595` (`executed` gate), `697-703` (`add_message` broadcast routing), `732`, `750-759`, `856` (client-scoped terminal frames), `858-866` (history `outputs`), `1345-1366`, `1383-1389`, `1429-1441` (queue mutations → history and `status`), `server.py:336-356` (`/ws?clientId=`, sid reuse, `status.sid`), `879-880` (`DEV_ONLY`), `1151-1154` (`/history/{prompt_id}`), `1156-1162` (`/queue`), `1198-1212` (`partial_execution_targets`, `extra_data`, `client_id`), `1492-1499` (sid-addressed send), `1522-1523` (`queue_updated`); `comfy_execution/caching.py` `CacheKeySetInputSignature.get_immediate_node_signature`/`get_node_signature` (every literal input, plus ordered ancestry, in the cache key).
+
+**Installed frontend 1.59.6:** `static/assets/api-JLcAOZTz.js` (`queuePrompt` posts `client_id: this.clientId ?? ""` and forwards `partialExecutionTargets`; `clientId` assigned from the `status` frame `sid`); `static/assets/app-CfkZixD5.js` (per-widget `beforeQueued` runs immediately before `graphToPrompt`; `dev_only → skip_list`).
+
+**Fork (`6e1c770`):** `extender.py:5257-5302`, `5648-5661`, `5666-5678`, `5884-5892`, `5962-5970`, `6062-6070`, `6106-6183`, `6190-6192`, `6223-6238`, `6244`, `6261-6284`, `6934-6995`; `web/extender.js:2265`, `6530-6556`, `7496-7541`, `7567-7569`, `8381-8424`; `ref2va_independent.py:640-719` (`resolve_clip_slot_assignment`, `soundtrack_slots`) and `clip_media_accounting`/`preflight_enabled_media`; `CHANGES.md:29`.
+
+**Probe evidence:** `reports/host-probe.md` read in full; `host-probe-report.json` steps A-H and `host-probe-cache-default.json`/`host-probe-cache-classic.json` G′1-G′4 read and checked against P-spec-09…P-spec-14.
+
+**Requirements:** the three Round-1 blockers are resolved, and the amended requirements (AC1, AC3, AC4, AC7, AC8, the carrier grammar, the lifecycle rule) are confirmed consistent and testable at spec level.
+
+### explicit_non_claims
+
+- No product, ComfyUI server, provider, GPU, frontend or test suite was run; probe results are taken from the recorded receipts, not reproduced.
+- Not re-verified line by line this round: P-spec-01…P-spec-08 and P-spec-10…P-spec-13 beyond the ranges the fixes depend on (Round 1 verified them; spot-checked here: the approval path, the seed hook, the record/fingerprint call sites, the classification's render-only group).
+- Not claimed: that the intended `beforeQueued` carrier write, the skip-set hook or the admitted-token set exist — they are implementation work declared in Implementation Order step 2; that the frontend 1.59.6 routes `executed` to `node.onExecuted` for a non-`app.queuePrompt` submission; that the queued state is observable as described at runtime; that sketch visuals or the shipped workflow graphs hold at runtime; that a host which never finishes and never fails releases the in-flight state.
+- Not reviewed this round: the Excalidraw sketch beyond the clip-2 label, and the implementation plan (not yet authored).
+- Reviewer independence covers this round only; earlier rounds remain as their authors wrote them. No user workflows, keys or media were read. This verdict certifies only the reviewed hash above.
+
+### Amendment change/no-change
+
+_(reserved for the amender)_
+
+Critical-path check: yes — the three blockers are closed on the mechanism already chosen with no user decision reopened, so the spec is on the shortest path to planning; the only recommended rework is one sentence plus four one-line polish/citation fixes (R2-N1…R2-N5), none of which needs another review round.

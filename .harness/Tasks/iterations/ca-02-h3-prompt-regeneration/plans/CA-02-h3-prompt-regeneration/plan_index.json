@@ -1,0 +1,143 @@
+{
+  "plan_id": "CA-02-h3-prompt-regeneration",
+  "spec_id": "CA-02",
+  "iteration": "ca-02-h3-prompt-regeneration",
+  "project_name": "ComfyUI MiniMax H3 Extender",
+  "project_initials": "CA",
+  "github_issue": "#6",
+  "created_at": "2026-11-28",
+  "status": "draft",
+  "notes": "Planned against the APPROVED spec specs/CA-02-specs.md at sha256:88d38a14bea45a91359b533831780cdaa6a929e8463c9014e13bcb543cdd4f2d (spec-review Round 2, APPROVED-WITH-MINOR, non-blocking notes R2-N1..R2-N5 and the carried R1-M2 remainder are NOT planned into scope). Evidence-bound premises P-spec-01..P-spec-16 are cited per step. Product baseline: 6e1c77085bf4879d10abebebcb8a32542f5313a9 (worktree tip 8f5ca73 = baseline + the spec/review/evidence artifacts; git diff 6e1c770..HEAD over product files is empty, so every file:line citation in this plan resolves in the working tree). Manual of record: the previous iteration's approved plan set .harness/Tasks/iterations/ca-01-h3-prompt-enhancement/plans/CA-01-h3-prompt-enhancement/ is used as a FORMAT precedent only; none of its scope is copied. Mapping to the spec's Implementation Order (Dependency Chain): order 1 (prove the isolated prompt-only host seam) = step 01, completed by the action-mode skip set in step 03; order 2 (shared snapshot/validation/publication, the one-shot carrier envelope and its refusal, one-shot approval plus failure/race, then the fresh Automatic Run token flow and the client release/reconciliation path) = steps 02 + 03 + 05; order 3 (seed admission/cache boundary independent of prompt freshness) = step 01 (widget) + step 04 (identity and reuse) + step 06 (the control); order 4 (both UI regions and the round-trip text/lifecycle, then the two workflow artifacts) = steps 05 + 06 + 07; order 5 (verify gates and composed scenarios, prep deploy notes without replacing user files) is workflow evidence plus the documentation duties in step 08 - brokered Stage-5.5/Stage-7 gate receipts are workflow evidence, not plan steps, and no step is a verification-only step. Test-module decomposition (plan-level, no scope change): the spec names tests/ as the verification surface without fixing module names. tests/test_prompt_enhancement.py stays the contract/provider/store suite (step 02). tests/test_prompt_enhancement_render.py stays the renderer suite (step 04). tests/test_prompt_enhancement_flow.py is AMENDED twice, mechanically only (step 01: appended-widget order pin; step 04: render-input key pin), with one write owner per group and one group per step, because the two pins are coupled to two different steps' production changes. New behaviour gets new modules so each file has one write owner: tests/test_prompt_regeneration_flow.py (step 03, node action transaction), tests/prompt-regeneration-lifecycle.test.mjs (step 05, submission lifecycle), tests/test_h3_prompt_composition.py (step 01, sink + host-composition fixture), tests/test_h3_test_workflows.py (step 07, example-graph oracle). tests/prompt-enhancement.test.mjs is owned by step 06 for the region/card rebuild. Test-run scope (both independent units are affected): Python affected unit = every fork Python test module under tests/ (brokered pytest, --confcutdir tests -p no:cacheprovider, lanes -m \"not quarantine and not veryslow and not doc_contract\" -n 6 --dist worksteal AND -m \"veryslow and not quarantine\", the VerySlow lane legitimately empty and recorded as a governed zero-lane receipt); JavaScript affected unit = every tracked tests/*.test.mjs (brokered node --test with explicit file discovery). No test is retired, skipped, quarantined or excluded: every behaviour change gets a successor oracle, no step declares Retires, and the four superseded region assertions in tests/prompt-enhancement.test.mjs are declared under Replaces in step 06 with their replacement contract and retirement evidence (detection power, why the assertion existed, surviving proof) in the same file. Test hygiene: no provider call, no GPU, no H3 weights, no user media, no ComfyUI server start; the host-composition test is an in-process fixture in the shape of the recorded probe and the example-graph oracle reads repository files only. Widget/socket compatibility: every pre-existing position is preserved; the single appended trailing widget (bulk_randomize_seeds) and the reused enhancement_approval carrier add no user-reachable socket and no positional shift. Doc-contract lane: the repository declares no doc_contract marker (pytest.ini registers no markers, no test carries one), so step 08 records the governed empty-lane statement instead of a fabricated pass. This index encodes no progress counters: the status fields below are the reference schema's static state (draft/pending) and are advanced only by the workflow, never by the planner. Deferred/out-of-scope by the approved spec and NOT planned here: Motion On / FL2VA / clip-by-clip enhancement, join smoothing, multiple providers, saved-project cleanup, billing/auth redesign, new weights, and any user-server restart or in-place workflow replacement.",
+  "parallel_safety": "checked: no two steps in the same wave share a file. Contention map (file -> [steps]): extender.py -> [01, 03, 04]; __init__.py -> [01]; h3_prompt_sink.py -> [01]; prompt_enhancement.py -> [02]; ref2va_independent.py -> [04]; web/extender.js -> [05, 06]; README.md -> [08]; CHANGES.md -> [08]; Workflow/H3 PE test 1 - review first.json -> [07]; Workflow/H3 PE test 2 - automatic.json -> [07]; tests/test_h3_prompt_composition.py -> [01]; tests/test_prompt_enhancement.py -> [02]; tests/test_prompt_regeneration_flow.py -> [03]; tests/test_prompt_enhancement_render.py -> [04]; tests/test_prompt_enhancement_flow.py -> [01, 04]; tests/prompt-regeneration-lifecycle.test.mjs -> [05]; tests/prompt-enhancement.test.mjs -> [06]; tests/test_h3_test_workflows.py -> [07]. Every multi-step file is serialized by an explicit depends_on edge (extender.py: 01 -> 03 behavior+resource, 03 -> 04 resource; web/extender.js: 05 -> 06 resource; tests/test_prompt_enhancement_flow.py: 01 -> 04 resource). Wave layout DERIVED from depends_on (topological levels; the prose here carries no scheduling authority and agrees with the graph): W1 = {01, 02} (disjoint: pack registration + extender surface vs prompt_enhancement core); W2 = {03} (dep 01, 02 - behavior); W3 = {04 (dep 01, 03 - behavior+resource), 05 (dep 03 - behavior)} disjoint: extender/ref2va/test pins vs web/extender.js + its new test module; W4 = {06 (dep 01, 05 - behavior+resource, same-file chain after 05)}; W5 = {07 (dep 01, 06 - behavior)}; W6 = {08 (dep 03, 04, 06, 07 - behavior: documents delivered behaviour)}. Test ownership: exactly one write owner per declared group; tests/test_prompt_enhancement_flow.py carries two groups (ca01-flow-node-surface-pin in step 01, ca02-flow-render-input-pin in step 04) that are in different waves, which is the declared pattern for a test file two steps must extend.",
+  "steps": [
+    {
+      "number": 1,
+      "id": "CA02-01",
+      "file": "CA-step-01-prompt-only-host-seam.md",
+      "description": "Prompt-only host seam and node surface: create the pack-private OUTPUT_NODE sink module (one forceInput socket, no outputs, no side effects, DEV_ONLY, pack display name) and register it in the pack __init__; mark the eleven render-only Extender inputs lazy and rewrite check_lazy_status so a non-action run requests each of them when its linked value is None and never when the input is absent from the submitted prompt; append the bulk-randomize policy widget as the last optional input with no legacy position moved; add the probe-shaped in-process host-composition oracle (sole sink target, non-output rejection, unrelated/downstream exclusion, non-output ui delivery) plus the non-action resolution oracle for Ref2VA and FL2VA; amend two mechanical INPUT_TYPES pins.",
+      "touches": [
+        "h3_prompt_sink.py",
+        "__init__.py",
+        "extender.py",
+        "tests/test_h3_prompt_composition.py",
+        "tests/test_prompt_enhancement_flow.py"
+      ],
+      "depends_on": [],
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 2,
+      "id": "CA02-02",
+      "file": "CA-step-02-carrier-and-proposal-transaction.md",
+      "description": "Carrier grammar and storable proposal transaction in prompt_enhancement.py: parse_carrier over the closed envelope set (empty / proposal identity / {kind:auto,token} / {kind:prepare|regenerate,scope,nonce}) with a named configuration refusal and no environment read; pure action_plan scope routing (prepare coverage completion, regenerate one clip or all, zero-call rule, refusal when the current record cannot support a one-clip regeneration); replace_entry producing a new immutable proposal with byte-identical peers and a recomputed identity; publish_proposal compare-and-swap over the existing bounded atomic record ring, refusing to write on a stale base with no residue. Extend tests/test_prompt_enhancement.py.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement.py"
+      ],
+      "depends_on": [],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 3,
+      "id": "CA02-03",
+      "file": "CA-step-03-node-action-transaction-and-automatic-run.md",
+      "description": "Node action transaction: resolve the carrier once after the unsupported-combination gate and before any credential read; refuse refine plus a linked continue_existing_video prompt-side from the submitted graph while keeping the render-side guard; add the prompt-only Manual transaction (prepare one complete set, regenerate one clip through one-entry replacement, regenerate all together) that requests text, publishes with compare-and-swap and returns the silent blocked ready result with no renderer call; add the Automatic admitted-run identity (process-lifetime bounded token set, fresh full request per admitted run, render decision from the freshly published proposal, duplicate token and reconnect answered with zero calls); make check_lazy_status request none of the render-only inputs for a prepare/regenerate action and never raise. Create tests/test_prompt_regeneration_flow.py.",
+      "touches": [
+        "extender.py",
+        "tests/test_prompt_regeneration_flow.py"
+      ],
+      "depends_on": [
+        1,
+        2
+      ],
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 4,
+      "id": "CA02-04",
+      "file": "CA-step-04-seed-aware-render-identity.md",
+      "description": "Seed-aware render identity: forward the bulk-randomize policy into the enabled-branch render inputs and the Off independent-renderer call; accept it in ref2va_independent.run; make the per-clip render provenance version 2 and fold the effective sampler seed into its digest; extend computed_reuse_decision with a bulk-randomize admission that refuses a legacy unmarked checkpoint while keeping today's Off legacy hard reuse, computing provenance on any bulk-randomize pass and discarding only the mismatching clip; keep recording generation_seed and the new provenance. Amend tests/test_prompt_enhancement_render.py and the render-input pin in tests/test_prompt_enhancement_flow.py.",
+      "touches": [
+        "extender.py",
+        "ref2va_independent.py",
+        "tests/test_prompt_enhancement_render.py",
+        "tests/test_prompt_enhancement_flow.py"
+      ],
+      "depends_on": [
+        1,
+        3
+      ],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 5,
+      "id": "CA02-05",
+      "file": "CA-step-05-frontend-prompt-only-submission-lifecycle.md",
+      "description": "Frontend prompt-only submission and in-flight lifecycle: build the API copy with one injected MiniMaxH3PromptSink node as the sole partial target linked to the Extender status output, write the prepare/regenerate envelope into the API copy only, and submit through the frontend's own api.queuePrompt with app.api.clientId (never empty or minted); key an in-flight record by the returned prompt id and release it exactly once on the first of the matching payload, execution_error, execution_interrupted, execution_success without payload, or the prompt leaving running+pending, with /history/{prompt_id} reconciliation on every reconnect and on queue exit; show the queued state, disable Approve for that node while in flight, refuse a second click, mint a fresh nonce per submission, and write/clear the Automatic {kind:auto,token} envelope around that submission's own serialization. Create tests/prompt-regeneration-lifecycle.test.mjs.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-regeneration-lifecycle.test.mjs"
+      ],
+      "depends_on": [
+        3
+      ],
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 6,
+      "id": "CA02-06",
+      "file": "CA-step-06-frontend-review-first-region-and-cards.md",
+      "description": "Review-first region and clip-card review surface: move the user brief and the new bulk seed checkbox into the general area, move the system prompt into Prompt Enhancement as a linked-aware control, replace the free-text model field with a read-only linked picker indicator; delete the Refresh counter control and the read-only preview and offer Prepare / Regenerate one / Regenerate all / Approve with the approved enablement matrix and the approved status vocabulary including the visible queued phase; render the full generated text per clip card with Proposed / Applied / Out of date and an explicit Copy to clip prompt that stales the proposal, and remove the 1,400-character display cap; bind the bulk seed toggle to the native widget with assignment on switch-on, no double roll at admission, no advance on prepare/failure and restore on switch-off; update the height/scroll invariants. Rebuild the region tests in tests/prompt-enhancement.test.mjs.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-enhancement.test.mjs"
+      ],
+      "depends_on": [
+        1,
+        5
+      ],
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 7,
+      "id": "CA02-07",
+      "file": "CA-step-07-test-workflow-graphs.md",
+      "description": "Create the two sanitized, canvas-openable example graphs Workflow/H3 PE test 1 - review first.json and Workflow/H3 PE test 2 - automatic.json: preserve the working graph's active model, LoRA strength, reference strip and AV preview path, replace the legacy single-LoRA node with the native LoadLoraModel stack (first row enabled), link LLMModelPicker model into enhancement_model, set enhancement_mode per file, carry the full current widget list with the inert refresh integer and the appended bulk-seed widget, and leave every prompt and media slot blank with no credentials or private metadata and no internal sink node. Create tests/test_h3_test_workflows.py as a structural oracle over node inventory, picker link, widget parity, blank content, sanitization and link integrity.",
+      "touches": [
+        "Workflow/H3 PE test 1 - review first.json",
+        "Workflow/H3 PE test 2 - automatic.json",
+        "tests/test_h3_test_workflows.py"
+      ],
+      "depends_on": [
+        1,
+        6
+      ],
+      "complexity": "standard",
+      "status": "pending"
+    },
+    {
+      "number": 8,
+      "id": "CA02-08",
+      "file": "CA-step-08-docs.md",
+      "description": "Document the delivered behaviour: a new README section before the existing prompt-enhancement section covering the one immediate action family, what each click spends, the per-card review contract with explicit Copy, the field hierarchy, the bulk seed behaviour, the supported path and refusals, the two example graphs, and the three honestly stated costs (prompt-only cache cost, one-time re-render from the version-2 render identity, pack-private sink); plus one Features bullet. Append a CHANGES.md section recording modified files, new files, the superseded CA-01 lazy-loading soft constraint, the explicit non-changes (no version bump, no dependency, no second provider path, no Motion On change) and the known limitations, without rewriting the merged attribution rows.",
+      "touches": [
+        "README.md",
+        "CHANGES.md"
+      ],
+      "depends_on": [
+        3,
+        4,
+        6,
+        7
+      ],
+      "complexity": "low",
+      "status": "pending"
+    }
+  ]
+}
