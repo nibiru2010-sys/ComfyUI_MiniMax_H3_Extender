@@ -103,7 +103,23 @@ from .fl2va_engine import (
 from .ref2va_independent import (
     cache_owner_id as _ref2va_independent_cache_owner_id,
     run as _run_ref2va_independent,
+    cache_state as _ref2va_cache_state,
+    readonly_audio_plan as _ref2va_readonly_audio_plan,
+    resolve_clip_slot_assignment as _ref2va_slot_assignment,
+    clip_media_accounting as _ref2va_media_accounting,
+    preflight_enabled_media as _ref2va_preflight_media,
+    assert_clip_media_limit as _ref2va_assert_media_limit,
+    shared_video_signature as _ref2va_shared_video_signature,
 )
+from . import prompt_enhancement as pe
+
+# Prompt enhancement hands the renderer silent blockers on a prepare/stale pass, so no
+# downstream Final Decode / export can run.  The host always provides the class; the
+# guard only keeps this module importable for the brokered (host-free) suite.
+try:
+    from comfy_execution.graph_utils import ExecutionBlocker as _ExecutionBlocker
+except Exception:  # pragma: no cover - the installed host always provides it
+    _ExecutionBlocker = None
 
 BUILD = "minimax-h3-extender-v3.1.2-RelayVSR"
 _LOG = logging.getLogger(__name__)
@@ -5146,6 +5162,714 @@ def _auto_save_full_batch_project(cache, output_path, final_id, settings, clip_c
     return str(destination)
 
 
+# ---------------------------------------------------------------------------------------
+# prompt enhancement: mode gate, shared scene resolution and the enabled-mode orchestrator
+# ---------------------------------------------------------------------------------------
+# Every decision lives in a module-level function with explicit arguments (no ``self``,
+# no ComfyUI object except the injected blocker class), so the brokered suite exercises it
+# by AST extraction exactly as ``tests/test_project_autosave.py`` already does.  The Off
+# path never calls any helper below: no record read, no credential read, no cache-root touch.
+_ENHANCEMENT_SCOPE_SUPPORTED = "MODE: REF2VA with MOTION: OFF and run_mode=full_batch"
+_ENHANCEMENT_BLOCKED_COUNT = 6
+
+
+def _require_execution_blocker():
+    """The host's silent ``ExecutionBlocker`` class, or a readable configuration error."""
+    if _ExecutionBlocker is None:
+        raise pe.ConfigurationError(
+            "configuration",
+            "MiniMax H3 Extender: prompt enhancement needs the ComfyUI execution blocker; "
+            "this host does not provide it.",
+        )
+    return _ExecutionBlocker
+
+
+def _enhancement_mode(value):
+    """Normalize the mode widget into the shared vocabulary (every unknown value is Off)."""
+    return pe.normalize_mode(value)
+
+
+def _enhancement_scope_error(*, mode, generation_mode, motion_context, run_mode, prompt_pack_connected):
+    """The first unsupported enabled-mode combination, or ``None``.
+
+    Pure and side-effect free: it reads only widget values, so the enabled path can call it
+    before any credential read, proposal-record read, request build or sampling.  Each
+    message names the offending combination and the supported one; it never contains a key,
+    a prompt, a path or a reference digest.
+    """
+    if _enhancement_mode(mode) == pe.MODE_OFF:
+        return None
+    prefix = f"MiniMax H3 Extender: prompt enhancement requires {_ENHANCEMENT_SCOPE_SUPPORTED}."
+    if str(generation_mode or "").strip().lower() == "fl2va":
+        return prefix + " Current: MODE: FL2VA."
+    if bool(motion_context):
+        return prefix + " Current: MOTION: ON."
+    if str(run_mode or "").strip() != "full_batch":
+        current = str(run_mode or "").strip() or "unset"
+        return prefix + f" Current: run_mode={current}."
+    if prompt_pack_connected:
+        return prefix + " Current: a Prompt Pack is connected."
+    return None
+
+
+def _enhancement_ref_identity(value):
+    """The content identity of one reference descriptor (already a file-content hash)."""
+    if not isinstance(value, Mapping):
+        return None
+    identity = str(value.get("id") or value.get("ref_id") or "").strip().lower()
+    return identity or None
+
+
+def _enhancement_media_identity(value):
+    """The content identity of one decoded/uploaded local media descriptor."""
+    if not isinstance(value, Mapping):
+        return None
+    identity = str(value.get("id") or value.get("media_id") or "").strip().lower()
+    return identity or None
+
+
+def _enhancement_identity_keys(shared, slots, local_items, key_name):
+    """Slot-indexed identity keys for one clip, with clip-local overrides applied.
+
+    A clip-local picture/video at logical slot *n* replaces the shared value at that same
+    slot (it never becomes a second slot), exactly like the renderer's own overlay.
+    """
+    width = max([len(shared or ())] + [int(slot) for slot in (slots or ())] + [0])
+    keys = [None] * width
+    for slot in slots or ():
+        position = int(slot) - 1
+        if 0 <= position < width and position < len(shared or ()):
+            keys[position] = shared[position]
+    lookup = _enhancement_ref_identity if key_name == "ref" else _enhancement_media_identity
+    for item in local_items or ():
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            slot = int(item.get("slot") or 0)
+        except (TypeError, ValueError):
+            continue
+        identity = lookup(item.get(key_name))
+        if identity and 1 <= slot <= width:
+            keys[slot - 1] = identity
+    return keys
+
+
+def _enhancement_slot_facts(
+    *,
+    clips,
+    refs,
+    ref_videos,
+    ref_video_audios,
+    local_picture_slots,
+    standalone_audio_plan,
+    assignments,
+):
+    """Per-clip base-fingerprint inputs, from the same slot resolution the renderer uses.
+
+    One entry per clip: stable id, display name, exact duration, the ordered effective
+    picture/video slot -> content identity maps, and the fixed selected audio slot list
+    (card-derived selection **plus** clip-local audio slots), so the request names exactly
+    the slots the renderer conditions on.  ``local_picture_slots`` is the ref-pack
+    reservation set and ``ref_video_audios`` is conditioning input the request never
+    carries; both are accepted so the call site mirrors the renderer's own seam.  Nothing is
+    decoded here and no media byte is read.
+    """
+    shared_pictures = [_enhancement_ref_identity(value) for value in (refs or ())]
+    shared_videos = [_ref2va_shared_video_signature(value) for value in (ref_videos or ())]
+    facts = []
+    for index, clip in enumerate(clips or ()):
+        data = clip if isinstance(clip, Mapping) else {}
+        local = data.get("local_refs") if isinstance(data.get("local_refs"), Mapping) else {}
+        assignment = assignments[index] if index < len(assignments or ()) else None
+        picture_slots = tuple(getattr(assignment, "picture_slots", ()) or ())
+        video_slots = tuple(getattr(assignment, "video_slots", ()) or ())
+        audio_slots = {int(slot) for slot in (getattr(assignment, "audio_slots", ()) or ())}
+        if standalone_audio_plan is not None and index < len(standalone_audio_plan):
+            plan_entry = standalone_audio_plan[index] or ((), (), {})
+            audio_slots.update(int(slot) for slot in (plan_entry[1] or ()))
+        facts.append(
+            pe.clip_fingerprint_inputs(
+                data,
+                picture_keys=_enhancement_identity_keys(
+                    shared_pictures, picture_slots, local.get("images"), "ref"
+                ),
+                video_keys=_enhancement_identity_keys(
+                    shared_videos, video_slots, local.get("videos"), "media"
+                ),
+                audio_slots=tuple(sorted(audio_slots)),
+            )
+        )
+    return facts
+
+
+def _enhancement_request_images(facts, *, loader):
+    """The bounded, deduplicated picture payloads for one request.
+
+    Only picture slots at least one clip actually conditions on are loaded, each distinct
+    content identity once, in scene order, capped at ``pe.max_request_images(len(facts))``
+    (nine logical picture slots per generation, not per request).  No video or audio byte is
+    ever read or transmitted.
+    """
+    identities = []
+    seen = set()
+    for fact in facts or ():
+        for _slot, identity in (fact.get("pictures") or ()):
+            key = str(identity or "")
+            if key and key not in seen:
+                seen.add(key)
+                identities.append(key)
+    images = []
+    for index, identity in enumerate(identities[: pe.max_request_images(len(facts or ()))]):
+        try:
+            data = loader(identity)
+        except Exception:
+            raise pe.EnhancementError(
+                "media",
+                "MiniMax H3 Extender: a reference image needed for prompt enhancement is unavailable.",
+            ) from None
+        if isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        if not isinstance(data, bytes):
+            raise pe.EnhancementError(
+                "media",
+                "MiniMax H3 Extender: a reference image needed for prompt enhancement could not be read.",
+            )
+        images.append(
+            pe.RequestImage(
+                asset_id=identity,
+                display_name=f"image_{index + 1}.png",
+                mime="image/png",
+                data=data,
+            )
+        )
+    return images
+
+
+def _enhancement_load_ref_bytes(asset_id):
+    """Read one stored reference image by its content identity (production loader)."""
+    return _ref_path(asset_id).read_bytes()
+
+
+def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
+    """The immutable request scene, built from resolved values only (no path, no media id)."""
+    clips = []
+    for fact in facts or ():
+        data = fact if isinstance(fact, Mapping) else {}
+        clip_id = str(data.get("id") or "")
+        clips.append(
+            pe.RequestClip(
+                clip_id=clip_id,
+                label=str(data.get("name") or "") or clip_id,
+                duration_seconds=float(data.get("duration") or 0.0),
+                picture_slots=tuple(int(slot) for slot, _identity in (data.get("pictures") or ())),
+                video_slots=tuple(int(slot) for slot, _identity in (data.get("videos") or ())),
+                audio_slots=tuple(int(slot) for slot in (data.get("audio_slots") or ())),
+            )
+        )
+    return pe.SceneRequest(
+        system_prompt=str(system_prompt if system_prompt is not None else ""),
+        brief=str(brief if brief is not None else ""),
+        model=str(model if model is not None else ""),
+        clips=tuple(clips),
+        images=tuple(images or ()),
+    )
+
+
+def _enhancement_preflight(*, clips, assignments, max_items):
+    """Assert the renderer's own media limit for every non-Validated clip, before network.
+
+    The renderer's ``ValueError`` becomes a :class:`pe.PreflightError` that keeps its
+    existing message text and propagates, so the node fails before the key is read, before a
+    request is built and before any sampling.
+    """
+    try:
+        _ref2va_preflight_media(clips, assignments, max_items)
+    except ValueError as exc:
+        raise pe.PreflightError("preflight", str(exc)) from None
+
+
+def _enhancement_accounting_check(assignments, max_items):
+    """The post-validation accounting re-check over every clip's resolved assignment.
+
+    ``pe.validate_entries`` invokes the returned closure once per entry and never converts
+    its exception; converting the renderer's raw ``ValueError`` here is what keeps an
+    unconverted ``ValueError`` from escaping this node.
+    """
+
+    def _check(clip_id, prompt):
+        for index, assignment in enumerate(assignments or ()):
+            try:
+                _ref2va_assert_media_limit(
+                    index, _ref2va_media_accounting(assignment), max_items
+                )
+            except ValueError as exc:
+                raise pe.PreflightError("preflight", str(exc)) from None
+
+    return _check
+
+
+def _enhancement_base_state(*, clips, cached_count=0, validated_count=0, status=""):
+    """The read-only UI payload base for a blocked (prepare/stale/error) pass.
+
+    No renderer ran, so there is nothing generated and no ``resume_nonce``: the frontend
+    must never advance seeds for a blocked pass.  The serialized clips stay card
+    authoritative - enhanced prompts are an execution copy, never written back.
+    """
+    return {
+        "generation_mode": "ref2va",
+        "motion_context": False,
+        "clips_json": _state_json(clips, "", "ref2va", motion_context=False),
+        "clip_count": len(clips or ()),
+        "cached_count": int(cached_count),
+        "validated_count": int(validated_count),
+        "generated": [],
+        "build": BUILD,
+        "status": str(status or ""),
+    }
+
+
+def _enhancement_clip_labels(clips):
+    """``clip id -> card name`` for the read-only preview rows (empty names dropped)."""
+    labels = {}
+    for clip in clips or ():
+        data = clip if isinstance(clip, Mapping) else {}
+        clip_id = str(data.get("id") or "")
+        name = str(data.get("name") or "").strip()
+        if clip_id and name:
+            labels[clip_id] = name
+    return labels
+
+
+def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message=""):
+    """The read-only payload merged into ``h3_extender_state[0]``.
+
+    It carries no raw provider body, no credential, no path, no digest and no brief,
+    system-prompt or model text: only the mode, the status token, the opaque identity, the
+    ordered read-only rows, closed-vocabulary change categories and one bounded human line.
+    """
+    labels = _enhancement_clip_labels(clips)
+    rows = []
+    for row in pe.applied_entries_for_ui(proposal) if proposal is not None else ():
+        clip_id = str(row.get("clip_id") or "")
+        rows.append(
+            {
+                "clip_id": clip_id,
+                "label": labels.get(clip_id) or str(row.get("label") or ""),
+                "prompt": str(row.get("prompt") or ""),
+            }
+        )
+    identity = str(getattr(proposal, "identity", "") or "") if proposal is not None else ""
+    text = str(message or "")
+    return {
+        "enhancement_mode": _enhancement_mode(mode),
+        "enhancement_status": str(status),
+        "enhancement_identity": identity,
+        "enhancement_entries": rows,
+        "enhancement_change_categories": [str(item) for item in (change_categories or ())],
+        "enhancement_message": text,
+        "status": text,
+    }
+
+
+def _enhancement_ui_state(base_state, payload):
+    """Merge the enhancement payload into one ``h3_extender_state`` mapping (read-only)."""
+    state = dict(base_state or {})
+    view = dict(payload or {})
+    state["enhancement_mode"] = str(view.get("enhancement_mode") or "")
+    state["enhancement_status"] = str(view.get("enhancement_status") or "")
+    state["enhancement_identity"] = str(view.get("enhancement_identity") or "")
+    state["enhancement_entries"] = [dict(row) for row in (view.get("enhancement_entries") or ())]
+    state["enhancement_change_categories"] = [
+        str(item) for item in (view.get("enhancement_change_categories") or ())
+    ]
+    state["enhancement_message"] = str(view.get("enhancement_message") or "")
+    # A renderer's own status line is never replaced: the human enhancement line is only
+    # used where no renderer ran (a blocked prepare/stale/error pass).
+    if str(view.get("status") or "") and not str(state.get("status") or ""):
+        state["status"] = str(view["status"])
+    return state
+
+
+def _blocked_result(ui_state, *, blocker, count=_ENHANCEMENT_BLOCKED_COUNT):
+    """A silent blocked result: ``RETURN_TYPES``-length blockers plus the UI payload.
+
+    The blocker occupies every output position, so the downstream Final Decode / export
+    node receives blocked inputs and cannot run: a prepare or stale pass can never write a
+    video, start an export or surface as ``execution_error``.
+    """
+    return {
+        "ui": {"h3_extender_state": [dict(ui_state or {})]},
+        "result": tuple(blocker(None) for _ in range(int(count))),
+    }
+
+
+def _enhancement_render_result(render_result, payload):
+    """Merge the enhancement payload into the renderer's own UI state (``done``)."""
+    merged = dict(render_result or {})
+    ui = merged.get("ui")
+    if not isinstance(ui, Mapping):
+        return merged
+    states = ui.get("h3_extender_state")
+    if not isinstance(states, (list, tuple)) or not states:
+        return merged
+    first = states[0] if isinstance(states[0], Mapping) else {}
+    payload_view = dict(payload or {})
+    payload_view["enhancement_status"] = "done"
+    merged_ui = dict(ui)
+    merged_ui["h3_extender_state"] = [
+        _enhancement_ui_state(dict(first), payload_view),
+        *list(states)[1:],
+    ]
+    merged["ui"] = merged_ui
+    return merged
+
+
+def _enhancement_render_decision(*, mode, clips, proposal, applied, message):
+    """One ``render`` decision carrying the execution-copy prompt map."""
+    return {
+        "kind": "render",
+        "payload": _enhancement_payload(
+            mode=mode,
+            status="done",
+            clips=clips,
+            proposal=proposal,
+            message=message,
+        ),
+        "proposal": proposal,
+        "applied_prompts": dict(applied or {}),
+    }
+
+
+def _resolve_enhancement_execution(
+    *,
+    mode,
+    approval,
+    brief,
+    system_prompt,
+    model,
+    refresh_revision,
+    clips,
+    facts,
+    scene,
+    cache_root,
+    owner,
+    accounting_check,
+    transport=None,
+    env=None,
+):
+    """The proposal lifecycle as one decision (record I/O plus at most one provider call).
+
+    Returns ``{"kind": "off"}``, ``{"kind": "prepare"|"stale"|"error", "payload": ...}`` or
+    ``{"kind": "render", "payload": ..., "proposal": ..., "applied_prompts": {...}}``.  A
+    record is written only when this execution produced a proposal (``full``/``supplement``);
+    a ``reuse`` pass renders the cached entries and leaves the record byte-identical.
+    """
+    resolved_mode = _enhancement_mode(mode)
+    if resolved_mode == pe.MODE_OFF:
+        return {"kind": "off"}
+
+    components = pe.component_digests(
+        brief=brief,
+        system_prompt=system_prompt,
+        model=model,
+        clips=facts,
+        refresh_revision=refresh_revision,
+    )
+    base = pe.base_fingerprint(
+        brief=brief,
+        system_prompt=system_prompt,
+        model=model,
+        refresh_revision=refresh_revision,
+        clips=facts,
+    )
+    eligible = pe.eligible_clip_ids(clips)
+    record = pe.read_proposal(cache_root, owner)
+    verdict = pe.resolve_proposal(record, base_fingerprint=base, eligible=eligible)
+    review_first = resolved_mode == pe.MODE_REVIEW_FIRST
+    approval_text = str(approval if approval is not None else "").strip()
+
+    if review_first and approval_text:
+        # An approval is resolved with no network access: it either matches the current
+        # identity and renders exactly the reviewed entries, or it is stale.
+        if verdict["action"] == "reuse" and pe.approval_matches(record, approval_text):
+            return _enhancement_render_decision(
+                mode=resolved_mode,
+                clips=clips,
+                proposal=record,
+                applied=pe.applied_prompts(record, covered_ids=pe.covered_clip_ids(record)),
+                message=f"Prompt enhancement applied: {len(record.entries or ())} reviewed prompt(s).",
+            )
+        previous = pe.record_comparison_inputs(record)
+        if previous is None:
+            categories = (pe.CHANGE_UNKNOWN,)
+        else:
+            categories = pe.approval_change_categories(
+                previous,
+                {
+                    "components": components,
+                    "covered": pe.covered_clip_ids(record),
+                    "eligible": eligible,
+                },
+            )
+        message = (
+            "Approval is out of date: "
+            + ", ".join(categories)
+            + ". Queue to prepare an updated proposal."
+        )
+        return {
+            "kind": "stale",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="stale",
+                clips=clips,
+                change_categories=categories,
+                message=message,
+            ),
+        }
+
+    def request_entries(requested_ids):
+        entries = pe.request_proposal(scene, requested_ids, transport=transport, env=env)
+        return pe.validate_entries(
+            entries,
+            scene=scene,
+            requested_ids=requested_ids,
+            accounting_check=accounting_check,
+        )
+
+    def provider_failure(exc):
+        return {
+            "kind": "error",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="error",
+                clips=clips,
+                message=exc.message,
+            ),
+        }
+
+    if verdict["action"] == "reuse":
+        proposal = record
+    elif verdict["action"] == "supplement":
+        try:
+            entries = request_entries(verdict["requested_ids"])
+        except (pe.ProviderError, pe.ValidationError) as exc:
+            return provider_failure(exc)
+        proposal = pe.merge_coverage(record, entries)
+        pe.write_proposal(cache_root, owner, proposal)
+    else:
+        if pe.request_required(verdict):
+            try:
+                entries = request_entries(verdict["requested_ids"])
+            except (pe.ProviderError, pe.ValidationError) as exc:
+                return provider_failure(exc)
+            proposal = pe.build_proposal(
+                base_fingerprint=base, entries=entries, components=components
+            )
+        else:
+            # The empty eligible set: no paid call, but the identity is still bound so a
+            # later approval of it is resolvable and a later un-validate is one supplement.
+            proposal = pe.build_proposal(
+                base_fingerprint=base, entries=(), components=components
+            )
+        pe.write_proposal(cache_root, owner, proposal)
+
+    applied = pe.applied_prompts(proposal, covered_ids=pe.covered_clip_ids(proposal))
+    if review_first:
+        return {
+            "kind": "prepare",
+            "payload": _enhancement_payload(
+                mode=resolved_mode,
+                status="ready",
+                clips=clips,
+                proposal=proposal,
+                message=(
+                    f"Prompt enhancement ready: {len(applied)} prompt(s). "
+                    "Review and approve to generate."
+                ),
+            ),
+        }
+    return _enhancement_render_decision(
+        mode=resolved_mode,
+        clips=clips,
+        proposal=proposal,
+        applied=applied,
+        message=f"Prompt enhancement applied: {len(applied)} prompt(s).",
+    )
+
+
+def _extend_enhanced(
+    *,
+    extender_instance,
+    mode,
+    owner,
+    clips,
+    generation_mode,
+    motion_context,
+    run_mode,
+    prompt_pack_connected,
+    refs_json,
+    ref_pack,
+    kwargs,
+    brief,
+    system_prompt,
+    model,
+    refresh_revision,
+    approval,
+    cache_root,
+    manifest,
+    render_inputs,
+    renderer,
+    blocker,
+    image_loader,
+    transport=None,
+    env=None,
+):
+    """The whole enabled branch: gate, scene resolution, preflight, lifecycle, render handoff.
+
+    Called exactly once from ``extend()``.  Its first statement is the unsupported-
+    combination gate, so no credential read, proposal-record read, request build, prompt-pack
+    synchronization or sampling can precede it.
+    """
+    scope_error = _enhancement_scope_error(
+        mode=mode,
+        generation_mode=generation_mode,
+        motion_context=motion_context,
+        run_mode=run_mode,
+        prompt_pack_connected=prompt_pack_connected,
+    )
+    if scope_error is not None:
+        raise pe.ConfigurationError("configuration", scope_error)
+
+    # A wired Prompt Pack was refused above, so nothing is imported, reported or
+    # synchronized here: this path returns before ``_sync_clips_from_prompt_pack``.
+    external_ref_pack = _normalize_external_ref_pack(ref_pack)
+    refs = _parse_refs_json(refs_json)
+    local_picture_slots = _local_picture_slot_reservations(clips)
+    refs, ref_pack_imported_slots, ref_pack_skipped_slots = _sync_refs_from_ref_pack(
+        refs,
+        external_ref_pack,
+        local_picture_slots,
+    )
+    if (ref_pack_imported_slots or ref_pack_skipped_slots) and external_ref_pack is not None:
+        _send_extender_ref_pack_import(
+            owner,
+            _refs_json(refs),
+            ref_pack_imported_slots,
+            int(external_ref_pack.get("count", 0) or 0),
+            external_ref_pack.get("source") or "External reference pack",
+            skipped_slots=ref_pack_skipped_slots,
+        )
+
+    legacy_ref_audio = kwargs.get("ref_audio")
+    ref_audios = [
+        kwargs.get(f"ref_audio_{index}")
+        for index in range(1, MAX_STANDALONE_AUDIO_REFS + 1)
+    ]
+    if all(audio is None for audio in ref_audios) and legacy_ref_audio is not None:
+        ref_audios[0] = legacy_ref_audio
+    ref_videos = [
+        kwargs.get(f"ref_video_{index}") for index in range(1, MAX_VIDEO_REFS + 1)
+    ]
+    ref_video_audios = [
+        kwargs.get(f"ref_video_audio_{index}") for index in range(1, MAX_VIDEO_REFS + 1)
+    ]
+
+    # The read-only card-derived standalone-audio plan: the renderer computes the same
+    # values on its next run, but nothing is persisted by a prepare or stale pass.
+    standalone_audio_plan, _audio_pins, _audio_plan_changed = _ref2va_readonly_audio_plan(
+        _build_standalone_audio_clip_plan(clips, ref_audios),
+        clips,
+        manifest,
+    )
+    assignments = [
+        _ref2va_slot_assignment(
+            refs=refs,
+            ref_videos=ref_videos,
+            ref_video_audios=ref_video_audios,
+            local_refs=(
+                clips[index].get("local_refs")
+                if isinstance(clips[index], Mapping)
+                else None
+            ),
+            standalone_audio_slots=standalone_audio_plan[index][1],
+            clip_index=index,
+        )
+        for index in range(len(clips or ()))
+    ]
+
+    _enhancement_preflight(
+        clips=clips,
+        assignments=assignments,
+        max_items=MAX_MIXED_REF_ITEMS,
+    )
+
+    facts = _enhancement_slot_facts(
+        clips=clips,
+        refs=refs,
+        ref_videos=ref_videos,
+        ref_video_audios=ref_video_audios,
+        local_picture_slots=local_picture_slots,
+        standalone_audio_plan=standalone_audio_plan,
+        assignments=assignments,
+    )
+    images = _enhancement_request_images(facts, loader=image_loader)
+    scene = _enhancement_scene_request(
+        brief=brief,
+        system_prompt=system_prompt,
+        model=model,
+        facts=facts,
+        images=images,
+    )
+
+    decision = _resolve_enhancement_execution(
+        mode=mode,
+        approval=approval,
+        brief=brief,
+        system_prompt=system_prompt,
+        model=model,
+        refresh_revision=refresh_revision,
+        clips=clips,
+        facts=facts,
+        scene=scene,
+        cache_root=cache_root,
+        owner=owner,
+        accounting_check=_enhancement_accounting_check(
+            assignments, MAX_MIXED_REF_ITEMS
+        ),
+        transport=transport,
+        env=env,
+    )
+    payload = decision.get("payload") or {}
+
+    if decision.get("kind") == "render":
+        render_result = renderer(
+            extender_instance,
+            owner=owner,
+            clips=clips,
+            active_prompt_pack_signature="",
+            prompt_pack_imported=False,
+            external_prompt_pack=None,
+            applied_prompts=decision["applied_prompts"],
+            enhancement_active=True,
+            resolved_refs=refs,
+            **render_inputs,
+        )
+        return _enhancement_render_result(render_result, payload)
+
+    segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
+    base_state = _enhancement_base_state(
+        clips=clips,
+        cached_count=len(segments) if isinstance(segments, (list, tuple)) else 0,
+        validated_count=sum(
+            1
+            for clip in (clips or ())
+            if isinstance(clip, Mapping) and bool(clip.get("validated", False))
+        ),
+        status=str(payload.get("status") or ""),
+    )
+    return _blocked_result(_enhancement_ui_state(base_state, payload), blocker=blocker)
+
+
 class MiniMaxH3Extender:
     @classmethod
     def INPUT_TYPES(cls):
@@ -5381,6 +6105,55 @@ class MiniMaxH3Extender:
                 {
                     "forceInput": True,
                     "tooltip": "Optional existing source video to continue as locked Clip 0. Use a native file-backed Load Video output; choose the working resize on the Clip 0 card.",
+                },
+            ),
+            # Prompt enhancement appends its own inputs after every pre-existing optional
+            # socket, so no saved socket/widget index moves. These are widgets, not new
+            # reference sockets: the feature has no second reference editor.
+            "enhancement_mode": (
+                list(pe.MODES),
+                {
+                    "default": "off",
+                    "tooltip": "Prompt enhancement: off keeps the original path. automatic prepares and renders in one Queue; review_first prepares read-only prompts and waits for Approve and generate. Requires MODE: REF2VA with MOTION: OFF and run_mode=full_batch, and no wired Prompt Pack.",
+                },
+            ),
+            "scene_brief": (
+                "STRING",
+                {
+                    "default": "",
+                    "multiline": True,
+                    "tooltip": "One scene brief shared by every clip. Used only when prompt enhancement is enabled.",
+                },
+            ),
+            "enhancement_system_prompt": (
+                "STRING",
+                {
+                    "default": "",
+                    "multiline": True,
+                    "tooltip": "System prompt for prompt enhancement; normally wired from the Prompt Library. Sent online only when a proposal request is actually needed.",
+                },
+            ),
+            "enhancement_model": (
+                "STRING",
+                {
+                    "default": "",
+                    "tooltip": "Model string for prompt enhancement (the LLMModelPicker model output). The destination is fixed server-side; no base URL is accepted here.",
+                },
+            ),
+            "enhancement_refresh": (
+                "INT",
+                {
+                    "default": 0,
+                    "min": 0,
+                    "step": 1,
+                    "tooltip": "Explicit user revision: incrementing it requests a fresh full proposal.",
+                },
+            ),
+            "enhancement_approval": (
+                "STRING",
+                {
+                    "default": "",
+                    "tooltip": "Opaque one-shot proposal identity written by Approve and generate for exactly one submission. Never persisted into the saved graph, never trusted.",
                 },
             ),
         }
@@ -6107,6 +6880,12 @@ class MiniMaxH3Extender:
         ref_pack=None,
         unique_id=None,
         prompt=None,
+        enhancement_mode="off",
+        scene_brief="",
+        enhancement_system_prompt="",
+        enhancement_model="",
+        enhancement_refresh=0,
+        enhancement_approval="",
         **kwargs,
     ):
         generation_mode = _normalize_generation_mode(generation_mode)
@@ -6132,6 +6911,70 @@ class MiniMaxH3Extender:
         stored_prompt_pack_signature = _prompt_pack_signature_from_state(clips_json)
         clips = _parse_clips_json(clips_json, generation_mode, motion_context)
         external_prompt_pack = _normalize_external_prompt_pack(prompt_pack)
+        owner = str(unique_id if unique_id is not None else "h3_extender")
+        requested_export_profile = _final_decode_profile_from_prompt(prompt, owner)
+
+        # Prompt enhancement is one guarded call site, placed before the prompt-pack sync
+        # and before both Off dispatches: an unsupported combination, a missing key or an
+        # invalid scene therefore fails before any credential read, request build or
+        # sampling, and an enabled Queue can never reach the Off render path.
+        mode = _enhancement_mode(enhancement_mode)
+        if mode != pe.MODE_OFF:
+            return _extend_enhanced(
+                extender_instance=self,
+                mode=mode,
+                owner=owner,
+                clips=clips,
+                generation_mode=generation_mode,
+                motion_context=motion_context,
+                run_mode=run_mode,
+                prompt_pack_connected=external_prompt_pack is not None,
+                refs_json=refs_json,
+                ref_pack=ref_pack,
+                kwargs=kwargs,
+                brief=scene_brief,
+                system_prompt=enhancement_system_prompt,
+                model=enhancement_model,
+                refresh_revision=enhancement_refresh,
+                approval=enhancement_approval,
+                cache_root=_ensure_cache_root(),
+                manifest=(_ref2va_cache_state(owner) or {}).get("manifest") or {},
+                render_inputs={
+                    "model": model,
+                    "clip": clip,
+                    "vae": vae,
+                    "audio_vae": kwargs.get("audio_vae"),
+                    "run_mode": run_mode,
+                    "width": width,
+                    "height": height,
+                    "ref_image_size": ref_image_size,
+                    "steps": steps,
+                    "sampler_name": sampler_name,
+                    "scheduler": scheduler,
+                    "denoise": denoise,
+                    "resolution_mode": resolution_mode,
+                    "megapixels": megapixels,
+                    "refs_json": refs_json,
+                    "ref_pack": ref_pack,
+                    "export_profile": requested_export_profile,
+                    "kwargs": kwargs,
+                    "context_length": context_length,
+                    "audio_context_length": audio_context_length,
+                    "continue_existing_video": continue_existing_video,
+                    "continue_video_resize": continue_video_resize,
+                    "sigmas": external_sigmas,
+                    "refine_enabled": refine_enabled,
+                    "refine_scale": refine_scale,
+                    "refine_steps": refine_steps,
+                    "refine_denoise": refine_denoise,
+                },
+                renderer=_run_ref2va_independent,
+                blocker=_require_execution_blocker(),
+                image_loader=_enhancement_load_ref_bytes,
+                transport=None,
+                env=None,
+            )
+
         clips, active_prompt_pack_signature, prompt_pack_imported, _prompt_pack_count_changed = (
             _sync_clips_from_prompt_pack(
                 clips,
@@ -6139,11 +6982,8 @@ class MiniMaxH3Extender:
                 stored_prompt_pack_signature,
             )
         )
-        owner = str(unique_id if unique_id is not None else "h3_extender")
         if external_prompt_pack is None:
             active_prompt_pack_signature = ""
-
-        requested_export_profile = _final_decode_profile_from_prompt(prompt, owner)
 
         if generation_mode == "fl2va":
             return self._extend_fl2va(
