@@ -327,3 +327,119 @@ Route-checked: prepare/stale/error → blocked; renderer payload keeps its own s
 | R2-D2 | Automatic interrupt during generation reports "Interrupted before the prompts were ready" | Minor | non-blocking (`operative_surface: no`) | In Automatic the prompts were applied and the render interrupted, so the notice misstates where the pass stopped | open | 0 |
 
 Critical-path check: yes — the shortest route to a truthful Review-first phase is one local payload correction (send the cache-derived computed set, or omit the four cache fields so the frontend preserves them), one flow test, one plan-text Class P edit and two small wording fixes; deferring F2 would ship a prepare pass that hides computed checkpoints and their discard control. A third round on this phase artifact is about to be reached, so `review-loop.md` requires the Trajectory-Check to run and its verdict to reach the user before Round 3 is dispatched.
+
+## Round 3 — APPROVED-WITH-MINOR — a34f84ea00434355b35d987eb22f78021572c209
+
+Reviewer: DSH inline second reviewer `h3-code-reviewer` — the same stable reviewer address as Round 2, resumed by orchestrator session `lead`.
+Independence: The same fresh reviewer session as Round 2, unchanged: separate from the orchestrator and from every worker/amender, separate from Round 1's advisor (`advisor-277256d2`), and separate from the sessions that wrote these repairs. I wrote none of the delivered code, tests, spec, plan or review text and made none of the decisions under review; I inherit no verdict, only the finding record.
+Model/route: DeepSeek Harness (DSH) inline subagent route; model `deepseek-v4.1-flash`; no substitution.
+
+### Reviewer verdict
+
+**Scope.** Feature diff `b1ddb52..a34f84e` at HEAD `a34f84ea00434355b35d987eb22f78021572c209`; repair diff `7cbcd97..a34f84e` (12 files, +446/−62: `extender.py`, `prompt_enhancement.py`, `web/extender.js`, `README.md`, three test files, the three plan steps, the new `reports/deviations-log.md`, and the committed Round-2 review). Spec `CA-01-specs.md` re-hashed from the worktree: `sha256:90eb0aeef9fd688f4c26a63d38edc21251f6f5dc14bd0b89bafdde2c27b9e864`, match. Plan conformance is judged against the plan set **as now written** at this commit, as instructed for the Class-P edit; the historical plan-set approval remains the record of the approved bytes and is not treated as evidence about the edited ones. Gate receipts accepted as supplied (see `explicit_non_claims`).
+
+**Verdict: APPROVED-WITH-MINOR**, bound to `a34f84e`. Every prior blocking finding is closed and verified in the delivered code, not from the claim: F2 (the round's crux) now mirrors the renderer's cache fields and is proven end-to-end against the real frontend, and R2-P1's Class-P plan edit is a faithful record of the delivered contracts. Three non-blocking findings remain (R3-N1 precision/test-oracle, R3-N2 deviations-log completeness, R3-N3 one narrow interrupt-wording edge). None of them changes user-visible behaviour, so they go to the deferred cleanup register and are not fixed standalone.
+
+**Acceptance rationale (APPROVED-WITH-MINOR transition):** the implementation meets every blocking obligation at this commit — AC2's per-slot reference mapping is now guarded at the composition level, the blocked payload reports the same cache picture the renderer would, hostile records cannot raise into the node, and the plan text describes what was delivered. The remaining findings are bookkeeping and two precision nits.
+
+**F2 closure — verified, not accepted on the claim.**
+
+- **Derivation now mirrors the renderer.** `extender.py:5441-5479`: `cached_clip_ids` = every segment's clip id (`:5469`), `validated_clip_ids` = validated segments (`:5470-5471`), `computed_clip_ids` = sorted ids of computed-and-not-validated segments (`:5472-5473`, `:5478`), `computed_indices` = `[]` (`:5477`). This matches the renderer payload (`ref2va_independent.py:1896-1906`) and its `cached_ids`/`computed_ids` derivations (`ref2va_independent.py:243-259`). The inverted docstring is gone; `:5444-5455` now states the real split and why an empty `computed_clip_ids` would erase the badge.
+- **Mutation proof.** Reverting `computed_clip_ids` to `[]` in a scratch copy turns both `tests/test_prompt_enhancement_flow.py:889` and the new mirror test `:934` red for the intended reason (`assert [] == ['clip1','clip3']`).
+- **End-to-end closure (the gap Round 2 identified).** In a scratch copy I generated the *actual* blocked `h3_extender_state[0]` from the real `_extend_enhanced` seam for two computed clips (`cached_clip_ids: ["clip_1","clip_2"]`, `computed_clip_ids: ["clip_1","clip_2"]`, `computed_indices: []`, counts 2/0) and applied exactly those server values to the real frontend on a node that has never rendered: the cached and computed sets populate, `● COMPUTED` renders, the per-clip ↻ discard control is present, the Validated toggle is accepted, and no "cache does not exist yet" appears. Round 2 proved the old payload cleared the badge; this proves the repaired payload preserves it.
+- **Test realism fixed.** The JS fixture now models cache state (`tests/prompt-enhancement.test.mjs:350-357`), `readyPayload()` carries the six cache fields the server sends (`:362`), and the rewritten test (`:633`) asserts badge, ↻ control and accepted Validated toggle after a renderer pass and from a fresh node. Disabling the frontend's `computed_clip_ids` application turns that test red — it now discriminates the delivered contract rather than a payload the server never sends.
+
+**R2-N1 closure.** `approval_matches` gates both sides on `_is_digest` (`prompt_enhancement.py:448-461`) and `_proposal_from_payload` rejects a non-digest identity before any comparison (`:667-669`); `_is_digest` is exactly 64 lowercase hex characters (`:227-232`), which every legitimately written identity satisfies. Hostile rows were added (non-ASCII identity in the hostile-input parametrization, non-ASCII approval in the approval test). Removing the read guard makes the hostile case fail with the original `TypeError`, so the new test fails for the intended reason and the reader's "never raises into the node" contract holds again.
+
+**R2-T1 closure.** `tests/test_prompt_enhancement_flow.py:966` drives the real `_extend_enhanced` with the two-clip counterexample (shared Picture 1, different local Picture 3), asserts the recorded transport body's per-clip `picture_images` mapping and the image labels, and asserts no asset identity, filename or path is on the wire. Deleting `picture_assets` from `extender.py:5374` turns it red at `mapping["clip1"][3] != mapping["clip2"][3]` (`'unattached' != 'unattached'`) — the production wiring is now guarded at the composition level.
+
+**R2-P1 closure — the Class-P plan edit is a faithful record, not a mechanism or obligation change.**
+
+- Step 01:46 records `RequestClip.picture_assets` index-aligned with `picture_slots`; step 03:58-70 records the picture-slot → attached-image mapping in the manifest and the opaque ordinal label parts, with their bytes counted toward `MAX_REQUEST_BYTES`; step 05:71-77 records `_enhancement_cache_fields` and the `manifest=` argument, `:92`/`:113` record `scene_factory` (including the supplement call form), and `:257-260` record the lazy zero-argument builder. Each statement matches the delivered code (`extender.py:5353-5480`, `5386-5405`, `5628`, `5707-5715`; `prompt_enhancement.py:1220-1231`).
+- The edit adds no mechanism beyond what the spec's AC2 and Integration Points already required and what `7cbcd97` implemented; it changes no approved obligation and relaxes no verification (test scope, lifecycle declarations and gates are untouched in the diff). The deviations log records the plan edit as `P-1` alongside the related repair rows (`R-1` for `picture_assets`, `R-3` for the cache-field correction).
+- Precision nit (not a finding): step-05:77 lists `manifest=None` last while the delivered signature places it second; the parameters are keyword-only, so this is semantically identical.
+
+**R2-D1/D2 closure.** `README.md:64-79` now lists the per-picture-slot label mapping and each image's preceding label, states that images travel only under opaque ordinals with no filename/path/asset identity, and states exactly when the key is read — including that a Review-first Queue which must prepare a new proposal does send that request and read the key. `README.md:96-98` matches the delivered notice vocabulary. The Automatic interrupt now reports "Interrupted before the render finished … Queue to try again" (`web/extender.js:8627`, `:8663`, `:8677`), asserted for Automatic and for a genuinely pre-proposal interrupt; reverting the branch turns the test red.
+
+**Regression checks (none found).** Only the blocked payload's computed set and the interrupt wording changed; `onExecuted`, the approval one-shot path, the queue boundary, one-call/coverage semantics, Off preservation, validation strictness and privacy ordering are untouched and still green. Local scratch-copy confirmation: 256 Python fast-default tests pass and 44 JavaScript tests pass, matching the supplied receipts (non-brokered; not offered as gate evidence).
+
+**F5/F9.** Both remain acceptable to defer: F5 is plan-conformant and needs plan authority; F9 is test economy with no behavioural effect. No new evidence changes either judgement.
+
+### Findings (all non-blocking)
+
+**R3-N1 — non-blocking (precision / test-oracle) — the cached and validated id lists do not match the renderer's sorted lists in order.**
+
+- **Location:** `extender.py:5475-5476` emits `cached_clip_ids`/`validated_clip_ids` in manifest order, while `ref2va_independent.py:1903-1904` emits them sorted. Probe with manifest order `["zclip","aclip","mclip"]`: blocked `cached_clip_ids` = `["zclip","aclip","mclip"]`, renderer = `["aclip","mclip","zclip"]`; `computed_clip_ids` matches exactly.
+- **Scenario:** no consumer depends on these two lists' order on this path (the frontend builds `Set`s, and the order-sensitive `causal_lineage` branch is skipped because a blocked payload sets `motion_context` false), so there is no user-visible effect. But `extender.py:5447` says the semantics mirror the renderer "exactly", and the equality assertion at `tests/test_prompt_enhancement_flow.py:957` passes only because its fixture manifest happens to be sorted — an unsorted manifest could diverge in order while the test stays green.
+- **Required outcome (deferred-cleanup acceptable):** sort both lists in `_enhancement_cache_fields` to match the renderer literally, or compare as sets in the mirror test and say "same membership" in the docstring. This does not reopen F2's material outcome.
+
+**R3-N2 — non-blocking (bookkeeping) — the deviations log omits the R2-N1 and R2-T1 repairs.**
+
+- **Location:** `reports/deviations-log.md` carries R-1…R-7, P-1, N-1…N-4, but no row for the digest-shape hardening (R2-N1) or the composition-level F1 test (R2-T1), although the log's own header requires one row per class-R/P/S/N item and it does record non-blocking repairs (R-4/R-5/R-6).
+- **Scenario:** the completion report will under-report two repairs, and the append-only record of why the digest guard exists is missing.
+- **Required outcome:** append the two rows before the completion report.
+
+**R3-N3 — non-blocking (UI wording) — a Review-first *preparing* interrupt with an older proposal claims the render was interrupted.**
+
+- **Location:** `web/extender.js:8671-8678`: `keepProposal` takes precedence over `rendering`, so a `preparing` interrupt that still holds an older proposal in runtime returns to `ready` with "Interrupted before the render finished. The prepared prompts are still available.".
+- **Scenario (probe-verified):** ready proposal → edit the brief (status `changed`) → Queue (status `preparing`) → interrupt: the notice reads "Interrupted before the render finished…" although no render had started and the restored prompts are the older ones. The server revalidates an approval as stale, so no wrong render results. R2-D2's stated Automatic case is closed; this is the remaining narrow edge.
+- **Required outcome (deferred-cleanup acceptable):** require `rendering` for that wording, or use a neutral "Interrupted before the new prompts were ready; the previously prepared prompts are still available", and assert it.
+
+### Test adequacy
+
+- **Discriminating mutations (scratch copy only, restored; the worktree stayed clean at `a34f84e`):** F2 revert → two flow tests red; `picture_assets` removal → the new flow test red at the slot-3 label; digest-guard removal → the hostile non-ASCII case red with `TypeError`; frontend `computed_clip_ids` application disabled → the JS F2 test red; interrupt-message revert → the interrupt test red.
+- **Cross-language closure:** the real blocked state from `_extend_enhanced` applied to the real frontend reproduces the badge, the ↻ control and an accepted Validated toggle — the exact gap Round 2 found in the fixture.
+- **Test economy: PASS.** The new tests assert behaviour and the delivered contract, the mirror test uses `ref2va_independent`'s own derivations as the oracle, and the duplicated label-parsing helper across the unit and flow modules is seam-local and acceptable. R3-N1 is an oracle-precision nit, not a missing scenario.
+
+### Risk summary
+
+Low. The two Round-2 risks — wrong-image prompts and erased computed-checkpoint state — are closed and now guarded at both sides plus a composition-level test. Remaining items are bookkeeping (R3-N2) and two wording/precision nits (R3-N1, R3-N3) with no user-visible behaviour change. No privacy, credential, Off-path, validation or approval-one-shot regression was found.
+
+### certification_scope
+
+At `a34f84e`, this review certifies only these items. Source/reachability-verified at the reviewed head:
+
+- `extender.py:5441-5479` — the blocked payload's cache-field derivation (the F2 repair), including the computed-and-not-validated exclusion and `computed_indices: []`.
+- `extender.py:5353-5480`, `5386-5405`, `5628`, `5707-5715`, `5912` — the F1 picture-identity wiring, the blocked payload's cache fields, the lazy scene factory, the `scene_factory` parameter and its one-call request path.
+- `prompt_enhancement.py:227-232`, `448-461`, `667-669` — the digest-shape guards and their placement (`_is_digest`, `approval_matches`, `_proposal_from_payload`).
+- `ref2va_independent.py:243-259`, `1896-1906` — the renderer's `cached_ids`/`computed_ids` and the payload field semantics the blocked payload mirrors.
+- `web/extender.js:147-154`, `2292-2300`, `6789-6808`, `8941-8970` — the random-access consumers of the cache sets; `:8627`, `:8663`, `:8677` — the interrupt-notice branch.
+- `tests/test_prompt_enhancement_flow.py:889`, `:934`, `:966`; `tests/test_prompt_enhancement.py:622-626`, `:1039`, `:1064-1068`; `tests/prompt-enhancement.test.mjs:350-357`, `:633` — the repaired and new oracles.
+- Plan set at this commit: `CA-step-01:46`; `CA-step-03:58-70`; `CA-step-05:71-77`, `:92`, `:113`, `:257-260`; `reports/deviations-log.md` — judged as a record of the delivered contracts (the Class-P route needs no plan re-review and re-binds no approval).
+- `README.md:64-79`, `:96-98` — the corrected consent/configuration and interrupt statements.
+
+Route-checked: prepare → blocked payload with the renderer's cache fields; stale → the same fields; renderer payload keeps its own sets; zero-call passes read no image bytes; digest-shaped identity/approval comparisons only; Off returns before the enabled branch.
+
+### explicit_non_claims
+
+- No provider, ComfyUI host, browser or GPU run. Brokered gate evidence was not rerun: the three receipts (`5c915a02978042dbb46b03db1d62cda9`, `51c9a3e9b43c48a6bb111b5e0cbb5c6b`, `73cb842ffdf94153b06755d096508750`) are accepted as supplied, including the governed empty VerySlow lane; I locally confirmed 256 Python and 44 JavaScript tests in a scratch copy but offer that only as consistency, not as gate evidence.
+- My executions were read-only static analysis, local scratch-copy probes/suites and five production mutations confined to that scratch copy (removed afterwards). The worktree was clean at `a34f84e` throughout, and this review artifact is the only change I made.
+- Stage-7 lifecycle reconciliation, quarantine reporting and quarantine-expiry validation inputs were not supplied, so nothing is claimed about them.
+- The Round-3 Trajectory Check required by `review-loop.md` before dispatching this round is an orchestrator record outside the supplied review evidence; I neither verified nor judged it.
+- No claim about real ComfyUI websocket behaviour beyond the installed frontend 1.59.6 schema; no claim about duplicate-extension registration in a specific build; the worker deviation ledger (deviations 1-9) was not supplied.
+- No claim on plan-edit authority or approval re-binding: I judge only whether the edited plan text faithfully records the delivered contracts.
+- The deferred F5/F9 remain accepted; no claim about prompt quality, GPU output or performance.
+
+### Finding Continuity
+
+| id | material_signature | severity | blocking label | failure scenario | status | verified fix-attempt count |
+|---|---|---|---|---|---|---|
+| F1 | Request lacked a clip/slot→attached-image association (AC2) | Blocking | blocking | Two clips with different local Picture 3 images previously got identical manifest lines and unlabelled images | closed (fixed at `7cbcd97`; now guarded at the composition level) | 0 |
+| F2 | Blocked prepare/stale/error payload cleared the frontend's per-clip computed set | Major | blocking | After a Review-first Prepare in Full Batch, computed checkpoints lost `● COMPUTED` and their ↻ discard control (probe-verified in Round 2) | closed (fixed at `a34f84e`; mutation and cross-language probe) | 1 |
+| F3 | Configuration/preflight `execution_error` or an interrupt never moved the enhancement status out of in-flight | Major | blocking | With the key unset or FL2VA in Review first, the region stayed on "Preparing prompts…" | closed (fixed at `7cbcd97`; mutation discriminates) | 0 |
+| F4 | README install advice enabled two packs with the same node class and frontend extension name | Major | blocking (`operative_surface: yes`) | Following the README, one pack's JavaScript could run against the other pack's Python | closed (fixed at `7cbcd97`) | 0 |
+| F5 | An unknown provenance identity writes no `enhanced` marker, so Off hard-reuses the enhanced output | Major | non-blocking | A non-numpy-convertible AUDIO waveform leaves the clip unmarked and Off reuses it without a re-render note | open (accepted; deferred; plan-conformant) | 0 |
+| F6 | Reference images were loaded on every enabled pass before any request decision | Minor | non-blocking | A missing reference file failed a zero-call approval pass with a media error | closed (fixed at `7cbcd97`; mutation discriminates) | 0 |
+| F7 | Stored record identity was trusted without recomputation | Minor | non-blocking | A corrupted record with a matching identity rendered entries it never covered | closed (fixed at `7cbcd97`; hostile edge closed with R2-N1) | 0 |
+| F8 | UI and documentation precision (Approve in Automatic, prompt-edit `changed`, CHANGES/README/deviation-8 wording) | Minor | non-blocking (`operative_surface: no`) | — | closed for (a),(c),(d),(e); (b) accepted unchanged | 0 |
+| F9 | The `validate_entries` Validated branch is unreachable in production; its test is a weak oracle | Minor | non-blocking | — | open (accepted; deferred) | 0 |
+| R2-P1 | Delivered contracts diverged from the approved plan text with no Class P edit applied | Major | blocking (artifact remedy) | A worker applying step 01/03/05 as written would rebuild the pre-F1 contract; conformance could not be certified | closed (Class-P edit to steps 01/03/05 plus `reports/deviations-log.md` committed and verified faithful at `a34f84e`) | 0 |
+| R2-N1 | `read_proposal` raised `TypeError` on a non-ASCII stored identity; `approval_matches` shared the risk | Minor | non-blocking | A hand-edited or encoding-corrupted record made every enabled Queue fail with `TypeError` instead of reading as "no record" | closed (digest-shape guards; hostile cases; mutation discriminates) | 0 |
+| R2-T1 | No test covered the production slot→image wiring through `_extend_enhanced` | Minor | non-blocking | Dropping `picture_assets` left all prompt-enhancement tests green while the wire degraded to `Picture N=unattached` | closed (`tests/test_prompt_enhancement_flow.py:966`; mutation discriminates) | 0 |
+| R2-D1 | README said Prepare never reads the key and omitted the new per-slot image labels | Minor | non-blocking (`operative_surface: no`) | A reader was told the opposite of what a preparing Queue does when it needs a new proposal | closed (README:64-79 verified against the code) | 0 |
+| R2-D2 | Automatic interrupt during generation reported "Interrupted before the prompts were ready" | Minor | non-blocking (`operative_surface: no`) | The notice misstated where the Automatic pass stopped | closed for the stated Automatic case (`web/extender.js:8663-8677`, asserted); narrow Review-first edge carried as R3-N3 | 0 |
+| R3-N1 | Blocked `cached_clip_ids`/`validated_clip_ids` are manifest-ordered, not sorted like the renderer's; the mirror test's equality is fixture-order-specific | Minor | non-blocking | No user-visible effect (Set consumers; `causal_lineage` skipped), but the docstring's "mirror exactly" and the equality assertion hold only for sorted manifests | open (accepted; deferred-cleanup candidate) | 0 |
+| R3-N2 | The deviations log omits the R2-N1 and R2-T1 repair rows | Minor | non-blocking | The completion report would under-report two repairs and lose the digest-guard rationale | open (required before the completion report) | 0 |
+| R3-N3 | A Review-first `preparing` interrupt with an older proposal reports "before the render finished" | Minor | non-blocking (`operative_surface: no`) | The notice claims a render was interrupted when only preparation was, and the restored prompts are the older ones | open (accepted; deferred-cleanup candidate) | 0 |
+
+Critical-path check: yes — this commit is on the shortest path to the product outcome: correct per-clip references and truthful computed-checkpoint state are now verified end-to-end at the composition seam, and the plan text records what was built. The three minors are cleanup with no behaviour change; the cheapest way to close them is two lines in `_enhancement_cache_fields`, two rows in the deviations log and one wording branch, if the deferred register is ever swept.
