@@ -12,8 +12,12 @@ const source = readFileSync(
 ).replace(/^import .*;\r?\n/gm, "");
 
 const MODE = "extender.prompt-enhancement.mode";
-const APPROVE = "extender.prompt-enhancement.approve-generate";
-const PROMPTS = "extender.prompt-enhancement.prompts";
+// The real user-facing Approve control, not a hidden mirror: its `disabled` state is what
+// the lifecycle oracle observes.
+const APPROVE = "extender.prompt-enhancement.approve";
+// The proposal text lives on the per-card review blocks; this is the manifest id prefix the
+// card builder gives each of them (`extender.clip.<clipId>.enhanced-prompt`).
+const CARD_REVIEW_SUFFIX = ".enhanced-prompt";
 
 const IDENTITY = "sha256:5d41402abc4b2a76b9719d911017c592";
 const ENTRIES = [
@@ -136,17 +140,6 @@ function walk(element, visit) {
     visit(element);
     const children = Array.isArray(element.children) ? element.children : [];
     for (const child of children) walk(child, visit);
-}
-
-function textOf(element) {
-    let text = "";
-    walk(element, (current) => {
-        if (Array.isArray(current.children) && current.children.length === 0
-            && typeof current.textContent === "string") {
-            text += current.textContent;
-        }
-    });
-    return text;
 }
 
 // ---------------------------------------------------------------- fixture
@@ -348,8 +341,22 @@ async function fixture(options = {}) {
         noticeText() {
             return runtime().enhancementNotice ? runtime().enhancementNotice.textContent : "";
         },
+        // One card's own review block, by its manifest id: the surface the user reads.
+        reviewText(clipId) {
+            const block = byNav(`extender.clip.${clipId}${CARD_REVIEW_SUFFIX}`);
+            return block ? String(block.textContent ?? "") : null;
+        },
+        // Every card review block's text, in card order: the region's published proposal
+        // text on the real surface (no hidden mirror is consulted).
         previewText() {
-            return textOf(byNav(PROMPTS));
+            const texts = [];
+            walk(runtime().root, (element) => {
+                const id = String(element?.dataset?.aiNav || "");
+                if (id.startsWith("extender.clip.") && id.endsWith(CARD_REVIEW_SUFFIX)) {
+                    texts.push(String(element.textContent ?? ""));
+                }
+            });
+            return texts.join("\n");
         },
         run(code) {
             return vm.runInContext(code, context, { filename: "driver" });
@@ -363,7 +370,9 @@ async function fixture(options = {}) {
             );
         },
         idle() {
-            return vm.runInContext("enhancementInFlightIdle()", context, { filename: "driver" });
+            // Flush the module's own serialized reconciliation: a no-op scheduled through
+            // the production entry point resolves once every queued task has settled.
+            return vm.runInContext("scheduleEnhancementReconcile(() => undefined)", context, { filename: "driver" });
         },
         inFlightKeys() {
             const map = registry();
@@ -547,7 +556,18 @@ test("(a) a correlated executed frame publishes the proposal and releases exactl
     assert.equal(f.enhancement().identity, IDENTITY);
     assert.deepEqual(f.inFlightKeys(), []);
     assert.ok(f.previewText().includes(ENTRIES[0].prompt));
-    assert.notEqual(f.byNav(PROMPTS).style.display, "none");
+    // The published text reaches the user-facing surface: each card's own review block
+    // carries its exact proposal entry, so a regression in the card review text is caught.
+    assert.equal(f.reviewText("clip_1"), ENTRIES[0].prompt);
+    assert.equal(f.reviewText("clip_2"), ENTRIES[1].prompt);
+    // Approve is gated by the real control, and no hidden mirror stands in for either the
+    // proposal text or the Approve state.
+    assert.equal(f.byNav(APPROVE).tagName, "BUTTON");
+    assert.equal(f.byNav(APPROVE).disabled, false);
+    assert.equal(f.byNav("extender.prompt-enhancement.prompts"), null,
+        "the proposal text has no hidden mirror");
+    assert.equal(f.byNav("extender.prompt-enhancement.approve-generate"), null,
+        "the Approve state has no hidden mirror");
 
     // The same frame again releases nothing and submits nothing.
     f.executed("prompt-1");

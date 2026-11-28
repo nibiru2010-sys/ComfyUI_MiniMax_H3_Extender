@@ -1645,6 +1645,58 @@ def test_action_plan_regenerate_all_requests_every_eligible_id(tmp_path):
     assert pe.request_required(empty) is False
 
 
+def test_action_plan_empty_eligible_set_plans_no_write(tmp_path):
+    """An all-validated set plans no request, so the publish path has nothing to write.
+
+    The plan is the action's publication permission: with no eligible id there is no
+    request, and a ``full`` write would replace the reviewed record with an empty proposal.
+    """
+    scene = _scene()
+    _proposal_value, record = _write_proposal_and_read(tmp_path, scene)
+    stored_bytes = _record_path(tmp_path).read_bytes()
+
+    # Every Manual action over an empty eligible set: no ids, no write, same identity.
+    for action in (_regenerate_action(pe.SCOPE_ALL), _prepare_action()):
+        plan = pe.action_plan(
+            record, base_fingerprint=_base(scene), eligible=(), action=action
+        )
+        assert plan == {
+            "requested_ids": (),
+            "write": "none",
+            "replace_clip_id": None,
+            "expected_identity": record.identity,
+        }
+        assert pe.request_required(plan) is False
+
+    # A moved base would otherwise be the "full" verdict: still no write over nothing.
+    edited = copy.deepcopy(scene)
+    edited["brief"] = "an edited synthetic brief"
+    for action in (_regenerate_action(pe.SCOPE_ALL), _prepare_action()):
+        stale_plan = pe.action_plan(
+            record,
+            base_fingerprint=_base(edited),
+            eligible=(),
+            action=action,
+        )
+        assert stale_plan["requested_ids"] == ()
+        assert stale_plan["write"] == "none"
+        assert pe.request_required(stale_plan) is False
+
+    # No record at all: the same no-write plan, bound to no identity.
+    first = pe.action_plan(
+        None,
+        base_fingerprint=_base(scene),
+        eligible=(),
+        action=_regenerate_action(pe.SCOPE_ALL),
+    )
+    assert first["requested_ids"] == ()
+    assert first["write"] == "none"
+    assert first["expected_identity"] is None
+
+    # Nothing reached the store, so the record is exactly what it was.
+    assert _record_path(tmp_path).read_bytes() == stored_bytes
+
+
 def test_action_plan_regenerate_one_clip_replaces_exactly_that_entry(tmp_path):
     scene = _scene()
     _proposal_value, record = _write_proposal_and_read(tmp_path, scene)

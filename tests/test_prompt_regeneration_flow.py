@@ -1114,7 +1114,8 @@ def test_an_ordinary_submission_carries_an_empty_request_identity(tmp_path):
 
 # --------------------------------------------------------------------------------------
 # scenario 4: regenerate all requests every eligible clip and rotates the identity
-# --------------------------------------------------------------------------------------def test_regenerate_all_requests_every_eligible_clip(tmp_path):
+# --------------------------------------------------------------------------------------
+def test_regenerate_all_requests_every_eligible_clip(tmp_path):
     scene = Scene(
         tmp_path,
         [make_clip("clip1"), make_clip("clip2"), make_clip("clip3", validated=True)],
@@ -1141,6 +1142,54 @@ def test_an_ordinary_submission_carries_an_empty_request_identity(tmp_path):
     assert state["enhancement_identity"] != old_identity
     assert state["enhancement_request_id"] == "nonce-all"
     assert scene.renderer.calls == []
+
+
+# --------------------------------------------------------------------------------------
+# scenario 4b: regenerate all over an all-validated set keeps the reviewed proposal
+# --------------------------------------------------------------------------------------
+def test_regenerate_all_over_an_all_validated_set_keeps_the_record(tmp_path):
+    scene = Scene(tmp_path, [make_clip("clip1"), make_clip("clip2")], refs=("alpha",))
+    first = prepare_record(scene, "nonce-first")
+    identity = scene.state(first)["enhancement_identity"]
+    before = scene.record_bytes()
+    revealed = list(scene.state(first)["enhancement_entries"])
+    assert [row["clip_id"] for row in revealed] == ["clip1", "clip2"]
+    assert len(scene.transport.calls) == 1
+
+    # Every clip is Validated, so the eligible set is empty: nothing to regenerate.
+    all_validated = [make_clip("clip1", validated=True), make_clip("clip2", validated=True)]
+    result = scene.call(
+        mode="review_first",
+        clips=all_validated,
+        approval=action_carrier("regenerate", pe.SCOPE_ALL, "nonce-all"),
+    )
+
+    # No request was made and nothing was published: the record is byte-identical.
+    assert len(scene.transport.calls) == 1
+    assert scene.record_bytes() == before
+    stored = scene.stored()
+    assert stored.identity == identity
+    assert [entry.clip_id for entry in stored.entries] == ["clip1", "clip2"]
+
+    # The payload is the bounded explanation, not an error and not an empty proposal.
+    state = scene.state(result)
+    assert state["enhancement_status"] == "ready"
+    assert state["enhancement_identity"] == identity
+    assert state["enhancement_entries"] == revealed
+    assert state["enhancement_request_id"] == "nonce-all"
+    assert "Validated" in state["enhancement_message"]
+    assert 0 < len(state["enhancement_message"]) <= 400
+    assert scene.renderer.calls == []
+
+    # The kept proposal still approves and renders its exact reviewed text.
+    approved = scene.call(mode="review_first", clips=all_validated, approval=identity)
+    assert len(scene.transport.calls) == 1
+    assert len(scene.renderer.calls) == 1
+    assert scene.renderer.calls[0][1]["applied_prompts"] == {
+        "clip1": revealed[0]["prompt"],
+        "clip2": revealed[1]["prompt"],
+    }
+    assert scene.state(approved)["enhancement_status"] == "done"
 
 
 # --------------------------------------------------------------------------------------

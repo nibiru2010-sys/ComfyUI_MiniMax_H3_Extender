@@ -7429,19 +7429,15 @@ function clearDeferredPromptOnlyActions(runtime) {
 }
 
 // Every reconciliation the module starts (queue sync, history read, deferred wake-up) is
-// serialized here, so two frames can never interleave two releases of one record.
+// serialized here, so two frames can never interleave two releases of one record. The UI
+// never awaits the chain; a caller that has to wait (or a DOM-less harness) schedules a
+// no-op through this same entry point and awaits the returned promise.
 let enhancementReconcileChain = Promise.resolve();
 
 function scheduleEnhancementReconcile(task) {
     enhancementReconcileChain = enhancementReconcileChain
         .then(() => task())
         .catch(() => undefined);
-    return enhancementReconcileChain;
-}
-
-// The UI never awaits this: it exists so the DOM-less harness can wait for the module's own
-// reconciliation instead of polling timers.
-function enhancementInFlightIdle() {
     return enhancementReconcileChain;
 }
 
@@ -8130,28 +8126,9 @@ function paintEnhancementRegion(node, runtime) {
         if (showNotice && runtime.enhancementPanel) runtime.enhancementPanel.open = true;
     }
 
-    // Step-05 region contract (P-2): the proposal text and the Approve control stay
-    // reachable through the region itself, so correlation, release-exactly-once and
-    // last-valid-proposal-kept remain observable. The text mirror is visually inert
-    // (zero height, transparent); the real review surface is on the cards.
-    if (runtime.enhancementContractPrompts) {
-        const box = runtime.enhancementContractPrompts;
-        if (typeof box.replaceChildren === "function") {
-            box.replaceChildren();
-            for (const entry of Array.isArray(enhancement.entries) ? enhancement.entries : []) {
-                const row = document.createElement("div");
-                // Untrusted payload text: always a text node, never markup, never capped.
-                row.textContent = String(entry?.prompt ?? "");
-                box.append(row);
-            }
-        }
-        box.style.display = "flex";
-    }
-    if (runtime.enhancementContractApprove) {
-        runtime.enhancementContractApprove.disabled = runtime.enhancementApproveButton
-            ? Boolean(runtime.enhancementApproveButton.disabled)
-            : true;
-    }
+    // The proposal text and the Approve state are observed on the real surfaces only: each
+    // card's own review block carries its entry text and label, and the Approve control
+    // carries its own enabled state.
     paintEnhancementCardNodes(runtime);
 }
 
@@ -9140,29 +9117,6 @@ function buildUi(node) {
     // politely too, so a rejected submission is never silent for a screen reader.
     setEnhancementAttribute(enhancementNotice, "aria-live", "polite");
 
-    // Step-05 region-contract mirrors (P-2). The user-facing review text lives on the
-    // cards; these two inert nodes keep the region's published contract (the proposal
-    // text and the Approve state) reachable for existing consumers. Neither is an
-    // interactive control and neither shows anything.
-    const enhancementContractPrompts = document.createElement("div");
-    enhancementContractPrompts.dataset.aiNav = "extender.prompt-enhancement.prompts";
-    enhancementContractPrompts.style.position = "absolute";
-    enhancementContractPrompts.style.left = "0";
-    enhancementContractPrompts.style.right = "0";
-    enhancementContractPrompts.style.bottom = "0";
-    enhancementContractPrompts.style.height = "0";
-    enhancementContractPrompts.style.overflow = "hidden";
-    enhancementContractPrompts.style.opacity = "0";
-    enhancementContractPrompts.style.pointerEvents = "none";
-    enhancementContractPrompts.style.display = "flex";
-    enhancementContractPrompts.style.flexDirection = "column";
-    setEnhancementAttribute(enhancementContractPrompts, "aria-hidden", "true");
-    const enhancementContractApprove = document.createElement("span");
-    enhancementContractApprove.dataset.aiNav = "extender.prompt-enhancement.approve-generate";
-    enhancementContractApprove.style.display = "none";
-    enhancementContractApprove.disabled = true;
-    setEnhancementAttribute(enhancementContractApprove, "aria-hidden", "true");
-
     enhancementBody.append(
         enhancementDisclosure,
         enhancementModeRow,
@@ -9172,8 +9126,6 @@ function buildUi(node) {
         enhancementGuidance,
         enhancementNotice,
         enhancementButtons,
-        enhancementContractPrompts,
-        enhancementContractApprove,
     );
     enhancementPanel.append(enhancementSummary, enhancementBody);
 
@@ -9364,8 +9316,6 @@ function buildUi(node) {
         enhancementStatusSpan,
         enhancementNotice,
         enhancementGuidance,
-        enhancementContractPrompts,
-        enhancementContractApprove,
         enhancementSystemPromptInput: enhancementSystemPrompt,
         enhancementSystemPromptLinked: false,
         enhancementModelIndicator,
@@ -9965,11 +9915,6 @@ app.registerExtension({
             const node = findExtenderNodeByExecutionId(detail?.node ?? detail?.display_node);
             const runtime = node?.__h3Extender || null;
             if (!runtime) return;
-            runtime.lastExecutedFrame = {
-                nodeId: String(node.id ?? ""),
-                promptId: String(detail?.prompt_id ?? ""),
-                output: detail?.output || {},
-            };
             const info = detail?.output?.h3_extender_state?.[0];
             if (info) applyEnhancementPayload(runtime, info, detail?.prompt_id);
         });

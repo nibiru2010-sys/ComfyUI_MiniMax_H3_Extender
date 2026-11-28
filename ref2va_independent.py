@@ -953,7 +953,7 @@ def clip_render_provenance(
     audio_identities,
     soundtrack_identities,
 ) -> str | None:
-    """Versioned digest of everything the sampler conditions on for one clip.
+    """Versioned digest of the conditioning identity this cache can compare for one clip.
 
     Covers the applied prompt, the effective frame count, the effective sampler
     seed, the picture/video content signatures, the surviving reference-video
@@ -961,6 +961,14 @@ def clip_render_provenance(
     and content identities. ``None`` means at least one participating identity
     (or the seed) is unavailable, so the caller must deny reuse rather than
     compare an unknown with a constant.
+
+    It is deliberately NOT a digest of everything the sampler reads: ``steps``,
+    ``sampler_name``, ``scheduler``, ``denoise``, ``context_length`` /
+    ``audio_context_length`` and ``ref_video_fps_1..3`` are absent from the
+    payload below, so an edit to those settings alone reuses an already computed
+    checkpoint.  Refine settings are guarded separately by their own refusal and
+    the geometry by the expected cache size.  Widening the payload is a new
+    provenance version, not a wording change.
     """
     try:
         pictures_by_slot = dict(picture_identities or {})

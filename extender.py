@@ -5808,7 +5808,9 @@ def _resolve_enhancement_execution(
             except (pe.ProviderError, pe.ValidationError) as exc:
                 return provider_failure(exc)
         if write == "none":
-            # A current complete proposal for a prepare: no request, no write.
+            # Nothing was requested, so nothing may be published: a current complete proposal
+            # for a prepare - or an all-validated timeline with nothing to regenerate - keeps
+            # the reviewed record exactly as it is.
             proposal = record
         else:
             if write == "full":
@@ -5837,6 +5839,24 @@ def _resolve_enhancement_execution(
             if proposal is not None
             else {}
         )
+        if write == "none" and not eligible:
+            # The bounded, non-fatal explanation for a no-work pass: the review text and the
+            # Approve state stay exactly as the kept proposal defines them.
+            action_label = "regenerate" if carrier_kind == "regenerate" else "prepare"
+            message = (
+                f"No clip is eligible (every clip is Validated), so there is nothing to "
+                f"{action_label}. "
+                + (
+                    "The current proposal is unchanged."
+                    if record is not None
+                    else "Un-validate a clip to request prompts."
+                )
+            )
+        else:
+            message = (
+                f"Prompt enhancement ready: {len(applied)} prompt(s). "
+                "Review and approve to generate."
+            )
         return {
             "kind": "prepare",
             "payload": _enhancement_payload(
@@ -5844,10 +5864,7 @@ def _resolve_enhancement_execution(
                 status="ready",
                 clips=clips,
                 proposal=proposal,
-                message=(
-                    f"Prompt enhancement ready: {len(applied)} prompt(s). "
-                    "Review and approve to generate."
-                ),
+                message=message,
                 request_id=request_identity,
             ),
         }

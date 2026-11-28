@@ -441,7 +441,9 @@ async function fixture(options = {}) {
             );
         },
         idle() {
-            return vm.runInContext("enhancementInFlightIdle()", context, { filename: "driver" });
+            // Flush the module's own serialized reconciliation: a no-op scheduled through
+            // the production entry point resolves once every queued task has settled.
+            return vm.runInContext("scheduleEnhancementReconcile(() => undefined)", context, { filename: "driver" });
         },
         setEnhancement(patch) {
             Object.assign(enhancement(), patch);
@@ -654,8 +656,9 @@ test("the region follows the manifest hierarchy and exposes no refresh counter",
     ));
 
     // Stable, unique ai-nav ids anywhere in the region; the superseded interactive ids
-    // are gone. The step-05 region contract (proposal text + Approve state) is kept as
-    // inert mirrors for existing consumers (P-2); neither is a user-facing control.
+    // are gone. The step-05 region contract (proposal text + Approve state) is carried by
+    // the real surfaces - each card's review block and the Approve control - so no inert
+    // mirror node exists.
     const ids = f.allNavIds();
     assert.equal(new Set(ids).size, ids.length, "every ai-nav id is unique");
     for (const dead of [
@@ -665,11 +668,19 @@ test("the region follows the manifest hierarchy and exposes no refresh counter",
     ]) {
         assert.equal(ids.includes(dead), false, `${dead} is retired`);
     }
-    assert.ok(ids.includes("extender.prompt-enhancement.prompts"), "the region keeps its proposal-text contract");
-    assert.ok(ids.includes("extender.prompt-enhancement.approve-generate"),
-        "the region keeps its Approve-state contract");
-    assert.equal(f.byNav("extender.prompt-enhancement.prompts").getAttribute("aria-hidden"), "true");
-    assert.equal(f.byNav("extender.prompt-enhancement.approve-generate").getAttribute("aria-hidden"), "true");
+    for (const retired of [
+        "extender.prompt-enhancement.prompts",
+        "extender.prompt-enhancement.approve-generate",
+    ]) {
+        assert.equal(ids.includes(retired), false, `${retired} is retired, not mirrored`);
+    }
+    assert.deepEqual(
+        ids.filter((id) => id.startsWith("extender.clip.") && id.endsWith(".enhanced-prompt")),
+        [clipEnhancedPrompt("clip_1"), clipEnhancedPrompt("clip_2")],
+        "each card owns the read-only proposal-text surface",
+    );
+    assert.equal(f.byNav(APPROVE).tagName, "BUTTON",
+        "the Approve state is carried by the real control");
 
     // No visible refresh counter exists and no control increments the constant widget.
     assert.equal(/\brefresh\b/i.test(textOf(panel)), false, "the panel text has no refresh counter");

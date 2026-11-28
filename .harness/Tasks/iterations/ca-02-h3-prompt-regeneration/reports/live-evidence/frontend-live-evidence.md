@@ -24,6 +24,8 @@
 | `installed comfyui-nibiru-pack/packs/llm_model_picker/__init__.py` | `35e2c59cc217426b4796227e50820e8a3e28b539e6630fb4cb6e9740c2ca005c` |
 | `installed comfy_extras/nodes_lora_stack.py` | `47e5b20bc1b6be11be02469feaa4269509b19358963f2f3aae28f29e3f22f98a` |
 
+**Declared dependency delta (R1-N1, code review Round 1):** the `web/extender.js` hash above was recorded at commit `254f15492214b445d7e2b68d099d2ae261c7e73f` and therefore predates commit `303dc2c1db60d0e52d052266b328f5c542534d4b` ("make the model indicator follow the resolved link"). At the reviewed commit `594ab368ffc07d499b4507dbcd9724d7d0c2b262` the same file is `e25d42daec32c6b9b91379237fa563d4a2df779f61f7f28b57d3ca890abaad71`, and the entire delta is confined to the linked-model indicator (`linkedInputOriginNode`, `linkedModelValue`, `enhancementModelIndicatorState`, and one repaint when a connection changes): no prompt-only, carrier, queue, approval or evidence-check path changed, so the B1-B8 observations below remain attributable to this record. Observation O1 (linked model indicator text) still reads **FAIL** because it was recorded before that commit; `CHANGES.md` "Known limitations" declares the same delta. No host re-run was performed for this declaration.
+
 ## Graphs
 
 | Example graph | sha256 | graph checks | observations |

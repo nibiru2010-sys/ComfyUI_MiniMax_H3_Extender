@@ -700,8 +700,19 @@ def _record_identity(record) -> str | None:
 
 
 def _plan(requested_ids, write: str, replace_clip_id, expected_identity) -> dict:
+    """One action plan; a plan that requests nothing can never publish anything.
+
+    ``write`` is the action's publication permission, derived here once: with no requested
+    id there is no provider result to publish, and a ``full`` write over an empty requested
+    set could only replace the reviewed record with an empty proposal.  The spec's
+    "No work for an empty eligible set" rule is therefore structural, not caller discipline.
+    """
+    requested = tuple(requested_ids or ())
+    if not requested:
+        write = "none"
+        replace_clip_id = None
     return {
-        "requested_ids": tuple(requested_ids or ()),
+        "requested_ids": requested,
         "write": write,
         "replace_clip_id": replace_clip_id,
         "expected_identity": expected_identity,
@@ -715,7 +726,9 @@ def action_plan(record, *, base_fingerprint, eligible, action) -> Mapping[str, A
     ``full``, exactly the :func:`resolve_proposal` verdict), while ``regenerate`` requests
     either the whole eligible set in one call or exactly one clip that the current record
     already covers.  ``request_required`` on the result stays the single zero-call rule, so
-    an empty requested set can never call the provider.
+    an empty requested set can never call the provider, and :func:`_plan` turns the same
+    empty set into ``write="none"``, so it can never publish an empty proposal over the
+    reviewed record either (an all-validated timeline has nothing to regenerate).
 
     A one-clip regeneration the current record cannot support is refused here with no ids
     requested, so nothing is ever requested for a proposal the user is not looking at; a
