@@ -1,0 +1,1969 @@
+{
+  "record": "CA-02 installed-host composition record",
+  "generated_utc": "2026-11-28T17:17:44Z",
+  "worktree_commit": "254f15492214b445d7e2b68d099d2ae261c7e73f",
+  "worktree_status_before_evidence": "clean outside the evidence files this step adds",
+  "worktree_status_raw_before_evidence": "?? .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/\n?? .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/live-evidence/",
+  "environment_form": "in-process (pinned host scheduler/API imported; no port, no server process)",
+  "scratch_root": "<agent-scratch> (disposed after the run)",
+  "host": {
+    "version": "0.46.3",
+    "files": {
+      "execution.py": "dbf6cd0aa5e86720a230311ebbd07a55ad89f34b655744c490a16c9922e911e7",
+      "server.py": "52618f91c663dc6524a028162212e0434fc9239618ddc0efbf7c605027081c8c",
+      "main.py": "c5f62e0f6a5a792b25dd5a812e326eed9289ce748a7de970dd47547a820a4fe0",
+      "folder_paths.py": "045a2ea987c0c7bcb0e47cbc46826ee34e82179562c85123f35ea3ff1c3e7ac4",
+      "comfyui_version.py": "da9a8a197cc82a301d87fc0298d27fba1c0c2dc11c8a2ba5c93eee89bc87d273",
+      "comfy/cli_args.py": "367877b3a1be836c0259b1a50a2b75dd2924dcaba398689e7c443194f10e7926",
+      "comfy_execution/caching.py": "f71d43f6196330e73674e13795a9d392a95750ad55be2c9d96cf54355794b862",
+      "comfy_execution/graph.py": "c69b985defb75cd736f217f9473a8da2427ce4eefe725f83059953abaa599b96",
+      "comfy_execution/graph_utils.py": "be44a89007f99e4c90308f1e5f9063fa44497eec08d7cd1bb528fc35d7c727ac",
+      "comfy_execution/progress.py": "ca0aaa4464e903212fd8379c080b5ddcfda0740401b384a289d54563e7cf5ded",
+      "nodes.py": "8e2963260314f6b4da4cf1ebe94c5cf00d0617d4844fa8f96cc2eeda224c0700"
+    }
+  },
+  "dependency_set": {
+    "pack_copy_is_byte_identical": true,
+    "pack_copy_mismatches": [],
+    "pack_copy_file_count": 139,
+    "pack_copy_manifest_sha256": "41b307ce620f98c2cabb25f5cec2381d58e4b022f6b01ba40eeafe8cef92643b",
+    "product_files": {
+      "__init__.py": "861be3fa4267b556d80054af9ca416ee2dcae4630ef59bcfa075cb6e40ee552f",
+      "h3_prompt_sink.py": "38521a11a1994daeb855b7d1f0761c40b69063e6b5ad339f1da10543b0703683",
+      "extender.py": "d2100fa735fd4be947b7186beb5a6d8672a9dc2529de6f1b1a9057418805f51e",
+      "prompt_enhancement.py": "f247fad73bf3413b432deab83c1e98b1dd76c523c2692ed6bca17132c7e4c40f",
+      "ref2va_independent.py": "ca4d0576241757b3807939adad750f8ac3b5c21fc690a74d7d4996277796853a",
+      "web/extender.js": "19cc4c72c55dbbcbb9a204ddbd0fd35b28f1040ec4635b3cdf10bc968d1a5455"
+    },
+    "records_reconfirmed_not_reinvented": [
+      "reports/host-probe.json (admission/laziness/UI/cache discipline)",
+      "reports/host-probe-cache-default.json",
+      "reports/host-probe-cache-classic.json",
+      "reports/input-classification.md (forbidden/positive groups)"
+    ]
+  },
+  "input_classification": {
+    "rows": [
+      {
+        "input": "enhancement_mode",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "scene_brief",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "enhancement_system_prompt",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "enhancement_model",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "enhancement_refresh",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "enhancement_approval",
+        "type": "widget",
+        "class": "prompt-dep"
+      },
+      {
+        "input": "run_mode",
+        "type": "widget",
+        "class": "both"
+      },
+      {
+        "input": "generation_mode",
+        "type": "widget",
+        "class": "both"
+      },
+      {
+        "input": "motion_context",
+        "type": "widget",
+        "class": "both"
+      },
+      {
+        "input": "clips_json",
+        "type": "widget",
+        "class": "both"
+      },
+      {
+        "input": "refs_json",
+        "type": "widget",
+        "class": "both"
+      },
+      {
+        "input": "ref_audio",
+        "type": "AUDIO",
+        "class": "both (presence only)"
+      },
+      {
+        "input": "ref_audio_1",
+        "type": "AUDIO",
+        "class": "both (presence only)"
+      },
+      {
+        "input": "ref_audio_2",
+        "type": "AUDIO",
+        "class": "both (presence only)"
+      },
+      {
+        "input": "ref_audio_3",
+        "type": "AUDIO",
+        "class": "both (presence only)"
+      },
+      {
+        "input": "ref_video_1",
+        "type": "IMAGE",
+        "class": "both (content)"
+      },
+      {
+        "input": "ref_video_2",
+        "type": "IMAGE",
+        "class": "both (content)"
+      },
+      {
+        "input": "ref_video_3",
+        "type": "IMAGE",
+        "class": "both (content)"
+      },
+      {
+        "input": "ref_pack",
+        "type": "REF_PACK",
+        "class": "both (content)"
+      },
+      {
+        "input": "prompt_pack",
+        "type": "PROMPT_PACK",
+        "class": "both (presence)"
+      },
+      {
+        "input": "model",
+        "type": "MODEL",
+        "class": "render-only"
+      },
+      {
+        "input": "fl2va_model",
+        "type": "MODEL",
+        "class": "render-only"
+      },
+      {
+        "input": "clip",
+        "type": "CLIP/VAE",
+        "class": "render-only"
+      },
+      {
+        "input": "vae",
+        "type": "CLIP/VAE",
+        "class": "render-only"
+      },
+      {
+        "input": "audio_vae",
+        "type": "CLIP/VAE",
+        "class": "render-only"
+      },
+      {
+        "input": "sigmas",
+        "type": "SIGMAS",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_fps_1",
+        "type": "FLOAT",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_fps_2",
+        "type": "FLOAT",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_fps_3",
+        "type": "FLOAT",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_audio_1",
+        "type": "AUDIO",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_audio_2",
+        "type": "AUDIO",
+        "class": "render-only"
+      },
+      {
+        "input": "ref_video_audio_3",
+        "type": "AUDIO",
+        "class": "render-only"
+      },
+      {
+        "input": "continue_existing_video",
+        "type": "VIDEO",
+        "class": "render-only"
+      }
+    ],
+    "forbidden": [
+      "model",
+      "fl2va_model",
+      "clip",
+      "vae",
+      "audio_vae",
+      "sigmas",
+      "ref_video_fps_1",
+      "ref_video_fps_2",
+      "ref_video_fps_3",
+      "ref_video_audio_1",
+      "ref_video_audio_2",
+      "ref_video_audio_3",
+      "continue_existing_video"
+    ],
+    "positive": [
+      "ref_video_1",
+      "ref_video_2",
+      "ref_video_3",
+      "ref_pack"
+    ],
+    "presence": [
+      "ref_audio",
+      "ref_audio_1",
+      "ref_audio_2",
+      "ref_audio_3"
+    ]
+  },
+  "legs": {
+    "baseline": {
+      "label": "A: normal queue baseline (no sink, empty carrier)",
+      "targets": null,
+      "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+      "validation": {
+        "valid": true,
+        "error": null,
+        "outputs": [
+          "15",
+          "16"
+        ],
+        "node_errors": {}
+      },
+      "transport_calls": [],
+      "success": true,
+      "cached_nodes": [],
+      "executed_nodes": [
+        "1",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "26",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "standins_executed": [
+        "PE_StandinAudioVae",
+        "PE_StandinCheckpoint",
+        "PE_StandinContinueVideo",
+        "PE_StandinFps1",
+        "PE_StandinFps2",
+        "PE_StandinFps3",
+        "PE_StandinLoraStack",
+        "PE_StandinRefAudio1",
+        "PE_StandinRefAudio2",
+        "PE_StandinRefAudio3",
+        "PE_StandinSigmas",
+        "PE_StandinTextEncoder",
+        "PE_StandinVae",
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3",
+        "PE_UnrelatedOutput"
+      ],
+      "standin_records": [
+        {
+          "class_type": "PE_UnrelatedOutput",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_SyntheticRefPack",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo3",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo2",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_SyntheticRefAudio",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinFps3",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinFps2",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinRefAudio3",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinRefAudio2",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinFps1",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinTextEncoder",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinContinueVideo",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinVae",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinAudioVae",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinSigmas",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinCheckpoint",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinLoraStack",
+          "tag": 1
+        },
+        {
+          "class_type": "PE_StandinRefAudio1",
+          "tag": 1
+        }
+      ],
+      "ui_nodes": [
+        "12"
+      ],
+      "enhancement_state": {
+        "mode": "review_first",
+        "status": "ready",
+        "identity": "7013b4c9937138d858924373274a749a31acc057cd5600de811cc1276eda6821",
+        "request_id": "",
+        "entries": [
+          {
+            "clip_id": "clip_a",
+            "label": "Clip A",
+            "prompt": "Synthetic proposal A."
+          },
+          {
+            "clip_id": "clip_b",
+            "label": "Clip B",
+            "prompt": "Synthetic proposal B."
+          }
+        ],
+        "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+      },
+      "execution_errors": [],
+      "extender_output_is_blocked": true,
+      "extender_output_blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "extender_output_types": [
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker"
+      ]
+    },
+    "partial": {
+      "label": "B: partial targets=[sink], prepare, every dependency tag bumped",
+      "targets": [
+        "17"
+      ],
+      "prompt_sha256": "160e96bc9b4410ded073b934bd739bbc4e8b6a81e755d8436a4127634f1c73c0",
+      "validation": {
+        "valid": true,
+        "error": null,
+        "outputs": [
+          "17"
+        ],
+        "node_errors": {}
+      },
+      "transport_calls": [],
+      "success": true,
+      "cached_nodes": [],
+      "executed_nodes": [
+        "1",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "26",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "standins_executed": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ],
+      "standin_records": [
+        {
+          "class_type": "PE_SyntheticRefPack",
+          "tag": 2
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo3",
+          "tag": 2
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo2",
+          "tag": 2
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo",
+          "tag": 2
+        },
+        {
+          "class_type": "PE_SyntheticRefAudio",
+          "tag": 2
+        }
+      ],
+      "ui_nodes": [
+        "12"
+      ],
+      "enhancement_state": {
+        "mode": "review_first",
+        "status": "ready",
+        "identity": "7013b4c9937138d858924373274a749a31acc057cd5600de811cc1276eda6821",
+        "request_id": "prepare-n1",
+        "entries": [
+          {
+            "clip_id": "clip_a",
+            "label": "Clip A",
+            "prompt": "Synthetic proposal A."
+          },
+          {
+            "clip_id": "clip_b",
+            "label": "Clip B",
+            "prompt": "Synthetic proposal B."
+          }
+        ],
+        "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+      },
+      "execution_errors": [],
+      "extender_output_is_blocked": true,
+      "extender_output_blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "extender_output_types": [
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker"
+      ]
+    },
+    "repeated": {
+      "label": "C: verbatim repeat of B (same nonce, same tags)",
+      "targets": [
+        "17"
+      ],
+      "prompt_sha256": "160e96bc9b4410ded073b934bd739bbc4e8b6a81e755d8436a4127634f1c73c0",
+      "validation": {
+        "valid": true,
+        "error": null,
+        "outputs": [
+          "17"
+        ],
+        "node_errors": {}
+      },
+      "transport_calls": [],
+      "success": true,
+      "cached_nodes": [
+        "1",
+        "3",
+        "18",
+        "23",
+        "24",
+        "12",
+        "17"
+      ],
+      "executed_nodes": [
+        "10",
+        "11",
+        "13",
+        "14",
+        "15",
+        "16",
+        "19",
+        "20",
+        "21",
+        "22",
+        "26",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "standins_executed": [],
+      "standin_records": [],
+      "ui_nodes": [],
+      "enhancement_state": null,
+      "execution_errors": [],
+      "extender_output_is_blocked": true,
+      "extender_output_blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "extender_output_types": [
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker"
+      ]
+    },
+    "partial_again": {
+      "label": "D: partial, new nonce, every tag bumped again",
+      "targets": [
+        "17"
+      ],
+      "prompt_sha256": "5f912428f318b9b10a8df9015537e9dbf00f63f557396579ed2b761cd4eb497e",
+      "validation": {
+        "valid": true,
+        "error": null,
+        "outputs": [
+          "17"
+        ],
+        "node_errors": {}
+      },
+      "transport_calls": [],
+      "success": true,
+      "cached_nodes": [],
+      "executed_nodes": [
+        "1",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "26",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "standins_executed": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ],
+      "standin_records": [
+        {
+          "class_type": "PE_SyntheticRefPack",
+          "tag": 3
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo3",
+          "tag": 3
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo2",
+          "tag": 3
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo",
+          "tag": 3
+        },
+        {
+          "class_type": "PE_SyntheticRefAudio",
+          "tag": 3
+        }
+      ],
+      "ui_nodes": [
+        "12"
+      ],
+      "enhancement_state": {
+        "mode": "review_first",
+        "status": "ready",
+        "identity": "7013b4c9937138d858924373274a749a31acc057cd5600de811cc1276eda6821",
+        "request_id": "prepare-n2",
+        "entries": [
+          {
+            "clip_id": "clip_a",
+            "label": "Clip A",
+            "prompt": "Synthetic proposal A."
+          },
+          {
+            "clip_id": "clip_b",
+            "label": "Clip B",
+            "prompt": "Synthetic proposal B."
+          }
+        ],
+        "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+      },
+      "execution_errors": [],
+      "extender_output_is_blocked": true,
+      "extender_output_blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "extender_output_types": [
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker"
+      ]
+    },
+    "non_output_target": {
+      "label": "E: partial target = the non-output Extender",
+      "targets": [
+        "12"
+      ],
+      "prompt_sha256": "f743cdfeee9c2d18250acaeb6aef1b148b986e9970748dbe3f7a939b0eb4210a",
+      "validation": {
+        "valid": false,
+        "error": {
+          "type": "prompt_no_outputs",
+          "message": "Prompt has no outputs",
+          "details": "",
+          "extra_info": {}
+        },
+        "outputs": [],
+        "node_errors": {}
+      },
+      "transport_calls": []
+    },
+    "one_request": {
+      "label": "F: partial targets=[sink], regenerate all, in-process transport",
+      "targets": [
+        "17"
+      ],
+      "prompt_sha256": "fa413e552084ed8cdf3ad2e9554c6ec8dbb8cfa814c87c0b2d5eef43aaeebb88",
+      "validation": {
+        "valid": true,
+        "error": null,
+        "outputs": [
+          "17"
+        ],
+        "node_errors": {}
+      },
+      "transport_calls": [
+        {
+          "url": "https://router.requesty.ai/v1/chat/completions",
+          "authorization_header_present": true,
+          "request_body_sha256": "cea6b810d062a23eeed0b76a9a8ef4825e12992bbf4ba8598ddcb947467bfbc1",
+          "request_body_bytes": 1916,
+          "request_body_contains_fake_credential": false,
+          "timeout": 120.0
+        }
+      ],
+      "success": true,
+      "cached_nodes": [],
+      "executed_nodes": [
+        "1",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "26",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "standins_executed": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ],
+      "standin_records": [
+        {
+          "class_type": "PE_SyntheticRefPack",
+          "tag": 5
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo3",
+          "tag": 5
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo2",
+          "tag": 5
+        },
+        {
+          "class_type": "PE_SyntheticRefVideo",
+          "tag": 5
+        },
+        {
+          "class_type": "PE_SyntheticRefAudio",
+          "tag": 5
+        }
+      ],
+      "ui_nodes": [
+        "12"
+      ],
+      "enhancement_state": {
+        "mode": "review_first",
+        "status": "ready",
+        "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+        "request_id": "regenerate-n1",
+        "entries": [
+          {
+            "clip_id": "clip_a",
+            "label": "Clip A",
+            "prompt": "Regenerated proposal A."
+          },
+          {
+            "clip_id": "clip_b",
+            "label": "Clip B",
+            "prompt": "Regenerated proposal B."
+          }
+        ],
+        "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+      },
+      "execution_errors": [],
+      "extender_output_is_blocked": true,
+      "extender_output_blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "extender_output_types": [
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker",
+        "ExecutionBlocker"
+      ],
+      "published_record": {
+        "identity_before": "7013b4c9937138d858924373274a749a31acc057cd5600de811cc1276eda6821",
+        "identity_after": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+        "identity_changed": true,
+        "entries": [
+          {
+            "clip_id": "clip_a",
+            "prompt": "Regenerated proposal A."
+          },
+          {
+            "clip_id": "clip_b",
+            "prompt": "Regenerated proposal B."
+          }
+        ]
+      },
+      "credential_scan": {
+        "request_body_contains_credential": false,
+        "authorization_header_present": true,
+        "ui_state_contains_credential": false,
+        "execution_error_json_contains_credential": false,
+        "cache_files_containing_credential": [],
+        "scanned_cache_file_count": 4,
+        "fake_key_value_never_written_to_the_record": true
+      },
+      "network_socket_guard_tripped": false
+    },
+    "g_prime": {
+      "default_ram_pressure": {
+        "normal_baseline": {
+          "label": "G'1 default_ram_pressure: normal baseline",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [],
+          "executed_nodes": [
+            "1",
+            "10",
+            "11",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9"
+          ],
+          "standins_executed": [
+            "PE_StandinAudioVae",
+            "PE_StandinCheckpoint",
+            "PE_StandinContinueVideo",
+            "PE_StandinFps1",
+            "PE_StandinFps2",
+            "PE_StandinFps3",
+            "PE_StandinLoraStack",
+            "PE_StandinRefAudio1",
+            "PE_StandinRefAudio2",
+            "PE_StandinRefAudio3",
+            "PE_StandinSigmas",
+            "PE_StandinTextEncoder",
+            "PE_StandinVae",
+            "PE_SyntheticRefAudio",
+            "PE_SyntheticRefPack",
+            "PE_SyntheticRefVideo",
+            "PE_SyntheticRefVideo2",
+            "PE_SyntheticRefVideo3",
+            "PE_UnrelatedOutput"
+          ],
+          "standin_records": [
+            {
+              "class_type": "PE_UnrelatedOutput",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefPack",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefAudio",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps1",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinTextEncoder",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinContinueVideo",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinVae",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinAudioVae",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinSigmas",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinCheckpoint",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinLoraStack",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio1",
+              "tag": 1
+            }
+          ],
+          "ui_nodes": [
+            "12"
+          ],
+          "enhancement_state": {
+            "mode": "review_first",
+            "status": "ready",
+            "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+            "request_id": "",
+            "entries": [
+              {
+                "clip_id": "clip_a",
+                "label": "Clip A",
+                "prompt": "Regenerated proposal A."
+              },
+              {
+                "clip_id": "clip_b",
+                "label": "Clip B",
+                "prompt": "Regenerated proposal B."
+              }
+            ],
+            "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+          },
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "normal_repeat": {
+          "label": "G'2 default_ram_pressure: identical normal queue",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16"
+          ],
+          "executed_nodes": [],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [],
+          "enhancement_state": null,
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "partial": {
+          "label": "G'3 default_ram_pressure: partial prepare",
+          "targets": [
+            "17"
+          ],
+          "prompt_sha256": "341670a148be40215ff9ec4853ca0e05177bf0931a369d96cf58cb7d14a426a7",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "17"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "16"
+          ],
+          "executed_nodes": [
+            "12",
+            "13",
+            "14",
+            "15",
+            "17"
+          ],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [
+            "12"
+          ],
+          "enhancement_state": {
+            "mode": "review_first",
+            "status": "ready",
+            "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+            "request_id": "g-prime-default_ram_pressure",
+            "entries": [
+              {
+                "clip_id": "clip_a",
+                "label": "Clip A",
+                "prompt": "Regenerated proposal A."
+              },
+              {
+                "clip_id": "clip_b",
+                "label": "Clip B",
+                "prompt": "Regenerated proposal B."
+              }
+            ],
+            "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+          },
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "normal_after_partial": {
+          "label": "G'4 default_ram_pressure: identical normal after partial",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16"
+          ],
+          "executed_nodes": [],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [],
+          "enhancement_state": null,
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "outcome": {
+          "extender_reran_after_partial": false,
+          "upstream_dependencies_stayed_cached": true,
+          "downstream_chain_evicted": false,
+          "documented_cost_asserted": false
+        }
+      },
+      "cache_classic": {
+        "normal_baseline": {
+          "label": "G'1 cache_classic: normal baseline",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [],
+          "executed_nodes": [
+            "1",
+            "10",
+            "11",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9"
+          ],
+          "standins_executed": [
+            "PE_StandinAudioVae",
+            "PE_StandinCheckpoint",
+            "PE_StandinContinueVideo",
+            "PE_StandinFps1",
+            "PE_StandinFps2",
+            "PE_StandinFps3",
+            "PE_StandinLoraStack",
+            "PE_StandinRefAudio1",
+            "PE_StandinRefAudio2",
+            "PE_StandinRefAudio3",
+            "PE_StandinSigmas",
+            "PE_StandinTextEncoder",
+            "PE_StandinVae",
+            "PE_SyntheticRefAudio",
+            "PE_SyntheticRefPack",
+            "PE_SyntheticRefVideo",
+            "PE_SyntheticRefVideo2",
+            "PE_SyntheticRefVideo3",
+            "PE_UnrelatedOutput"
+          ],
+          "standin_records": [
+            {
+              "class_type": "PE_UnrelatedOutput",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefPack",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefVideo",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_SyntheticRefAudio",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio3",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio2",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinFps1",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinTextEncoder",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinContinueVideo",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinVae",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinAudioVae",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinSigmas",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinCheckpoint",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinLoraStack",
+              "tag": 1
+            },
+            {
+              "class_type": "PE_StandinRefAudio1",
+              "tag": 1
+            }
+          ],
+          "ui_nodes": [
+            "12"
+          ],
+          "enhancement_state": {
+            "mode": "review_first",
+            "status": "ready",
+            "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+            "request_id": "",
+            "entries": [
+              {
+                "clip_id": "clip_a",
+                "label": "Clip A",
+                "prompt": "Regenerated proposal A."
+              },
+              {
+                "clip_id": "clip_b",
+                "label": "Clip B",
+                "prompt": "Regenerated proposal B."
+              }
+            ],
+            "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+          },
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "normal_repeat": {
+          "label": "G'2 cache_classic: identical normal queue",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16"
+          ],
+          "executed_nodes": [],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [],
+          "enhancement_state": null,
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "partial": {
+          "label": "G'3 cache_classic: partial prepare",
+          "targets": [
+            "17"
+          ],
+          "prompt_sha256": "920ab3ef710033a5754b55a7fd5aeea19c51f6ff8ed92478f709849d4d1ab8c6",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "17"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "16"
+          ],
+          "executed_nodes": [
+            "12",
+            "13",
+            "14",
+            "15",
+            "17"
+          ],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [
+            "12"
+          ],
+          "enhancement_state": {
+            "mode": "review_first",
+            "status": "ready",
+            "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+            "request_id": "g-prime-cache_classic",
+            "entries": [
+              {
+                "clip_id": "clip_a",
+                "label": "Clip A",
+                "prompt": "Regenerated proposal A."
+              },
+              {
+                "clip_id": "clip_b",
+                "label": "Clip B",
+                "prompt": "Regenerated proposal B."
+              }
+            ],
+            "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+          },
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "normal_after_partial": {
+          "label": "G'4 cache_classic: identical normal after partial",
+          "targets": null,
+          "prompt_sha256": "ea781e138e96193b04b9459dd2a96a3f3b298ea67a3c314538863cbc66f9f32b",
+          "validation": {
+            "valid": true,
+            "error": null,
+            "outputs": [
+              "15",
+              "16"
+            ],
+            "node_errors": {}
+          },
+          "transport_calls": [],
+          "success": true,
+          "cached_nodes": [
+            "1",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "18",
+            "19",
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "26",
+            "16"
+          ],
+          "executed_nodes": [
+            "12",
+            "13",
+            "14",
+            "15"
+          ],
+          "standins_executed": [],
+          "standin_records": [],
+          "ui_nodes": [
+            "12"
+          ],
+          "enhancement_state": {
+            "mode": "review_first",
+            "status": "ready",
+            "identity": "2db7eff84dd5929a09b21013bc4ee45a41f208c829cd6371dee382c29571ac96",
+            "request_id": "",
+            "entries": [
+              {
+                "clip_id": "clip_a",
+                "label": "Clip A",
+                "prompt": "Regenerated proposal A."
+              },
+              {
+                "clip_id": "clip_b",
+                "label": "Clip B",
+                "prompt": "Regenerated proposal B."
+              }
+            ],
+            "message": "Prompt enhancement ready: 2 prompt(s). Review and approve to generate."
+          },
+          "execution_errors": [],
+          "extender_output_is_blocked": true,
+          "extender_output_blockers": [
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+          ],
+          "extender_output_types": [
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker",
+            "ExecutionBlocker"
+          ]
+        },
+        "outcome": {
+          "extender_reran_after_partial": true,
+          "upstream_dependencies_stayed_cached": true,
+          "downstream_chain_evicted": true,
+          "documented_cost_asserted": true
+        }
+      }
+    }
+  },
+  "assertions": {
+    "a_sink_admitted_and_ui_delivered": {
+      "pass": true,
+      "validation_outputs": [
+        "17"
+      ],
+      "ui_nodes": [
+        "12"
+      ],
+      "enhancement_status": "ready",
+      "request_id": "prepare-n1",
+      "submitted_request_id": "prepare-n1"
+    },
+    "b_non_output_target_rejected": {
+      "pass": true,
+      "error": {
+        "type": "prompt_no_outputs",
+        "message": "Prompt has no outputs",
+        "details": "",
+        "extra_info": {}
+      }
+    },
+    "c_unrelated_and_downstream_outputs_did_not_run": {
+      "pass": true,
+      "partial_standins": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ]
+    },
+    "d_render_only_standins_unexecuted_with_bumped_tags": {
+      "pass": true,
+      "forbidden_inputs": [
+        "model",
+        "fl2va_model",
+        "clip",
+        "vae",
+        "audio_vae",
+        "sigmas",
+        "ref_video_fps_1",
+        "ref_video_fps_2",
+        "ref_video_fps_3",
+        "ref_video_audio_1",
+        "ref_video_audio_2",
+        "ref_video_audio_3",
+        "continue_existing_video"
+      ],
+      "forbidden_standins": [
+        "PE_StandinAudioVae",
+        "PE_StandinCheckpoint",
+        "PE_StandinContinueVideo",
+        "PE_StandinFps1",
+        "PE_StandinFps2",
+        "PE_StandinFps3",
+        "PE_StandinLoraStack",
+        "PE_StandinRefAudio1",
+        "PE_StandinRefAudio2",
+        "PE_StandinRefAudio3",
+        "PE_StandinSigmas",
+        "PE_StandinTextEncoder",
+        "PE_StandinVae"
+      ],
+      "partial_standins_executed": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ],
+      "baseline_standins_executed": [
+        "PE_StandinAudioVae",
+        "PE_StandinCheckpoint",
+        "PE_StandinContinueVideo",
+        "PE_StandinFps1",
+        "PE_StandinFps2",
+        "PE_StandinFps3",
+        "PE_StandinLoraStack",
+        "PE_StandinRefAudio1",
+        "PE_StandinRefAudio2",
+        "PE_StandinRefAudio3",
+        "PE_StandinSigmas",
+        "PE_StandinTextEncoder",
+        "PE_StandinVae",
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3",
+        "PE_UnrelatedOutput"
+      ],
+      "all_forbidden_standins_ran_in_the_normal_baseline": true,
+      "tag_values_in_partial": [
+        2
+      ]
+    },
+    "e_positive_controls_executed": {
+      "pass": true,
+      "positive_inputs": [
+        "ref_video_1",
+        "ref_video_2",
+        "ref_video_3",
+        "ref_pack"
+      ],
+      "positive_standins": [
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ],
+      "executed": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefPack",
+        "PE_SyntheticRefVideo",
+        "PE_SyntheticRefVideo2",
+        "PE_SyntheticRefVideo3"
+      ]
+    },
+    "presence_only_sources": {
+      "inputs": [
+        "ref_audio",
+        "ref_audio_1",
+        "ref_audio_2",
+        "ref_audio_3"
+      ],
+      "standins": [
+        "PE_SyntheticRefAudio",
+        "PE_SyntheticRefAudio2",
+        "PE_SyntheticRefAudio3"
+      ],
+      "executed": [
+        "PE_SyntheticRefAudio"
+      ],
+      "note": "presence-only sources are not forbidden; a connected one resolves"
+    },
+    "f_extender_output_is_the_blocked_result": {
+      "pass": true,
+      "blockers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "downstream_standins_executed": []
+    },
+    "g_identical_repeat_is_a_silent_cache_hit": {
+      "pass": true,
+      "cached_nodes": [
+        "1",
+        "3",
+        "18",
+        "23",
+        "24",
+        "12",
+        "17"
+      ],
+      "standins_executed": [],
+      "ui_nodes": []
+    },
+    "h_one_provider_request": {
+      "pass": true,
+      "transport_calls": [
+        {
+          "url": "https://router.requesty.ai/v1/chat/completions",
+          "authorization_header_present": true,
+          "request_body_sha256": "cea6b810d062a23eeed0b76a9a8ef4825e12992bbf4ba8598ddcb947467bfbc1",
+          "request_body_bytes": 1916,
+          "request_body_contains_fake_credential": false,
+          "timeout": 120.0
+        }
+      ],
+      "socket_guard_tripped": false,
+      "identity_changed": true,
+      "forbidden_set_absent_from_standins": true,
+      "positive_controls_executed": true,
+      "credential_scan": {
+        "request_body_contains_credential": false,
+        "authorization_header_present": true,
+        "ui_state_contains_credential": false,
+        "execution_error_json_contains_credential": false,
+        "cache_files_containing_credential": [],
+        "scanned_cache_file_count": 4,
+        "fake_key_value_never_written_to_the_record": true
+      }
+    },
+    "i_g_prime_cache_cost": {
+      "modes": {
+        "default_ram_pressure": {
+          "extender_reran_after_partial": false,
+          "upstream_dependencies_stayed_cached": true,
+          "downstream_chain_evicted": false,
+          "documented_cost_asserted": false
+        },
+        "cache_classic": {
+          "extender_reran_after_partial": true,
+          "upstream_dependencies_stayed_cached": true,
+          "downstream_chain_evicted": true,
+          "documented_cost_asserted": true
+        }
+      },
+      "documented_cost_asserted_in_both_modes": false,
+      "note": "On this pinned host the default RAM-pressure cache keeps the earlier normal-queue entries, so only --cache-classic reproduces the recorded G-prime re-execution. The outcome table is the observation; nothing is invented."
+    },
+    "all_pass": true
+  },
+  "synthetic_fixture": {
+    "graph": "client-shaped API copy: real MiniMaxH3Extender + real MiniMaxH3PromptSink as the sole partial target (status output index 3) + synthetic recording sources and hostile recording render stand-ins",
+    "video_source": "one 64x64 1s synthetic clip created with ffmpeg in scratch",
+    "ref_video": "3x8x8x3 float tensor, fixed values",
+    "ref_pack": "one 8x8x3 float tensor in slot 1",
+    "ref_audio": "1x1x160 sample synthetic waveform at 16 kHz",
+    "note": "every stand-in takes a tag widget; every leg bumps every tag, so a cache hit can never be mistaken for 'not requested'"
+  },
+  "seed": {
+    "identity": "7013b4c9937138d858924373274a749a31acc057cd5600de811cc1276eda6821",
+    "base_fingerprint": "af1ffd1e2cc6c100df54f0826325f91210c5c77e89140f1a917d8e3a18646654",
+    "entries": [
+      {
+        "clip_id": "clip_a",
+        "prompt": "Synthetic proposal A."
+      },
+      {
+        "clip_id": "clip_b",
+        "prompt": "Synthetic proposal B."
+      }
+    ],
+    "ref_pack_imported_slots": [
+      1
+    ],
+    "ref_pack_skipped_slots": [],
+    "facts_sha256": "92ba5d0098c179f0e3ee27190c76caa84327ba1de09b4c5a66722443aaab239d",
+    "cache_root": "<agent-scratch>\\host-pack\\ComfyUI_MiniMax_H3_Extender\\cache"
+  },
+  "deviations": [
+    {
+      "id": "D-1",
+      "title": "default-cache G-prime does not reproduce the earlier probe receipt",
+      "observed": "with the pinned host's default RAM-pressure cache, the identical normal queue after a prompt-only pass is served from the retained earlier entry: the Extender does not re-execute",
+      "reproduced_in": "--cache-classic (the Extender and its downstream chain re-execute; the upstream dependencies stay cached)",
+      "mechanism": "comfy_execution/caching.py: RAMPressureCache.clean_unused only cleans subcaches, while the classic cache's BasicCache.clean_unused drops every key that the current prompt's key set does not use. A partial pass changes the Extender's carrier input, so the earlier normal-queue key survives under the default cache and is evicted under --cache-classic.",
+      "impact": "the documented cache cost is a classic-cache observation on this host; the default-cache cost is smaller (no Extender/downstream re-execution), which does not weaken the prompt-only isolation claims but contradicts the AC7 wording that states the re-execution as unconditional fact",
+      "action": "reported to the plan owner; no product file changed"
+    }
+  ],
+  "non_claims": [
+    "No H3/FL2VA weights were loaded, no sampler or VAE executed, no GPU was used.",
+    "No provider was called; the one-request leg replaces the transport seam in process and the fake credential exists only in this driver's process environment.",
+    "No user media, workflow or credential was read; every media value is synthetic.",
+    "Render quality, sampling and export behaviour are out of scope; the Extender returns blockers on every prompt-only pass by design.",
+    "The default-cache G-prime outcome differs from the earlier recorded probe receipt; the classic-cache outcome reproduces it (see assertions.i)."
+  ],
+  "reproduction": "<comfy-install>\\python_embeded\\python.exe .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/host-composition-probe.py --mode host"
+}

@@ -1,0 +1,127 @@
+{
+  "record": "CA-02 offline H3 tokenizer tail check",
+  "generated_utc": "2026-11-28T17:17:10Z",
+  "worktree_commit": "254f15492214b445d7e2b68d099d2ae261c7e73f",
+  "environment_form": "in-process tokenizer construction and tokenization on CPU; no model weights, no network, no server",
+  "host": {
+    "version": "0.46.3",
+    "tokenizer_module": "comfy/text_encoders/minimax.py MiniMaxH3Tokenizer",
+    "tokenizer_modules": {
+      "comfy/text_encoders/minimax.py": "46683b1cc6fba3ab8aaa181ea1d5cffc991502e0a32a383b9a4fa47188b632ad",
+      "comfy/text_encoders/qwen3vl.py": "30023b75336157cf5c0ba2d5065b3a052a22d9c94af40c72aab7a43f31553fe6",
+      "comfy/sd1_clip.py": "8f40ed12875fde10c491d0a6b084b602ce65fe47dff367deea5b494419396c78"
+    }
+  },
+  "dependency_set": {
+    "tokenizer_assets": {
+      "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+      "merges.txt": "b8e04af9c950e393054010dcef499c3f005e803e9b2da1a09b96a26c33266eb1",
+      "tokenizer_config.json": "021c81f54eabfd88c7f26f2d9fa601cd7e1c0f236a547e7480aaffa72dee747a"
+    },
+    "tokenizer_asset_directory": "comfy/text_encoders/qwen25_tokenizer",
+    "pack_text_path": {
+      "prompt_enhancement.py": "f247fad73bf3413b432deab83c1e98b1dd76c523c2692ed6bca17132c7e4c40f",
+      "ref2va_independent.py": "ca4d0576241757b3807939adad750f8ac3b5c21fc690a74d7d4996277796853a",
+      "extender.py": "d2100fa735fd4be947b7186beb5a6d8672a9dc2529de6f1b1a9057418805f51e"
+    },
+    "note": "only tokenizer files (vocab/merges/config) are opened; no encoder weight file is opened or mapped"
+  },
+  "prompt": {
+    "length": 8000,
+    "sha256": "ac4fd6ac519b377b0c1c2e266e08156a3c45a8d479669968d4d9368eb007d962",
+    "tail_marker": "⟪TAIL-MARKER-9f3c⟫",
+    "tail_marker_length": 18,
+    "source": "the same 8,000-character synthetic prompt as the step-4 encoder-boundary oracle (tests/test_prompt_enhancement_render.py:test_the_full_applied_prompt_reaches_the_conditioning_seam_unchanged)"
+  },
+  "tokenization": {
+    "token_count": 3592,
+    "repeat_token_count": 3592,
+    "stable_across_repeat": true,
+    "first_token_ids": [
+      21604,
+      3826,
+      220,
+      15,
+      29,
+      366,
+      24669,
+      220,
+      24,
+      29,
+      366,
+      10724,
+      220,
+      24,
+      29,
+      366
+    ],
+    "last_token_ids": [
+      1959,
+      75402,
+      21894,
+      102819,
+      1959,
+      147185,
+      26672,
+      5251,
+      9094,
+      640,
+      12,
+      24,
+      69,
+      18,
+      66,
+      146941
+    ],
+    "tail_token_ids": [
+      522,
+      65,
+      29,
+      3844,
+      314,
+      2352,
+      398,
+      92,
+      220,
+      16,
+      15,
+      15,
+      4,
+      609,
+      803,
+      51950,
+      1959,
+      75402,
+      21894,
+      102819,
+      1959,
+      147185,
+      26672,
+      5251,
+      9094,
+      640,
+      12,
+      24,
+      69,
+      18,
+      66,
+      146941
+    ],
+    "decoded_tail_ends_with_marker": true,
+    "decoded_tail_contains_marker": true,
+    "decoded_all_length": 8000,
+    "no_truncation": true
+  },
+  "network_guard_tripped": false,
+  "limitations": [],
+  "checks": {
+    "builds_without_weights_or_network": true,
+    "prompt_is_8000_characters": true,
+    "tail_marker_present_at_the_end": true,
+    "token_sequence_stable_across_repeat": true,
+    "no_truncation": true,
+    "no_network": true
+  },
+  "pass": true,
+  "reproduction": "<comfy-install>\\python_embeded\\python.exe .harness/Tasks/iterations/ca-02-h3-prompt-regeneration/reports/host-composition/host-composition-probe.py --mode tokenizer"
+}
