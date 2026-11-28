@@ -7681,6 +7681,77 @@ function enhancementSystemPromptLinked(node) {
     return Boolean(entry && inputConnected(entry.input));
 }
 
+const ENHANCEMENT_MODEL_LINK_GUIDANCE = "Link the LLMModelPicker model output to enhancement_model";
+
+// Resolve the live origin node of one connected input, when the frontend already knows
+// it. The graph may store links as a Map or a plain object, and LiteGraph's getInputLink
+// is preferred while the socket still reports its link id.
+function linkedInputOriginNode(node, inputName) {
+    const entry = findInputEntry(node, inputName);
+    if (!entry || !inputConnected(entry.input)) return null;
+    let link = null;
+    try {
+        if (typeof node.getInputLink === "function") {
+            const resolved = node.getInputLink(Number(entry.slot));
+            link = (resolved && typeof resolved === "object")
+                ? resolved
+                : graphLinkById(node.graph, resolved);
+        }
+    } catch (_) {}
+    if (!link) link = graphLinkById(node.graph, entry.input.link);
+    if (!link && entry.input.link && typeof entry.input.link === "object") link = entry.input.link;
+    const originId = String(link?.origin_id ?? link?.originId ?? "");
+    if (!originId) return null;
+    const graph = node.graph;
+    try {
+        if (typeof graph?.getNodeById === "function") {
+            const found = graph.getNodeById(originId);
+            if (found) return found;
+        }
+    } catch (_) {}
+    const nodes = Array.isArray(graph?._nodes) ? graph._nodes : [];
+    return nodes.find((candidate) => String(candidate?.id) === originId) || null;
+}
+
+// The model string a linked picker exposes in its own `model` widget, when visible.
+function linkedModelValue(origin) {
+    const widgets = Array.isArray(origin?.widgets) ? origin.widgets : [];
+    const named = widgets.find((widget) => String(widget?.name ?? "") === "model");
+    const candidate = named || widgets.find((widget) => /model/i.test(String(widget?.name ?? "")));
+    return String(candidate?.value ?? "").trim();
+}
+
+// A read-only projection of the real enhancement_model input. A wired input is a linked
+// state — naming the picker's current model when the frontend can see it, and otherwise
+// reporting that the value is resolved at run time. Only an unlinked, empty input asks
+// the user to link the picker; the UI never writes the native widget.
+function enhancementModelIndicatorState(node) {
+    const nativeValue = String(getWidget(node, "enhancement_model")?.value ?? "").trim();
+    const entry = findInputEntry(node, "enhancement_model");
+    if (entry && inputConnected(entry.input)) {
+        const resolved = linkedModelValue(linkedInputOriginNode(node, "enhancement_model"));
+        return {
+            state: "linked",
+            text: resolved ? `Linked · ${resolved}` : "Linked — resolved at run time",
+            title: resolved
+                ? `Read-only: the linked LLMModelPicker supplies ${resolved}`
+                : "Read-only: the linked enhancement_model input resolves the model at run time",
+        };
+    }
+    if (nativeValue) {
+        return {
+            state: "unlinked",
+            text: nativeValue,
+            title: "Read-only: wire the LLMModelPicker model output to enhancement_model to resolve it at run time",
+        };
+    }
+    return {
+        state: "unlinked",
+        text: ENHANCEMENT_MODEL_LINK_GUIDANCE,
+        title: "Wire the LLMModelPicker model output to enhancement_model",
+    };
+}
+
 // The supported path is Ref2VA + Motion Off + full_batch with no wired Prompt Pack. The
 // guidance names the offending combination before Run; it never disables a control
 // (except the bulk seed toggle, which is inert off that path).
@@ -8019,9 +8090,10 @@ function paintEnhancementRegion(node, runtime) {
         }
     }
     if (runtime.enhancementModelIndicator) {
-        const model = String(runtime.enhancementModelWidget?.value ?? "").trim();
-        runtime.enhancementModelIndicator.textContent = model
-            || "Link the LLMModelPicker model output to enhancement_model";
+        const modelState = enhancementModelIndicatorState(owner);
+        runtime.enhancementModelIndicator.textContent = modelState.text;
+        runtime.enhancementModelIndicator.dataset.h3EnhancementModel = modelState.state;
+        runtime.enhancementModelIndicator.title = modelState.title;
     }
 
     // Guidance: name the supported path before Run when the local state contradicts it.
@@ -8998,8 +9070,10 @@ function buildUi(node) {
     enhancementModelIndicator.style.fontWeight = "500";
     enhancementModelIndicator.style.opacity = ".9";
     enhancementModelIndicator.style.overflowWrap = "anywhere";
-    enhancementModelIndicator.textContent = String(enhancementModelWidget?.value ?? "").trim()
-        || "Link the LLMModelPicker model output to enhancement_model";
+    const initialModelState = enhancementModelIndicatorState(node);
+    enhancementModelIndicator.textContent = initialModelState.text;
+    enhancementModelIndicator.dataset.h3EnhancementModel = initialModelState.state;
+    enhancementModelIndicator.title = initialModelState.title;
     enhancementModelRow.append(enhancementModelLabel, enhancementModelIndicator);
 
     // Mode guidance: name the supported path before Run when the local state already
@@ -10019,6 +10093,9 @@ app.registerExtension({
             deferDynamicAVReferenceSync(this);
             const runtime = this.__h3Extender;
             if (runtime) {
+                // A cable add/remove is a repaint event: the linked model indicator reads
+                // the live input, so it must follow the graph without a new hook.
+                paintEnhancementRegion(this, runtime);
                 setTimeout(() => refreshContinueVideoSocketState(this, runtime), 0);
             }
             return result;

@@ -169,6 +169,11 @@ async function fixture(options = {}) {
     const motionContext = options.motionContext ?? true;
     const runMode = options.runMode || "full_batch";
     const bulkSeeds = Boolean(options.bulkSeeds);
+    // The shipped example graphs wire the LLMModelPicker `model` output (node 6, slot 0)
+    // into enhancement_model; the fixture can reproduce that link or leave it open.
+    const pickerModel = options.pickerModel === undefined
+        ? "example-enhancement-model"
+        : String(options.pickerModel);
     // The cache the server reads. `computed` mirrors the server's derivation: computed and
     // not validated, which is exactly what `computed_clip_ids` carries on the wire.
     const cache = options.cache || {};
@@ -254,7 +259,17 @@ async function fixture(options = {}) {
             this.comfyClass = "MiniMaxH3Extender";
             this.properties = {};
             this.size = [1400, 900];
-            this.inputs = Array.isArray(options.inputs) ? options.inputs : [];
+            this.inputs = Array.isArray(options.inputs) ? options.inputs.slice() : [];
+            if (options.linkedModel) {
+                // The link id matches the graph link installed below, exactly as a saved
+                // graph carries it (input.link -> graph.links[42] -> origin 6, slot 0).
+                this.inputs.push({
+                    name: "enhancement_model",
+                    type: "STRING",
+                    link: 42,
+                    widget: { name: "enhancement_model" },
+                });
+            }
             this.widgets = [
                 {
                     name: "clips_json",
@@ -278,7 +293,15 @@ async function fixture(options = {}) {
                 { name: "enhancement_approval", value: initialApproval },
                 { name: "bulk_randomize_seeds", value: bulkSeeds },
             ];
-            this.graph = { change() {}, setDirtyCanvas() {} };
+            this.graph = {
+                links: {},
+                _nodes: [],
+                change() {},
+                setDirtyCanvas() {},
+                getNodeById(id) {
+                    return (this._nodes || []).find((entry) => String(entry?.id) === String(id)) || null;
+                },
+            };
         }
 
         addDOMWidget() {
@@ -290,9 +313,23 @@ async function fixture(options = {}) {
     const node = new Node();
     currentNode = node;
     context.node = node;
+
+    // The LLMModelPicker is an ordinary member of the live graph, as in the shipped
+    // examples: node 6 exposes the `model` widget that the picker's output carries.
+    const picker = {
+        id: 6,
+        type: "LLMModelPicker",
+        title: "LLMModelPicker",
+        widgets: [{ name: "model", value: pickerModel }],
+    };
+    node.graph._nodes = [node, picker];
+    if (options.linkedModel) {
+        node.graph.links[42] = { origin_id: 6, origin_slot: 0, target_id: 7, target_slot: 0 };
+    }
+
     vm.runInContext("buildUi(node); updateHidden(node, node.__h3Extender)", context, { filename: "fixture" });
     // The node is a member of the live graph, exactly as ComfyUI keeps it.
-    app.graph = { _nodes: [node], setDirtyCanvas() {} };
+    app.graph = { _nodes: [node, picker], setDirtyCanvas() {} };
     // The terminal execution listeners live in the extension's setup() hook, exactly
     // as they do in ComfyUI. Registering them does nothing until an event arrives.
     extension.setup();
@@ -358,6 +395,7 @@ async function fixture(options = {}) {
         context,
         app,
         api,
+        picker,
         runtime,
         enhancement,
         widget,
@@ -376,6 +414,12 @@ async function fixture(options = {}) {
         },
         noticeText() {
             return runtime().enhancementNotice ? runtime().enhancementNotice.textContent : "";
+        },
+        modelIndicatorText() {
+            return String(runtime().enhancementModelIndicator?.textContent || "");
+        },
+        modelIndicatorState() {
+            return String(runtime().enhancementModelIndicator?.dataset?.h3EnhancementModel || "");
         },
         run(code) {
             return vm.runInContext(code, context, { filename: "driver" });
@@ -667,11 +711,14 @@ test("linked enhancement inputs are read-only and are never written by the UI", 
     assert.equal(linked.widget("enhancement_system_prompt").value, "You are a cinematic prompt writer.",
         "typing in a linked control never writes the native widget");
 
-    // The model is a read-only indicator: no editor exists and the resolved value is shown.
+    // The model is a read-only indicator: no editor exists. A real link is a linked
+    // state — the region never asks the user to wire a cable that is already wired.
     const indicator = linked.runtime().enhancementModelIndicator;
     assert.ok(indicator, "the model indicator exists");
     assert.equal(indicator.tagName, "SPAN");
-    assert.ok(String(indicator.textContent).includes("MiniMax-Text-01"));
+    assert.match(String(indicator.textContent), /linked/i);
+    assert.equal(String(indicator.textContent).includes("LLMModelPicker"), false,
+        "a linked model never asks the user to link it");
     const modelEditors = linked.allElementsWithin(linked.byNav(PANEL)).filter((element) => (
         ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)
         && String(element.value || "").includes("MiniMax-Text-01")
@@ -1705,4 +1752,71 @@ test("rebuilding the UI keeps exactly one enhancement classification per submiss
     assert.deepEqual(f.state().clips.map((entry) => entry.seed), [10],
         "an approval submission is classified once and advances nothing");
     assert.equal(f.enhancement().status, "generating");
+});
+
+// ---------------------------------------------------------------- linked model indicator
+
+const MODEL_LINK_GUIDANCE = "Link the LLMModelPicker model output to enhancement_model";
+
+test("the model indicator follows the real link, not the empty native widget", async () => {
+    // Linked and the frontend knows the picker's selection: name the resolved model.
+    const linkedKnown = await fixture({ linkedModel: true, pickerModel: "example-enhancement-model" });
+    assert.equal(linkedKnown.modelIndicatorState(), "linked");
+    assert.equal(linkedKnown.modelIndicatorText(), "Linked · example-enhancement-model");
+    assert.equal(linkedKnown.modelIndicatorText().includes(MODEL_LINK_GUIDANCE), false);
+    assert.equal(linkedKnown.widget("enhancement_model").value, "",
+        "the link is shown without writing the native widget");
+
+    // Linked but the picker exposes no name yet: a neutral linked wording — never the
+    // instruction to wire a cable that already exists.
+    const linkedUnknown = await fixture({ linkedModel: true, pickerModel: "" });
+    assert.equal(linkedUnknown.modelIndicatorState(), "linked");
+    assert.match(linkedUnknown.modelIndicatorText(), /^Linked\b/);
+    assert.match(linkedUnknown.modelIndicatorText(), /resolved at run time/);
+    assert.equal(linkedUnknown.modelIndicatorText().includes(MODEL_LINK_GUIDANCE), false);
+
+    // Unlinked and empty: this is the only state that asks for the link.
+    const unlinkedEmpty = await fixture();
+    assert.equal(unlinkedEmpty.modelIndicatorState(), "unlinked");
+    assert.equal(unlinkedEmpty.modelIndicatorText(), MODEL_LINK_GUIDANCE);
+
+    // Unlinked with a typed model name: the typed behaviour is preserved.
+    const unlinkedTyped = await fixture({ model: "typed-model" });
+    assert.equal(unlinkedTyped.modelIndicatorState(), "unlinked");
+    assert.equal(unlinkedTyped.modelIndicatorText(), "typed-model");
+    assert.equal(unlinkedTyped.modelIndicatorText().includes(MODEL_LINK_GUIDANCE), false);
+
+    for (const scenario of [linkedKnown, linkedUnknown, unlinkedEmpty, unlinkedTyped]) {
+        const panelText = textOf(scenario.byNav(PANEL));
+        assert.equal(panelText.includes(MODEL_LINK_GUIDANCE), scenario === unlinkedEmpty,
+            "the guidance sentence appears only for the unlinked, empty case");
+        // Read-only: the indicator is a leaf span with no editor, and no scenario writes
+        // the native enhancement_model widget.
+        const indicator = scenario.runtime().enhancementModelIndicator;
+        assert.deepEqual(scenario.allElementsWithin(indicator), [indicator],
+            "the model indicator has no editor");
+        assert.equal(scenario.widget("enhancement_model").value,
+            scenario === unlinkedTyped ? "typed-model" : "",
+            "the UI never writes enhancement_model");
+    }
+
+    // Link add and remove repaint through the existing onConnectionsChange wrapper; the
+    // indicator is not a new hook and needs no new event registration.
+    const live = await fixture();
+    assert.equal(live.modelIndicatorText(), MODEL_LINK_GUIDANCE);
+    live.run(`
+        node.inputs.push({ name: "enhancement_model", type: "STRING", link: 42 });
+        node.graph.links[42] = { origin_id: 6, origin_slot: 0, target_id: 7, target_slot: 0 };
+        node.onConnectionsChange(1, -1, true, null);
+    `);
+    assert.equal(live.modelIndicatorState(), "linked");
+    assert.equal(live.modelIndicatorText(), "Linked · example-enhancement-model");
+
+    live.run(`
+        node.inputs[0].link = null;
+        delete node.graph.links[42];
+        node.onConnectionsChange(1, -1, false, null);
+    `);
+    assert.equal(live.modelIndicatorState(), "unlinked");
+    assert.equal(live.modelIndicatorText(), MODEL_LINK_GUIDANCE);
 });
