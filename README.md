@@ -120,6 +120,141 @@ The prompt-only action, the prompt-only pass, the tokenizer tail check and both 
 
 ---
 
+### 🆕 FL2VA prompt enhancement with timed guides
+
+FL2VA clips can now use prompt enhancement too. One online pass returns **both** the prompt text and the timing of every guide the model is asked to place, so the schedule and the words that describe it cannot drift apart. The feature is **off by default**. This section describes the FL2VA path; the section below still describes the Ref2VA path, and its statement that MODE: FL2VA is refused for prompt enhancement is superseded here (its other Ref2VA refusals, including MOTION: ON, still stand).
+
+The FL2VA path is exercised by synthetic fixtures, a fake transport, a stand-in host and a structural oracle over the two shipped graphs. None of that needs a provider, a GPU, H3 weights or user media.
+
+#### Supported path
+
+Prompt enhancement is available for **MODE: FL2VA** with **run_mode = full_batch**. In FL2VA the Motion switch is dormant: MOTION: ON and MOTION: OFF both work on this path.
+
+Supported imagery, in any combination: **First only**, **Last only**, **First and Last**, **guides only**, and **no imagery at all**. The First source must be **manual** (`first_source=manual`). Up to **three image guides per clip**, at least **17 frames apart**, in card order. Every clip's existing seed policy (`Randomize`, `Fixed`, `Increment`, `Decrement`) is unchanged.
+
+#### Guide rows and the ownership toggle
+
+Each clip card owns its guides. **+ Add Guide** loads one image; the row then carries the image (replace in place, **×** to remove), a timing owner, and the authored frame index.
+
+- **Fixed** — the authored index is the timetable. It may be negative and resolves against the clip's aligned length; the authored value is preserved and only the resolved integer reaches conditioning.
+- **PE chooses** — the provider proposes the index. The row shows **Proposed**, **Applied**, **Previous** or **no proposal**, and the authored index is still preserved.
+
+Switching a row to **Fixed** does not invent a value: it pins the last authoritative **applied** frame for that same row and image only when that frame satisfies the full Fixed constraints for the current timeline (interior `1..frame_count−2`, ascending card order, at least 17 frames from both neighbours, and no actual First/Last frame on that index). Otherwise the authored value is preserved. Approval never pins, the review display never pins, and an interrupted batch or a stale terminal callback never pins.
+
+#### What the pass decides, and what it never decides
+
+The pass decides exactly two things:
+
+1. the final prompt text for each eligible clip — the integrated multimodal description, the overall soundscape and the non-diegetic music (the latter two may be empty and render as their fixed none-line);
+2. the integer frame index of every guide the user marked **PE chooses**.
+
+It never decides whether a guide exists, which image it uses, its card order, its stable identity or its ownership. It never changes a **Fixed** index. It never chooses, moves or removes First or Last. It never changes the clip order, the timing, the seeds, the sampling settings, the per-clip LoRAs, the audio selection or any reference. A provider value is never adopted as an authored Fixed index.
+
+The `[G1]`, `[G2]`, … beat tokens are positional in card order. The server composes the accepted prompt's timestamps from the validated integers, so the accepted guide and the prompt time agree by construction. There is no free-standing cut: a cut exists only at a guide beat, and a response carrying a cut key, a cut token or its own independent time assertion is invalid.
+
+#### The integer length the pass is fed, and why
+
+The request declares, per clip, the exact aligned frame count the renderer will use — the same `_duration_to_frames` integer, at `fps = 24`, aligned to H3's `17k + 5` structure. At 15 s that is **362 frames**; at 10 s (the shipped graphs' clips) it is **243 frames**. It is sent as `frames=<frame_count>` with `first_index=0`, `last_index=frame_count − 1`, the playback length `frame_count / 24` and the last-frame time `(frame_count − 1) / 24` (for 362: **15.08 s** playback, **15.04 s** at the last frame).
+
+That one integer is the only timing authority. The provider's guide indices are integers inside `1..frame_count − 2`, and the conditioner consumes the same integer. Presentation rounds to seconds; nothing else does. Seconds are never sent to the provider and never re-derived from display text, so a proposed frame cannot drift from the frame that is conditioned on.
+
+#### Review first: Prepare → review → Approve
+
+1. **Prepare prompts** (or a plain Review-first Queue) asks for the prompts and the proposed guide frames. It renders nothing.
+2. The clip cards show the full proposed prompt, the frame and time of every PE-chosen guide, and a label: **Proposed**, **Applied**, **Previous** or **Out of date**.
+3. **Regenerate all** asks for a fresh proposal for the eligible set; **Regenerate this clip** asks for one clip only and leaves its peers alone.
+4. **Approve and generate** renders exactly the reviewed prompts and frames, with **no second online call**.
+
+#### What a click spends
+
+A click either reuses the current record or spends one request, so a fresh request is always distinguishable from a reuse:
+
+| Action | Provider request | Render |
+|---|---|---|
+| **Prepare** / plain Review-first Queue, complete current record | **0** (reuse) | none |
+| **Prepare**, changed fingerprint or newly eligible clips | **1** (supplement for the new clips; the whole eligible set when out of date) | none |
+| **Regenerate all** / **Regenerate this clip** | **1 per click** | none |
+| **Approve and generate** | **0** | one render of the approved prompts |
+| **Automatic Run** | **1** | only on a valid proposal |
+| **Resume** | **0** (resumes the committed snapshot) | one resumed render |
+
+An unchanged scene is never paid for twice: reuse is resolved from the stored record, and an unchanged fingerprint writes nothing.
+
+#### Automatic: a deliberate Run
+
+In Automatic, every Run you start makes **one fresh request** for the eligible clips, validates the answer, and only then renders in the same run. A stored proposal is never substituted for that request. A submission that never passed through the Run path carries no Automatic token and is refused with a readable error — *Automatic runs must be started from the Extender's Run button: this submission carried no Automatic token.* — instead of quietly reusing a stored proposal.
+
+#### The two "no video generated" lines
+
+The pass fails closed, and every failure is a distinct bounded line. Provider text is never shown.
+
+- **Enhancement refused · no video generated** — the provider or the answer reported a refusal: an envelope refusal signal, a structured `status: "refused"`, or an allow-listed refusal phrase at the start of a plain reply. The reason shown is a closed class (`content_policy`, `safety`, `other`), never provider text.
+- **Enhancement response incomplete or invalid · no video generated** — the answer was truncated (`finish_reason=length`, a reason class, not a plan state) or it was structurally invalid: missing or unknown members, a bare object, an array, a second object, surrounding prose, duplicate keys, a declared-type violation, a broken cue grammar or an infeasible guide schedule.
+
+A refusal and an invalid answer each publish nothing, admit nothing, retry nothing and block the renderer. A configuration or transport failure keeps its own bounded error and is never rendered as either line.
+
+#### Stale, Previous and interrupted
+
+- **Out of date** — `Proposal out of date: <categories>. Prepare or Regenerate to refresh it.` An authored edit, a guide add/replace/remove, a guide-ownership toggle or a mode/project/workflow switch moves a current proposal out of date. A missing or unknown plan state renders as out of date, never as ready.
+- **Previous proposal** — a failed or invalid result leaves the last good proposal byte-identical. It stays visible on a banner, labelled, and is **never approvable**: Approve is disabled and no approval token is offered.
+- **Interrupted** — a run that stopped with committed clips and a recoverable snapshot shows **Interrupted — resume, or run again.** Without a usable snapshot it shows **Interrupted run can no longer be resumed — run again.** and Resume is disabled with that stated reason.
+
+#### Resume
+
+Resume is one explicit action, shown only for an interrupted plan with a recoverable snapshot. It resumes the **committed snapshot**: owner, project, mode, head revision, approval identity and generation, ordered clip ids, aligned timing, effective seeds and sampling inputs, and the committed clips' provenance.
+
+Any mismatch, or an unreadable snapshot, refuses before sampling or spending, with zero provider requests. Resume is one-shot per admitted execution: a second Resume while one is in flight is refused, a failed Resume leaves the snapshot retryable, and a successful Resume clears it. Any authored edit, guide toggle, mode/project/workflow switch, new approval, new Run or a publication for a newer revision revokes it. A new Run always starts fresh; an ordinary Queue never resumes implicitly.
+
+#### Copy
+
+**Copy text** copies the shown prompt to the clipboard and does nothing else: it never writes the authored clip prompt, never touches the cache, the approval or the head. A clipboard failure is reported and Approve stays enabled.
+
+#### Refused before spend
+
+An FL2VA enhancement action is refused — before any credential is read, any request is built or anything is sampled — when:
+
+- the First source is `previous_clip` (**Previous Clip**);
+- **Continue Existing Video** is connected;
+- a **Prompt Pack** is connected (wired or lazily connected);
+- **Latent Refine** is active;
+- `run_mode` is not `full_batch`.
+
+Each message names the offending combination. A dormant Motion flag is **not** one of them: MOTION: ON is accepted on the FL2VA path. Off keeps today's behaviour for every one of these, and Ref2VA prompt enhancement still refuses MOTION: ON exactly as before.
+
+#### Server-side configuration
+
+The provider configuration is shared with the Ref2VA section below: the server-side `OPENAI_API_KEY`, read only when a request is actually sent; `enhancement_model` (normally the `LLMModelPicker` model output); the optional `enhancement_system_prompt`; and one fixed destination in server code. There is no FL2VA-specific endpoint, no base-URL input, and no request without a real proposal. The request never carries a file path, a credential, a generated medium or a raw provider response.
+
+#### The two example graphs
+
+Two ready-to-open FL2VA graphs ship under `Workflow/`:
+
+- `Workflow/H3 FL2VA PE test 1 - review first.json` — **Review first**;
+- `Workflow/H3 FL2VA PE test 2 - automatic.json` — **Automatic**.
+
+Both open with FL2VA selected, Full Batch, Motion off and refinement off, with the `fl2va_model` socket wired through the native LoRA stack (one placeholder row), the `LLMModelPicker` model output wired to `enhancement_model`, the Final Decode / AV preview chain, and one `Note`. The two files differ only in the enhancement mode and the note text.
+
+They ship **blank** on purpose: two clips with empty prompts, no First, no Last, no guide rows, no references, no audio, no model files of yours, no paths and no credentials. The modern guide container is present but empty (`guide_schema: 2`, `guides: []`); there are two ways to add guides:
+
+1. in the UI with **+ Add Guide**, then set **Fixed** or **PE chooses** and the authored index — this is the user path;
+2. derive a timed variant from the shipped template — the offline lanes do this in a temporary root, and the shipped graph file is never mutated.
+
+To use one: point the loaders at your own model files, set the picker to a model you can call, fill the scene brief and one prompt per clip, optionally add First/Last and guides, then in the review-first graph use **Prepare** → review → **Approve and generate**, or in the automatic graph press **Run**.
+
+#### Limits
+
+- **Full Batch only.** Any other `run_mode` is refused on this path.
+- **No First-from-Previous.** `first_source=previous_clip` is refused, not deferred.
+- **No Continue Existing Video, no Prompt Pack, no Latent Refine** on an enabled FL2VA action.
+- **No multi-clip scheduling.** Scheduling is per clip: there is no scene-level cut, transition or cross-clip beat grammar, and no free-standing cut.
+- **No hybrid Ref2VA guides.** Guides exist on the FL2VA path only; there is no Ref2VA slot redesign.
+- **No provider batching.** One request per action, with no batching across clips or scenes.
+- **One provider path.** One fixed destination, one credential variable, no custom base URL and no new public endpoint.
+- **Downgrading a modern project is unsupported.** The modern guide container does not bump the project format (`PROJECT_FORMAT_VERSION` stays 4). This build reads every legacy project, but a pre-iteration build ignores `guide_schema` and may rewrite the rows as legacy, so keep the project open in this build.
+- **MOTION: ON for Ref2VA** stays refused for Ref2VA prompt enhancement, exactly as before.
+
+---
+
 ### 🆕 Prompt enhancement — Automatic and Review first
 
 An optional prompt-enhancement pass. When it is enabled, the Extender asks an online model for one prompt per clip instead of rendering the card text verbatim. The generated prompts are used for that render only — they are never written back into the clip cards.
@@ -609,6 +744,7 @@ Repeating these definitions at the beginning of each clip prompt helps MiniMax H
 - Full batch generation mode
 - Per-clip prompt
 - Optional online prompt enhancement (Automatic or Review first)
+- FL2VA prompt enhancement with timed image guides (Automatic or Review first)
 - Immediate prompt regeneration (Prepare, Regenerate, Approve) with per-clip review
 - Per-clip seed
 - Seed modes:

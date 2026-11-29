@@ -204,3 +204,167 @@ The existing test files were extended in the same change
   `tests/prompt-enhancement.test.mjs`), so the frontend hash in that record
   predates the fix.
 
+## Changes for CA-03 — FL2VA prompt enhancement with timed guides
+
+CA-03 extends the same optional prompt-enhancement feature to **FL2VA** with
+**timed image guides**. One provider pass now returns both the per-clip prompt
+text and the integer index of every guide marked **PE chooses**, and the
+renderer consumes exactly the integers the review displayed. The CA-01/CA-02
+sections above are not rewritten; the "only feature-level change is prompt
+enhancement" framing describes CA-01, and where an earlier statement is
+narrowed or superseded, this section says so.
+
+**FL2VA is admitted.** The earlier "FL2VA is always refused" rule is superseded
+for prompt enhancement: FL2VA is now a supported surface, on its own narrower
+conditions (below). Ref2VA keeps its behaviour except the approved common UX and
+the fail-closed response changes.
+
+### Modified upstream files
+
+| File | What changed |
+|---|---|
+| `extender.py` | `_enhancement_scope_error` now **admits FL2VA** and refuses its five unsupported inputs in a fixed order — Previous-clip First source, Continue Existing Video, a connected Prompt Pack, active Latent Refine, a non-`full_batch` run mode — with a dormant `motion_context` inert; Off and the Ref2VA gate keep their existing sets and order. An admitted FL2VA action dispatches through the FL2VA renderer with the approved prompts and applied guide indices, selects the FL2VA manifest and `make_fl2va_conditioning`, derives `fl2va_model` from `kwargs`, and never invokes the Ref2VA renderer or the Ref2VA Motion path. Adds the FL2VA record head (revision-bound approval token, terminal-admission ledger, resumable snapshot), the provenance-gated computed-reuse decision, the legacy/modern guide-row parsing (strict modern validation on the raw persisted values, deterministic legacy `guide_id` backfill, Fixed pinning from the authoritative applied frame only) and the applied-frame commit on store and on exact-match reuse. The added FL2VA inputs keep every pre-existing socket and widget at its position; `RETURN_TYPES` / `RETURN_NAMES` are unchanged. |
+| `prompt_enhancement.py` | Adds `RequestClip.frame_count` and `.guides`, the frozen `GuideRow`/`FL2VAEntry` value types, `FL2VA_SCHEMA_ID = "fl2va-enhancement/1"` and its closed answer grammar, the exact-one-object parser (the prose-scanning parse is retired for both modes), the fixed refusal → truncation → structural-invalidity precedence, the cue grammar and the merged Fixed+movable schedule validation (17-frame minimum gap, interior `1..frame_count−2` bounds, ascending card order, feasibility scan), the request manifest with the aligned integer timing rails and guide terms, the FL2VA input fingerprint, the FL2VA record head and snapshot, and the bounded carrier extension (the typed `revision`/`fingerprint` pair and the `resume` kind). The Ref2VA proposal store, request shape and carrier keep their previous shape. |
+| `fl2va_engine.py` | Adds the versioned descriptor ``provenance`` member (`off`/`enhanced`/`legacy`/`unknown`), the one-time idempotent legacy migration (one atomic manifest write, a manifest-level marker, and a later provenance-less descriptor classified `unknown` — a miss, never legacy) and the ``guide_frames`` applied-frame member, committed in the same atomic write as the segment: no path writes a segment without its provenance, and no path writes applied frames without the descriptor that conditions on them. |
+| `web/extender.js` | Puts the prompt-enhancement region **in flow** (no absolute overlay) and gives the guide strip its timing surface: `+ Add Guide`, replace-in-place, remove, the **Fixed / PE chooses** ownership toggle and the authored frame field. Renders the closed FL2VA plan vocabulary — refusal, incomplete/invalid, stale, Previous (visible, labelled, never approvable), interrupted and Resume — the review labels (Proposed / Applied / Previous / Out of date), the full read-only prompt, the clipboard-only Copy, the memory-only revision/approval-token record, and the working-state declaration on the existing internal `/h3_extender/enhancement/state` route (zero provider calls; the queue carrier is never used for it). |
+| `README.md` | Adds the FL2VA prompt-enhancement-with-timed-guides section before the existing prompt-enhancement section, and one `## Features` bullet. Documentation only. |
+| `CHANGES.md` | This section. |
+
+The existing test files were extended too (they are test-only, not production):
+`tests/test_prompt_enhancement.py`, `tests/test_prompt_enhancement_flow.py`,
+`tests/test_prompt_enhancement_render.py`,
+`tests/test_prompt_regeneration_flow.py`,
+`tests/prompt-enhancement.test.mjs` and `tests/test_h3_test_workflows.py`. No
+test asserts prompt quality.
+
+### New files
+
+| File | Purpose |
+|---|---|
+| `Workflow/H3 FL2VA PE test 1 - review first.json` | Sanitized FL2VA example graph in Review first: `generation_mode=fl2va`, `enhancement_mode=review_first`, `motion_context=false`, `run_mode=full_batch`, refinement off, the `enhancement_model` picker link, the `fl2va_model` input wired through the native LoRA stack (one placeholder row), the Final Decode / AV preview chain, two clips with empty prompts and the empty modern guide container (`guide_schema: 2`, `guides: []`), and one usage `Note`. No private path, prompt, media or credential. |
+| `Workflow/H3 FL2VA PE test 2 - automatic.json` | The same graph in Automatic; the two files differ only in `enhancement_mode` and the note text. |
+| `tests/fl2va_fixtures.py` | Synthetic FL2VA fixture library (durations 15/8/4.75/11 s with their aligned frame counts, First/Last/guide roles, duplicate-content cases, the rejected 15.00/15.01 boundary pair). No weights, GPU, provider or user media. |
+| `tests/fl2va_host_standin.py` | The no-weight stand-in host for the offline composition lane: fake loader/conditioner/sampler and fake transport, with recorded calls and no real process. |
+| `tests/test_fl2va_fixtures.py` | Fixture oracles (expected pairs 15 s → 362 frames, 8 s → 192, guide indices 114/131/132/264). |
+| `tests/test_fl2va_schedule_validation.py` | Cue grammar and merged-schedule oracles: ordering, 17-frame gap, interior bounds, First/Last collisions, duplicate ids, local infeasibility sending zero requests. |
+| `tests/test_fl2va_record_head.py` | Carrier grammar (the bounded typed pair and `resume`), FL2VA answer grammar, record head and the action plan's reuse/supplement/full/replace counters. |
+| `tests/test_fl2va_guide_rows.py` | Legacy-vs-modern guide-row discrimination and the strict modern validation; authored/proposed/applied kept distinct and the Fixed pin taken only from the applied frame. |
+| `tests/test_fl2va_approval_admission.py` | Revision-bound approval admission, the terminal ledger, the resume snapshot binding/revocation/one-shot matrix and the bounded refusal/stale payloads. |
+| `tests/browser-lane/fl2va_browser_lane.mjs`, `tests/browser-lane/fl2va_host_shim.mjs`, `tests/browser-lane/fl2va-browser-lane.test.mjs` | The isolated browser lane (13): a throwaway profile, a local stand-in host, the geometry hit tests and the Automatic state closure. |
+| `tests/fl2va_a3_host.py`, `tests/browser-lane/fl2va_a3_lane.mjs`, `tests/browser-lane/fl2va-a3-lane.test.mjs` | The A3 offline composition lane (16): one real Review-first sequence end to end against the fake transport and sampler, with provider-call, publication, admission and status counters. |
+
+Fork-internal working records under `.harness/` are repository-only. They are
+not part of the installed pack and add no runtime behaviour.
+
+### The FL2VA enablement supersedes "FL2VA is always refused"
+
+`_enhancement_scope_error` previously refused every enabled mode on FL2VA. It
+now returns `None` for FL2VA on the supported surface and raises a named
+configuration error for the five unsupported inputs, before any credential read,
+record read, request build or sample. The other Ref2VA rows (MOTION: ON,
+`clip_by_clip`, Prompt Pack) and the Off no-op are unchanged. The test migration
+scopes `SCOPE_CASES` per consumer instead of dropping the FL2VA tuple: the two
+refusal-expectation tests stop receiving the FL2VA refusal row, while an explicit
+Off+FL2VA case continues to assert `_enhancement_scope_error(...) is None`.
+
+### The bounded carrier extension
+
+The one-shot `enhancement_approval` carrier gains exactly two bounded things:
+the typed `revision`/`fingerprint` pair (both or neither; a partial pair or a
+wrong-typed member is the unchanged `ConfigurationError("carrier", …)` with a
+message that never echoes the value) and the `resume` kind
+(`{kind, snapshot, revision, fingerprint}`, canonical 64-hex snapshot). The
+`approval` shape stays a naked digest, because its binding lives inside the
+opaque token. **Delivered additively:** `CARRIER_KINDS` keeps its exact value
+(`("prepare", "regenerate", "auto")`) and the Resume kind is published as
+`FL2VA_CARRIER_KINDS = CARRIER_KINDS + ("resume",)`, so the original constant's
+pin needed no change. This is narrower than the spec's M2 wording ("`CARRIER_KINDS`
+gains `resume`"): it is the same bounded acceptance, with the older pin intact.
+
+### Provenance migration and the applied-frame commit
+
+The FL2VA computed-reuse branch is gated by a versioned per-clip digest over the
+inputs that actually reach conditioning and sampling (final text, role-bound
+asset content, ordered guide ids/images/resolved indices, aligned
+`frame_count`/fps/size, effective seed, effective LoRAs and sigmas). Descriptor
+provenance is a closed four-class set:
+
+- `legacy` — stamped positively by the one-time migration, never inferred from a
+  missing field; Off keeps its previous computed reuse for it.
+- `off` — an ordinary new Off render; Off reuses only on an exact authored-input
+  match.
+- `enhanced` — reuses only on an exact digest match; a mismatch, including a
+  timing-only change, is a miss.
+- `unknown` — no provenance after the migration marker, or unreadable/unsupported
+  provenance. **A miss in both paths**, kept as a generation record and replaced
+  by the next render. A damaged enhanced write can therefore never look legacy.
+
+`ensure_provenance_migration` reads the owner's manifest, is a read-only no-op
+once the marker is recorded, and otherwise stamps every provenance-less
+descriptor and records the manifest marker in **one** atomic write. The resolved
+integer actually conditioned on, plus the guide image identity, is committed as
+``desc["guide_frames"]`` in the same atomic write as the segment (new store) or
+by the exact-match reuse commit — never by approval and never from the review
+display.
+
+### The six test dispositions (one amend disposition with two expectations, five replacements)
+
+Six dispositions change an earlier expectation; each carries a named successor.
+Both mechanical amends were blocked on the D-1a spec correction and the plan's
+re-binding to the corrected spec hash, and both are now landed.
+
+| Disposition | Earlier expectation | Successor / delivered shape |
+|---|---|---|
+| Amend (mechanical, two expectations: M1 + M2) | M1: `tests/test_prompt_enhancement.py::test_data_model_is_frozen_with_the_contract_fields` (`:229`) expected the frozen `dataclasses.fields` tuples without the FL2VA members. M2: `tests/test_prompt_enhancement.py::test_published_constants_match_the_contract` (`:176`) pinned the carrier kind set. | M1 landed in place: `RequestClip` gains `frame_count`/`guides` and `SceneRequest` gains `schema_id`/`request_id`; the successor `test_fl2va_contract_fields_are_frozen_and_complete` (`tests/test_prompt_enhancement.py:3284`) pins the new field set and order independently and asserts the new value types are frozen. M2 landed additively: the original `CARRIER_KINDS` pin is unchanged and `FL2VA_CARRIER_KINDS` carries the Resume kind; successors `test_carrier_accepts_the_bounded_typed_pair_on_manual_and_automatic` and `test_carrier_refuses_partial_unknown_and_wrong_typed_members` (`tests/test_fl2va_record_head.py:872`, `:952`) plus `test_the_resume_carrier_shape_is_bounded` (`tests/test_fl2va_approval_admission.py:519`). |
+| Replace | `SCOPE_CASES` and its consumers (`tests/test_prompt_enhancement_flow.py:841/857`, `tests/test_prompt_regeneration_flow.py:2058`) expected FL2VA to be refused | the tuple is scoped per consumer; `test_scope_error_is_none_for_off_with_fl2va` (`tests/test_prompt_enhancement_flow.py:868`) keeps the explicit Off+FL2VA case; the positive dispatch is proven by `test_fl2va_dispatch_uses_fl2va_renderer_with_dormant_motion` and the unsupported cases by `test_unsupported_fl2va_inputs_spend_nothing` |
+| Replace | the prose-extraction and first-balanced-object parsing cases | exact-one-object parsing; successors `test_parse_keeps_envelope_one_fence_and_text_blocks` (`:2426`) and `test_strict_parse_rejects_prose_wrapped_and_two_objects` (`:2459`) |
+| Replace | Copy-to-source in `tests/prompt-enhancement.test.mjs:1119–1167` | clipboard-only Copy with no authored-text, cache, approval or head mutation; the delivered successor is the clipboard block inside `Proposed, Applied and Out of date land on exactly the clips they describe` (`tests/prompt-enhancement.test.mjs:1240`, clipboard assertions at `:1259–1271`), which keeps the unchanged prompts, reports the clipboard result, leaves Approve enabled and changes no label |
+| Replace | the absolute-overlay panel in `tests/prompt-enhancement.test.mjs:1617–1651` | in-flow layout; the delivered successor is `the PE region is in flow, the cards keep their scroll region and prompt state survives` (`tests/prompt-enhancement.test.mjs:1741`), with the scroll/selection persistence assertions carried in the same test and the geometry hit tests added by the isolated browser lane (step 13) |
+
+The closed-shape / unexpected-member carrier assertions are the fifth semantic
+replacement: the bounded FL2VA pair and the `resume` kind are accepted, while the
+unknown-member and never-echo refusals are kept.
+
+### Explicit non-changes
+
+- **No `PROJECT_FORMAT_VERSION` bump.** It stays `4` with
+  `PROJECT_SUPPORTED_VERSIONS = {1, 2, 3, 4}`; `guide_schema: 2` is the only new
+  per-clip member and there is no project migration to write or undo.
+  Compatibility is one-directional: this build reads every legacy project, but a
+  pre-iteration build ignores the member and may rewrite the rows as legacy.
+- **No new dependency.** `requirements.txt` is unchanged; the new code imports
+  the Python standard library and `node:` builtins only.
+- **No new public endpoint.** The working-state declaration uses the existing
+  internal `/h3_extender` state route; the queue submission carrier is still the
+  only place a provider request originates.
+- **No Ref2VA behaviour change beyond prose tolerance in the shared parser.**
+  Ref2VA keeps its request shape, its proposal record, its carrier values, its
+  action plan and its renderer; the shared parser's only Ref2VA-visible change is
+  that prose around the answer object is no longer tolerated (exact one object).
+- **No Motion-On change for Ref2VA.** MOTION: ON stays refused for Ref2VA prompt
+  enhancement exactly as before; the dormant Motion flag is inert only on the
+  FL2VA path.
+- **`LICENSE` and `THIRD_PARTY_NOTICE.md` are unchanged.**
+
+### Known limitations (CA-03)
+
+- **Downgrading a modern project is unsupported.** A pre-iteration build does not
+  know `guide_schema` and may rewrite the guide rows as legacy; keep the project
+  open in this build.
+- **First-from-Previous, Continue Existing Video, a Prompt Pack and Latent Refine
+  are refused on an enabled FL2VA action**, not deferred support.
+- **No multi-clip scheduling and no free-standing cut.** Scheduling is per clip:
+  no scene-level cut, transition or cross-clip beat grammar.
+- **No hybrid Ref2VA guides.** There is no guide concept on the Ref2VA path and
+  no Ref2VA slot redesign.
+- **No provider batching.** One request per action; clips are never batched into
+  one paid call.
+- **One fixed provider destination** and one credential variable; no custom base
+  URL and no second provider path.
+- **A provenance-less descriptor written after the migration is `unknown`** and
+  therefore a reuse miss: it is re-rendered once instead of being assumed equal.
+  The migration itself is one-time and idempotent, but it writes once on the
+  first load after the upgrade.
+- **No real-weights visual parity is claimed.** The acceptance lanes use a fake
+  transport, a fake sampler and a no-weight stand-in host; a real-weights run is
+  a separate, optional, non-gating user acceptance.

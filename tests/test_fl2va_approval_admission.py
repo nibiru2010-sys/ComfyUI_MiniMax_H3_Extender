@@ -15,6 +15,8 @@ synthetic: no network, no ComfyUI, no torch, no GPU and no real provider call.
 
 from __future__ import annotations
 
+import ast
+import dataclasses
 import hashlib
 import json
 import sys
@@ -1003,3 +1005,213 @@ def test_an_identical_bytes_regeneration_mints_a_new_generation(tmp_path, monkey
     assert renderer.calls == []
     assert len(transport.calls) == 2
     assert record_bytes(scene) == before
+
+
+# --------------------------------------------------------------------------------------
+# 7. the server-supplied project token and the guide-toggle route
+# --------------------------------------------------------------------------------------
+# The gap this section closes: the enhancement payload and the state readback never carried
+# the FL2VA head's own ``project_token``, while the internal state route requires it (the
+# readback refuses a token-less request and the POST refuses an empty one).  The browser
+# therefore learned the token from nowhere, kept the guide-ownership intent pending and
+# never sent its bounded context.  Both oracles drive the real route helpers directly - no
+# browser, no server process - and the token they POST is the one the server supplied.
+_ROUTE_FUNCTIONS = (
+    "_fl2va_state_payload",
+    "_fl2va_state_readback",
+    "_fl2va_state_declaration",
+    "_fl2va_guide_mode_toggle",
+    "_fl2va_guide_toggle_context",
+    "_fl2va_applied_mirror_rows",
+    "_anchor_frame_set",
+    "pin_fixed_frame",
+)
+
+
+def route_namespace(*, applied=None):
+    """The real readback/declaration/toggle helpers, host-free.
+
+    Only the two host seams are injected: the committed FL2VA manifest descriptor (the
+    applied-frame authority a real cache would hold) and the module's own guide-id bound.
+    The per-owner transaction, the record store, the token comparison and the pin all run
+    for real.
+    """
+    tree = flow.module_tree()
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in _ROUTE_FUNCTIONS
+    ]
+    missing = set(_ROUTE_FUNCTIONS) - {node.name for node in nodes}
+    assert not missing, f"extender.py lost the state-route helpers: {sorted(missing)}"
+    namespace = dict(flow.NS)
+    namespace["dataclasses"] = dataclasses
+
+    def descriptor(owner, clip_id):
+        if applied is None or str(applied.get("clip_id")) != str(clip_id):
+            return None
+        return dict(applied)
+
+    namespace["_fl2va_manifest_descriptor"] = descriptor
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_GUIDE_ID_MAX_CHARS"
+            for target in node.targets
+        ):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "extender.py", "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "extender.py", "exec"), namespace)
+    return namespace
+
+
+def toggle_context(record, *, guide_id="g3", fingerprint="c" * 64):
+    """The one bounded toggle context a displayed FL2VA review row builds, verbatim."""
+    entry = next(item for item in record.entries if str(item.clip_id) == "clip_1")
+    guide = next(row for row in entry.guides if str(row.guide_id) == guide_id)
+    return {
+        "clip_id": str(entry.clip_id),
+        "guide_id": str(guide.guide_id),
+        "image_id": str(guide.frame_asset),
+        "authored_frame": int(guide.authored_frame_idx),
+        "frame_count": int(entry.frame_count),
+        "revision": int(record.head_revision),
+        "fingerprint": str(fingerprint),
+    }
+
+
+def applied_descriptor(context, *, frame_idx=263):
+    """The committed FL2VA manifest descriptor whose applied frame a Fixed toggle pins."""
+    return {
+        "clip_id": context["clip_id"],
+        "first_frame": True,
+        "last_frame": True,
+        "guide_frames": {
+            context["guide_id"]: {
+                "frame_idx": int(frame_idx),
+                "image_id": context["image_id"],
+            }
+        },
+    }
+
+
+def test_the_payload_and_the_readback_carry_the_minted_project_token(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips)
+    transport = flow.Fl2vaTransport()
+    result = prepare(scene, transport, revision=0, fingerprint=flow.fl2va_fingerprint(clips))
+    stored = the_record(scene)
+    state = scene.state(result)
+
+    # The execution payload the browser already adopts is the client's supply path.
+    assert "project_token" in state, (
+        "the enhancement payload carries no project token, so the guide-ownership toggle "
+        "can never POST: it has nothing to send"
+    )
+    assert state["project_token"] == stored.project_token
+    # It is the head's own minted continuity binding, never a second identity scheme.
+    assert len(stored.project_token) == 2 * pe.FL2VA_PROJECT_TOKEN_BYTES
+    assert state["project_token"] != state["approval_token"]
+
+    # The state readback returns the same member for the owner that presents the token.
+    namespace = route_namespace()
+    status, readback = namespace["_fl2va_state_readback"](
+        scene.cache, OWNER, state["project_token"]
+    )
+    assert status == 200 and readback["bound"] is True
+    assert "project_token" in readback, (
+        "the state readback carries no project token, so a reload can never recover it"
+    )
+    assert readback["project_token"] == stored.project_token
+
+    # ...while the paths that deliberately keep their pre-change shape stay unchanged.
+    assert "project_token" not in flow.NS["_enhancement_payload"](
+        mode="review_first", status="ready"
+    ), "the Ref2VA payload gained a member"
+    assert "project_token" not in namespace["_fl2va_state_payload"](None)
+
+
+def test_a_guide_toggle_posts_with_the_token_the_server_supplied(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips)
+    transport = flow.Fl2vaTransport()
+    result = prepare(scene, transport, revision=0, fingerprint=flow.fl2va_fingerprint(clips))
+    stored = the_record(scene)
+    context = toggle_context(stored)
+    namespace = route_namespace(applied=applied_descriptor(context))
+    declaration = namespace["_fl2va_state_declaration"]
+
+    # The client sends exactly what the server gave it, on the path it already returns.
+    token = str(scene.state(result).get("project_token") or "")
+    assert token == stored.project_token, (
+        "the server supplied no project token, so the toggle can only be refused (the "
+        f"client sent {token!r})"
+    )
+
+    status, answer = declaration(
+        scene.cache,
+        {"owner_id": OWNER, "project_token": token, "guide_toggle": context},
+    )
+    assert status == 200, answer
+    assert answer["ok"] is True
+    assert answer["changed"] is True
+    assert answer["revision"] == stored.head_revision + 1
+    assert answer["guide_updates"] == [
+        {"guide_id": context["guide_id"], "authored_frame": 263}
+    ], "the toggle did not pin the committed applied frame the descriptor holds"
+
+    after = pe.read_fl2va_record(scene.cache, OWNER)
+    assert after.head_revision == stored.head_revision + 1
+    assert after.fingerprint == context["fingerprint"]
+    assert after.project_token == stored.project_token, "the toggle minted a second identity"
+    pinned = next(
+        row for row in after.entries[0].guides if str(row.guide_id) == context["guide_id"]
+    )
+    assert int(pinned.authored_frame_idx) == 263
+
+    # A wrong token is still refused and writes nothing.
+    before = record_bytes(scene)
+    status, answer = declaration(
+        scene.cache,
+        {
+            "owner_id": OWNER,
+            "project_token": "f" * 32,
+            "guide_toggle": toggle_context(after),
+        },
+    )
+    assert status == 409
+    assert answer == {"ok": False, "reason": "foreign_project"}
+    assert record_bytes(scene) == before
+
+    # An absent token is refused before the toggle is even resolved.
+    status, answer = declaration(
+        scene.cache,
+        {"owner_id": OWNER, "guide_toggle": toggle_context(after)},
+    )
+    assert status == 400 and answer["ok"] is False
+    assert "project token" in answer["error"]
+    assert record_bytes(scene) == before
+
+
+def test_the_project_token_gates_the_route_and_never_authorizes_a_render(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips)
+    transport = flow.Fl2vaTransport()
+    prepare(scene, transport, revision=0, fingerprint=flow.fl2va_fingerprint(clips))
+    stored = the_record(scene)
+    token = stored.project_token
+
+    # The token is not one of the digests that admit a render.
+    assert token not in flow.NS["_fl2va_admission_values"](stored)
+    assert token != pe.fl2va_approval_token(stored)
+    # ...and submitting it as an approval is refused as a malformed carrier: it can never
+    # stand in for a reviewed approval.
+    with pytest.raises(pe.ConfigurationError) as info:
+        scene.call(
+            mode="review_first",
+            generation_mode="fl2va",
+            transport=transport,
+            approval=token,
+            env=flow.RaisingEnv(),
+        )
+    assert info.value.category == "carrier"
+    assert scene.renderer.calls == []
+    assert len(transport.calls) == 1, "the refusal spent no provider call"

@@ -5979,6 +5979,12 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
     ``previous_proposal`` (labelled and never approvable) and ``resume_available``.  Every
     member is a closed-vocabulary token, an integer or an opaque digest - never prompt text
     beyond the already-sanctioned entries, never a provider body, path or credential.
+
+    ``project_token`` is that head's own server-minted continuity binding, published so the
+    browser can present it on the internal state route (a guide-ownership toggle cannot be
+    sent without it) from a path the server already returns.  It is empty when nothing is
+    bound, it is **not** a second identity scheme and it authorizes nothing here: it gates
+    one internal route, while a render is admitted only by the revision-bound approval token.
     """
     labels = _enhancement_clip_labels(clips)
     rows = []
@@ -6150,6 +6156,11 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
         view["approval_token"] = (
             _fl2va_approval_token(current) if current is not None else ""
         )
+        # The head's own project token: the browser presents it on the internal state route
+        # (the guide-ownership toggle cannot be sent without it), so it is published here on
+        # the path the execution already returns.  Empty when nothing is bound; it mints no
+        # second identity and it authorizes no render - only the approval token above does.
+        view["project_token"] = str(stored.project_token) if stored is not None else ""
         view["snapshot_id"] = (
             (pe.resume_id(stored) or None) if stored is not None else None
         )
@@ -6218,6 +6229,7 @@ def _enhancement_ui_state(base_state, payload):
         "revision",
         "approval_generation",
         "approval_token",
+        "project_token",
         "snapshot_id",
         "requested_clip_ids",
         "previous_proposal",
@@ -11464,12 +11476,14 @@ def _fl2va_state_payload(record, *, changed=None):
             "action_state": str(record.action_state),
         }
         # The typed readback members the browser adopts on load/reload: the revision-bound
-        # approval token, the current fingerprint, the resume snapshot identity (``None``
-        # means the Resume control is disabled) and the closed plan state.  They are all
-        # closed-vocabulary tokens or opaque digests - no prompt text, path or credential -
-        # and the unbound answer above deliberately keeps its pre-change shape.
+        # approval token, the head's own project token (the one the guide-ownership toggle
+        # must present on this route), the current fingerprint, the resume snapshot identity
+        # (``None`` means the Resume control is disabled) and the closed plan state.  They are
+        # all closed-vocabulary tokens or opaque digests - no prompt text, path or credential
+        # - and the unbound answer above deliberately keeps its pre-change shape.
         view["fingerprint"] = str(record.fingerprint)
         view["approval_token"] = pe.fl2va_approval_token(record)
+        view["project_token"] = str(record.project_token)
         view["snapshot_id"] = pe.resume_id(record) or None
         state = str(record.action_state)
         view["plan_state"] = state if state in pe.FL2VA_PLAN_STATES else "stale"
