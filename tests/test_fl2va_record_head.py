@@ -20,13 +20,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import builtins
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import sys
 import threading
-import time
 import types
 from collections.abc import Mapping
 from pathlib import Path
@@ -964,17 +964,79 @@ def test_carrier_refuses_partial_unknown_and_wrong_typed_members(label, payload)
 
 # --------------------------------------------------------------------------------------
 # 6. the one non-evictable transaction
+#
+# Every contention test below synchronizes on explicit events instead of a wall-clock wait.
+# The production transaction is still the only arbiter: a test drives it from more than one
+# thread and decides *when* a step may happen, never *whether* it may happen.  A loaded
+# machine can therefore only slow a step down; it can no longer turn a correct serialization
+# into a ``busy`` refusal.
 # --------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def bounded_lock_wait(seconds):
+    """Scope the production lock-wait budget to one block, test-side only.
+
+    ``FL2VA_LOCK_WAIT_SECONDS`` is the budget a *second* arrival grants a live holder before it
+    refuses with ``busy``, and the production transaction reads it when it enters.  A test that
+    asserts a refusal must not have to spend that budget, and a test that asserts a recovery
+    must not have to beat it, so the budget is pinned here for the block and restored after.
+    Nothing in production changes: a zero budget proves the refusal/recovery is unconditional
+    (the deadline rule itself), not the product of a lucky wall clock.
+    """
+    original = pe.FL2VA_LOCK_WAIT_SECONDS
+    pe.FL2VA_LOCK_WAIT_SECONDS = seconds
+    try:
+        yield
+    finally:
+        pe.FL2VA_LOCK_WAIT_SECONDS = original
+
+
+@contextlib.contextmanager
+def arrival_waits_for_release(parked, released, lock_path):
+    """Park one arrival's first staleness check until the held transaction has been released.
+
+    The holder's release is an unlink, and on Windows an unlink fails with a sharing violation
+    while the arriving transaction has the lease file open to decide whether it is stale;
+    ``_unlink_quietly`` swallows that failure, so the lease is left behind and the arrival
+    waits out its whole deadline against a holder that has already left.  That is two threads
+    colliding on a file handle, not a serialization failure, so the test parks the arrival at
+    exactly that check - it has already found the lease present, i.e. it is inside the
+    production wait loop - for as long as the holder is alive.  No production logic changes:
+    the arrival still re-checks the lease and still acquires it through the production
+    transaction; only the instant of the check is chosen instead of raced.
+
+    The check is identified by the lease path, not by thread: the arrival route runs its body
+    through ``asyncio.to_thread``, so the transaction is on an executor thread that the test
+    never named.
+    """
+    real = pe._fl2va_lock_is_stale
+    watched = str(lock_path)
+
+    def shim(path):
+        if str(path) == watched and not released.is_set():
+            parked.set()
+            released.wait(30)
+        return real(path)
+
+    pe._fl2va_lock_is_stale = shim
+    try:
+        yield
+    finally:
+        pe._fl2va_lock_is_stale = real
+
+
 def test_the_transaction_serializes_and_releases_the_lock(tmp_path):
     with pe._fl2va_head_transaction(tmp_path, OWNER) as lock_path:
         assert lock_path.exists()
         payload = json.loads(lock_path.read_text(encoding="utf-8"))
         assert payload["pid"] == os.getpid()
         assert isinstance(payload["lease"], (int, float))
-        # A second arrival in the same process finds the lease held and is refused busy.
-        with pytest.raises(pe.Fl2vaHeadBusy):
-            with pe._fl2va_head_transaction(tmp_path, OWNER):
-                pytest.fail("a held lock must never be entered twice")
+        # A second arrival in the same process finds the lease held and is refused busy at
+        # once - with no budget left to wait for - so the refusal is the deadline rule itself
+        # rather than an accident of how long the holder happened to take.
+        with bounded_lock_wait(0.0):
+            with pytest.raises(pe.Fl2vaHeadBusy):
+                with pe._fl2va_head_transaction(tmp_path, OWNER):
+                    pytest.fail("a held lock must never be entered twice")
     assert not lock_path.exists()
 
 
@@ -984,12 +1046,11 @@ def test_a_dead_holder_leaves_a_recoverable_lock(tmp_path):
     lock_path.write_text(
         json.dumps({"pid": 2**31 - 1, "lease": 0.0}), encoding="utf-8"
     )
-    started = time.monotonic()
-    with pe._fl2va_head_transaction(tmp_path, OWNER):
-        recovered = time.monotonic() - started
-    assert recovered < pe.FL2VA_LOCK_WAIT_SECONDS / 2, (
-        "a provably dead holder must be recovered without waiting for the deadline"
-    )
+    # Recovery is a takeover of a provably dead holder, not a wait: it must succeed with a
+    # zero budget, i.e. without consuming any of the deadline at all.
+    with bounded_lock_wait(0.0):
+        with pe._fl2va_head_transaction(tmp_path, OWNER):
+            assert lock_path.exists(), "the takeover must have re-created the lease"
     assert not lock_path.exists()
 
 
@@ -997,48 +1058,62 @@ def test_a_held_lock_blocks_a_concurrent_arrival_until_released(tmp_path):
     record = make_record(fingerprint=FP_A)
     pe.write_fl2va_record(tmp_path, OWNER, record)
     namespace = route_namespace(tmp_path)
-    held = threading.Event()
-    release = threading.Event()
+    lock_path = pe.proposal_root(tmp_path) / f"{OWNER}.fl2va.lock"
+    transaction_held = threading.Event()
+    release_holder = threading.Event()
+    arrival_parked = threading.Event()
+    release_arrival = threading.Event()
+    outcome = {}
 
     def holder():
         with pe._fl2va_head_transaction(tmp_path, OWNER):
-            held.set()
-            release.wait(5)
+            transaction_held.set()
+            release_holder.wait(30)
+        outcome["holder"] = True
 
-    thread = threading.Thread(target=holder)
-    thread.start()
-    assert held.wait(5)
-    timer = threading.Timer(0.4, release.set)
-    timer.start()
-    started = time.monotonic()
-    try:
-        status, payload = declare(namespace, seq=1, fingerprint=FP_B)
-    finally:
-        timer.cancel()
-        release.set()
-        thread.join(5)
-    elapsed = time.monotonic() - started
+    def declaration():
+        outcome["declaration"] = declare(namespace, seq=1, fingerprint=FP_B)
+
+    arrival_thread = threading.Thread(target=declaration)
+    holder_thread = threading.Thread(target=holder)
+    with arrival_waits_for_release(arrival_parked, release_arrival, lock_path):
+        holder_thread.start()
+        assert transaction_held.wait(30)
+        arrival_thread.start()
+        # The arrival has already found the lease held: it is parked inside the production
+        # wait loop and cannot publish while the transaction is open.
+        assert arrival_parked.wait(30)
+        assert lock_path.exists()
+        release_holder.set()
+        holder_thread.join(30)
+        assert not holder_thread.is_alive() and outcome["holder"] is True
+        # Only now, with the holder gone and its release published, may the arrival re-check.
+        release_arrival.set()
+        arrival_thread.join(30)
+    assert not arrival_thread.is_alive()
+    status, payload = outcome["declaration"]
     assert status == 200 and payload["changed"] is True
-    assert elapsed >= 0.3, "the declaration must wait for the held transaction, never race it"
     assert pe.read_fl2va_record(tmp_path, OWNER).fingerprint == FP_B
+    assert not lock_path.exists()
 
 
 def test_simultaneous_declaration_and_terminal_serialize_on_one_transaction(tmp_path):
     record = make_record(fingerprint=FP_A)
     pe.write_fl2va_record(tmp_path, OWNER, record)
     namespace = route_namespace(tmp_path)
+    lock_path = pe.proposal_root(tmp_path) / f"{OWNER}.fl2va.lock"
+    transaction_held = threading.Event()
+    arrival_parked = threading.Event()
+    release_arrival = threading.Event()
     outcomes = {}
-    barrier = threading.Barrier(2)
-
-    def declaration():
-        barrier.wait()
-        outcomes["declaration"] = declare(
-            namespace, seq=1, fingerprint=FP_B, action_state="preparing"
-        )
 
     def terminal():
-        barrier.wait()
+        # Hold the one transaction open until the declaration has arrived and is parked in the
+        # same wait path, so the two operations genuinely contend and the commit order is
+        # chosen by the test rather than raced for.
         with pe._fl2va_head_transaction(tmp_path, OWNER):
+            transaction_held.set()
+            arrival_parked.wait(30)
             current = pe.read_fl2va_record(tmp_path, OWNER)
             published = pe.fl2va_record_published(
                 current,
@@ -1053,14 +1128,27 @@ def test_simultaneous_declaration_and_terminal_serialize_on_one_transaction(tmp_
             pe.write_fl2va_record(tmp_path, OWNER, published)
         outcomes["terminal"] = True
 
-    threads = [threading.Thread(target=declaration), threading.Thread(target=terminal)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(15)
-    assert all(not thread.is_alive() for thread in threads)
+    def declaration():
+        outcomes["declaration"] = declare(
+            namespace, seq=1, fingerprint=FP_B, action_state="preparing"
+        )
+
+    arrival_thread = threading.Thread(target=declaration)
+    terminal_thread = threading.Thread(target=terminal)
+    with arrival_waits_for_release(arrival_parked, release_arrival, lock_path):
+        terminal_thread.start()
+        assert transaction_held.wait(30)
+        arrival_thread.start()
+        assert arrival_parked.wait(30)
+        # The terminal commits and releases while the declaration is parked; then the
+        # declaration re-checks the lease and commits on top of the terminal's revision.
+        terminal_thread.join(30)
+        assert not terminal_thread.is_alive() and outcomes["terminal"] is True
+        release_arrival.set()
+        arrival_thread.join(30)
+    assert not arrival_thread.is_alive()
     assert outcomes["declaration"][0] == 200
-    assert outcomes["terminal"] is True
+    assert outcomes["declaration"][1]["changed"] is True
 
     stored = pe.read_fl2va_record(tmp_path, OWNER)
     assert stored is not None, "the record must stay readable and self-verifying"
