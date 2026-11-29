@@ -31,6 +31,7 @@ for entry in (str(ROOT), str(TESTS_DIR)):
         sys.path.insert(0, entry)
 
 import fl2va_fixtures as fx  # noqa: E402
+import fl2va_host_standin as host_standin  # noqa: E402
 import prompt_enhancement as pe  # noqa: E402
 
 # The shared standalone harness (the AST-extracted enabled path, the synthetic Scene, the
@@ -1215,3 +1216,300 @@ def test_the_project_token_gates_the_route_and_never_authorizes_a_render(tmp_pat
     assert info.value.category == "carrier"
     assert scene.renderer.calls == []
     assert len(transport.calls) == 1, "the refusal spent no provider call"
+
+
+# --------------------------------------------------------------------------------------
+# 8. the interrupted Full Batch settlement (the Resume producer)
+# --------------------------------------------------------------------------------------
+# The gap this section closes: nothing persisted an interrupted action state after an
+# interrupted Full Batch, so the readback could only ever report ``ready``/``applied`` and
+# the Resume control could never appear from a real interruption (a browser checkpoint flag
+# is not the admitted snapshot, and the snapshot is written before the first sample yet no
+# closed state said "interrupted").  The oracles drive the real ``_extend_enhanced`` path
+# through the stand-in host: the real admission, the real renderer, the real record store and
+# the real readback.  The provider boundary is the synthetic transport; every fixture is
+# synthetic and no byte leaves the run's temporary root.
+def host_roster():
+    """The canonical two-clip FL2VA roster (Fixed + movable guide rows on both clips)."""
+    return fx.fl2va_clips("both")
+
+
+def host_fingerprint(host, clips, *, mode="review_first"):
+    """The authored-input fingerprint the execution path recomputes, from the host's values."""
+    facts = host.enhancement["_enhancement_fl2va_facts"](
+        clips=clips,
+        assignments=[],
+        refs=(),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+    )
+    authored = host.enhancement["_enhancement_fl2va_authored_inputs"](
+        mode=mode,
+        brief=host.brief,
+        system_prompt=host.system_prompt,
+        model=host.model,
+        clips=clips,
+        facts=facts,
+    )
+    return pe.fl2va_input_fingerprint(**authored)
+
+
+def host_carrier(host, clips, *, kind="prepare", nonce, revision=0):
+    """One typed FL2VA submission carrier (the head revision and the authored fingerprint)."""
+    return json.dumps(
+        {
+            "kind": str(kind),
+            "scope": "all",
+            "nonce": str(nonce),
+            "revision": int(revision),
+            "fingerprint": host_fingerprint(host, clips),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def resume_carrier(host, record):
+    """One explicit Resume carrier: the persisted snapshot identity, revision and fingerprint."""
+    return json.dumps(
+        {
+            "kind": "resume",
+            "snapshot": pe.resume_id(record),
+            "revision": int(record.head_revision),
+            "fingerprint": host_fingerprint(host, host.clips),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def interrupted_host(tmp_path, *, script):
+    """A stand-in host whose real ``_extend_fl2va`` runs the enhanced handoff.
+
+    ``script`` answers each poll of the Full Batch interrupt control in order (an empty
+    script is the never-interrupted run).
+    """
+    transport = flow.Fl2vaTransport()
+    host = host_standin.standin_host(tmp_path, clips=host_roster(), transport=transport)
+    # The adapter reaches the renderer through the instance, exactly as the node class does.
+    host.instance._extend_fl2va = (
+        lambda **kwargs: host.fl2va_renderer(host.instance, **kwargs)
+    )
+    pending = list(script)
+
+    def interrupt_requested(*args, **kwargs):
+        return bool(pending.pop(0)) if pending else False
+
+    host.fl2va_namespace["full_batch_interrupt_requested"] = interrupt_requested
+    return host, transport
+
+
+def count_interrupted_writes(monkeypatch):
+    """Count the record writes that *transition* the head into ``interrupted``.
+
+    A write that merely carries an already-interrupted state (a mirror refresh, say) is not
+    a new interrupted settlement, so the count answers "how many times did this state get
+    written", not "how many record writes happened at all".
+    """
+    writes = []
+    original = pe.write_fl2va_record
+
+    def counting(cache_root, owner_id, record):
+        previous = pe.read_fl2va_record(cache_root, owner_id)
+        if str(record.action_state) == "interrupted" and (
+            previous is None or str(previous.action_state) != "interrupted"
+        ):
+            writes.append(record)
+        return original(cache_root, owner_id, record)
+
+    monkeypatch.setattr(pe, "write_fl2va_record", counting)
+    return writes
+
+
+def publish_review(host, transport):
+    """One real Prepare on the enhanced path: the admitted review an approval renders."""
+    outcome = host.run(
+        action="prepare",
+        approval=host_carrier(host, host.clips, nonce="ca03-interrupt-prepare"),
+        generation_mode="fl2va",
+        clips=host.clips,
+        transport=transport,
+    )
+    record = pe.read_fl2va_record(host.cache_root, host.owner)
+    assert outcome.kind == "blocked", outcome.error
+    assert outcome.state.get("plan_state") == "ready", outcome.state
+    assert record is not None and record.entries, "the Prepare published no review"
+    return record
+
+
+def approve(host, transport, record):
+    """One admitted approval: the renderer runs the approved bundle."""
+    return host.run(
+        approval=fx.approval_carrier(pe.fl2va_approval_token(record)),
+        generation_mode="fl2va",
+        clips=host.clips,
+        transport=transport,
+    )
+
+
+def resume(host, transport, record):
+    """One explicit Resume against the persisted snapshot."""
+    return host.run(
+        approval=resume_carrier(host, record),
+        generation_mode="fl2va",
+        clips=host.clips,
+        transport=transport,
+    )
+
+
+def test_an_interrupted_full_batch_persists_the_interrupted_readback(tmp_path, monkeypatch):
+    host, transport = interrupted_host(tmp_path, script=[True])
+    try:
+        writes = count_interrupted_writes(monkeypatch)
+        published = publish_review(host, transport)
+        head = (
+            int(published.head_revision),
+            str(published.record_identity),
+            int(published.approval_generation),
+        )
+        outcome = approve(host, transport, published)
+
+        assert len(host.sampler.calls) == 1, "the interrupt did not stop the batch"
+        assert outcome.state.get("checkpoint_interrupted") is True
+
+        # The persisted action state, under the one owner-scoped head transaction.
+        record = pe.read_fl2va_record(host.cache_root, host.owner)
+        assert record is not None
+        assert record.action_state == "interrupted", (
+            "an interrupted Full Batch persisted no interrupted action state, so the "
+            "readback can only report ready/applied and Resume can never appear"
+        )
+        assert (
+            int(record.head_revision),
+            str(record.record_identity),
+            int(record.approval_generation),
+        ) == head, "the interrupted settlement advanced the head or minted an identity"
+        assert record.project_token == published.project_token
+        assert record.entries == published.entries
+        snapshot = pe.resume_id(record)
+        assert snapshot, "the interrupted readback carries no recoverable snapshot"
+        assert len(writes) == 1, "the interrupted state was written more than once"
+
+        # The readback the client loads from reports the closed interrupted plan state and
+        # the same snapshot identity, which is what enables the Resume control.
+        namespace = route_namespace()
+        status, readback = namespace["_fl2va_state_readback"](
+            host.cache_root, host.owner, record.project_token
+        )
+        assert status == 200 and readback["bound"] is True, readback
+        assert readback["action_state"] == "interrupted"
+        assert readback["plan_state"] == "interrupted"
+        assert readback["snapshot_id"] == snapshot
+
+        # ...and the execution payload the run settles on carries the same members, so a
+        # client that never re-reads can still offer Resume from this execution.
+        assert outcome.state.get("plan_state") == "interrupted"
+        assert outcome.state.get("snapshot_id") == snapshot
+        assert outcome.state.get("resume_available") is True
+    finally:
+        host.close()
+
+
+def test_a_completed_full_batch_does_not_persist_an_interrupted_state(tmp_path, monkeypatch):
+    host, transport = interrupted_host(tmp_path, script=[])
+    try:
+        writes = count_interrupted_writes(monkeypatch)
+        published = publish_review(host, transport)
+        outcome = approve(host, transport, published)
+
+        assert len(host.sampler.calls) == 2, "the completed batch skipped a clip"
+        assert outcome.state.get("checkpoint_interrupted") is False
+        record = pe.read_fl2va_record(host.cache_root, host.owner)
+        assert record is not None and record.action_state == "ready", (
+            "a completed render changed the persisted action state"
+        )
+        assert writes == [], "a completed render settled an interrupted state"
+        # A completed render is the applied arm of the ready -> generating -> applied cycle.
+        assert outcome.state.get("plan_state") == "applied", outcome.state
+        namespace = route_namespace()
+        status, readback = namespace["_fl2va_state_readback"](
+            host.cache_root, host.owner, record.project_token
+        )
+        assert status == 200, readback
+        assert readback["plan_state"] != "interrupted"
+    finally:
+        host.close()
+
+
+def test_a_refused_action_still_settles_nothing(tmp_path, monkeypatch):
+    host, transport = interrupted_host(tmp_path, script=[])
+    try:
+        writes = count_interrupted_writes(monkeypatch)
+        published = publish_review(host, transport)
+        before = pe.fl2va_record_path(host.cache_root, host.owner).read_bytes()
+
+        # A deliberate regeneration the provider refuses: no publication, no render, and
+        # therefore no interrupted settlement (the refusal is not an interrupt).
+        refusing = ScriptedTransport(lambda body: refusal_body(body, reason="safety"))
+        outcome = host.run(
+            approval=host_carrier(
+                host,
+                host.clips,
+                kind="regenerate",
+                nonce="ca03-interrupt-refused",
+                revision=published.head_revision,
+            ),
+            generation_mode="fl2va",
+            clips=host.clips,
+            transport=refusing,
+        )
+        assert outcome.state.get("plan_state") == "refused", outcome.state
+        assert outcome.state.get("enhancement_status") == "refused"
+        assert len(refusing.calls) == 1, "the one deliberate provider call was not spent"
+        assert host.sampler.calls == [], "a refusal reached the renderer"
+        assert pe.fl2va_record_path(host.cache_root, host.owner).read_bytes() == before
+        assert writes == [], "a refusal settled an interrupted state"
+    finally:
+        host.close()
+
+
+def test_a_repeated_interrupt_does_not_multiply_the_write(tmp_path, monkeypatch):
+    host, transport = interrupted_host(tmp_path, script=[True, True])
+    try:
+        writes = count_interrupted_writes(monkeypatch)
+        published = publish_review(host, transport)
+        first = approve(host, transport, published)
+        assert first.state.get("plan_state") == "interrupted"
+
+        interrupted = pe.read_fl2va_record(host.cache_root, host.owner)
+        snapshot = pe.resume_id(interrupted)
+        assert snapshot
+        assert len(writes) == 1, "the first interrupt wrote the state more than once"
+        head = (
+            int(interrupted.head_revision),
+            str(interrupted.record_identity),
+            int(interrupted.approval_generation),
+        )
+
+        # One explicit Resume: admitted from the persisted snapshot, then interrupted again.
+        # An interrupted resume is not a successful one, so it neither writes a second
+        # interrupted state nor clears the snapshot that makes the run recoverable.
+        second = resume(host, transport, interrupted)
+        assert second.state.get("checkpoint_interrupted") is True
+        assert second.state.get("plan_state") == "interrupted"
+        assert second.state.get("snapshot_id") == snapshot
+        assert second.state.get("resume_available") is True
+
+        after = pe.read_fl2va_record(host.cache_root, host.owner)
+        assert (
+            int(after.head_revision),
+            str(after.record_identity),
+            int(after.approval_generation),
+        ) == head, "the repeated interrupt advanced the head or minted an identity"
+        assert after.action_state == "interrupted"
+        assert pe.resume_id(after) == snapshot, "an interrupted resume dropped its snapshot"
+        assert len(writes) == 1, "a repeated interrupt multiplied the interrupted write"
+    finally:
+        host.close()

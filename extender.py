@@ -6992,13 +6992,20 @@ def _fl2va_plan_state(value, *, automatic=False):
 
     ``ready`` is deliberately not a member of the Automatic set: an Automatic payload maps a
     ready/no-work pass to ``automatic-idle`` and never invents an ``automatic-ready``.
+    The renderer's terminal ``done`` status is the applied arm of the plan cycle
+    (``ready -> generating -> applied|interrupted``); ``done`` itself is not a member of the
+    closed persisted set, so a completed render lands ``applied``.
     """
     token = str(value or "").strip()
+    if token == "done":
+        token = "applied"
     if automatic:
         base = token[len("automatic-"):] if token.startswith("automatic-") else token
         allowed = {name[len("automatic-"):] for name in pe.FL2VA_AUTOMATIC_PLAN_STATES}
         if base == "ready":
             base = "idle"
+        elif base == "done":
+            base = "applied"
         return "automatic-" + base if base in allowed else "automatic-stale"
     return token if token in pe.FL2VA_PLAN_STATES else "stale"
 
@@ -8951,9 +8958,72 @@ def _extend_enhanced(
                 )
             raise
         if fl2va_request:
-            # A successful Resume clears its snapshot in the head's own atomic write; a
-            # non-resume decision has nothing to clear and the call is a no-op.
-            _fl2va_resume_finish(cache_root=cache_root, owner=owner, decision=decision)
+            # The renderer reports whether the Full Batch stopped on the interrupt control in
+            # its own UI state.  An interrupted enhanced execution settles the one closed
+            # ``interrupted`` action state on the persisted head - at most one record write,
+            # under the owner-scoped head transaction, carrying every other member
+            # byte-identically (no head advance, no minted identity) - and the payload the
+            # client is already holding is settled from that same record, so Resume is offered
+            # from this execution and from the readback alike.  A state that is already
+            # ``interrupted`` (a repeated interrupt, or a resumed run interrupted again) finds
+            # the work done and writes nothing, and a repeat interrupt can never multiply it.
+            ui = render_result.get("ui") if isinstance(render_result, Mapping) else None
+            rows = ui.get("h3_extender_state") if isinstance(ui, Mapping) else None
+            first = rows[0] if isinstance(rows, (list, tuple)) and rows else None
+            interrupted = bool(
+                isinstance(first, Mapping) and first.get("checkpoint_interrupted")
+            )
+            if interrupted:
+                try:
+                    with pe._fl2va_head_transaction(cache_root, owner):
+                        settled = pe.read_fl2va_record(cache_root, owner)
+                        if (
+                            settled is not None
+                            and str(settled.action_state) != "interrupted"
+                        ):
+                            settled = pe.Fl2vaRecord(
+                                schema=settled.schema,
+                                mode=settled.mode,
+                                schema_id=settled.schema_id,
+                                project_token=settled.project_token,
+                                head_revision=int(settled.head_revision),
+                                record_identity=settled.record_identity,
+                                approval_generation=int(settled.approval_generation),
+                                action_state="interrupted",
+                                fingerprint=settled.fingerprint,
+                                coverage=tuple(settled.coverage),
+                                entries=tuple(settled.entries),
+                                applied=dict(settled.applied or {}),
+                                snapshot=settled.snapshot,
+                                processed_request_ids=tuple(
+                                    settled.processed_request_ids
+                                ),
+                                last_declaration_seq=int(settled.last_declaration_seq),
+                            )
+                            pe.write_fl2va_record(cache_root, owner, settled)
+                except pe.EnhancementError:
+                    # The batch checkpoint is already durable: an unpersisted marker only
+                    # means Resume is not offered for this run, never that the render failed.
+                    settled = None
+                # An interrupted Resume is not a successful one: release the in-flight
+                # reservation and keep the snapshot recoverable for the next explicit Resume.
+                _fl2va_resume_release(
+                    cache_root=cache_root, owner=owner, decision=decision
+                )
+                snapshot = pe.resume_id(settled) if settled is not None else ""
+                payload = dict(payload or {})
+                payload["plan_state"] = _fl2va_plan_state(
+                    "interrupted",
+                    automatic=_enhancement_mode(payload.get("enhancement_mode"))
+                    == pe.MODE_AUTOMATIC,
+                )
+                payload["snapshot_id"] = snapshot or None
+                payload["resume_available"] = bool(snapshot)
+            else:
+                # A completed render is the applied arm of ready -> generating -> applied and
+                # writes no action state; a successful Resume clears its snapshot in the
+                # head's own atomic write (a no-op for a non-resume decision).
+                _fl2va_resume_finish(cache_root=cache_root, owner=owner, decision=decision)
         return _enhancement_render_result(render_result, payload)
 
     segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
