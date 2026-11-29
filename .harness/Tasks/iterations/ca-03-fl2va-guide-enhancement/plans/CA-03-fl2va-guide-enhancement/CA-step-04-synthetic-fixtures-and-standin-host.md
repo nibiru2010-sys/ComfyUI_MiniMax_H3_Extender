@@ -1,0 +1,139 @@
+# Step 04 — Shared synthetic fixture harness and the isolated stand-in host
+
+## Step metadata
+
+- Plan step: 4 (id `CA03-04`)
+- Wave: 1 (pure contract layer — this step is the plan's single `Harness-change` owner for the Python lane)
+- Complexity: `standard`
+- Touches: `tests/fl2va_fixtures.py`, `tests/fl2va_host_standin.py`, `tests/test_fl2va_fixtures.py`
+- Depends on: none
+- Dependency reason: —
+- Parallel: runs in the same dispatch as step 01 (disjoint files)
+
+## Objective
+
+Create the test-only infrastructure every later FL2VA oracle consumes — a fake transport, fake loader/conditioner/sampler spies, the synthetic two-clip First/Last/guide fixture with the in-repo expected frame pairs, the two request-limit boundary fixtures, and one isolated stand-in host that materialises a throwaway user/cache/temp root and a generated workflow/config inside the run temp directory. No production file is created or modified by this step.
+
+## Implementation Details
+
+Everything here is test infrastructure owned by the suite: no product import beyond `prompt_enhancement` (and `fl2va_engine`/`extender` helpers only through the same AST-extraction or double-substitution idioms the sibling modules already use), no network, no GPU, no weights, no user content, no real credential. Children are never spawned by this step; the stand-in host runs in-process so its verdict is deterministic.
+
+### File: tests/fl2va_fixtures.py (create)
+
+A plain importable module (the test root is already on `sys.path` under pytest's prepend import mode, so `import fl2va_fixtures` works from `tests/`). It exposes:
+
+1. **`SYNTHETIC_15S` / `SYNTHETIC_4S75`** duration constants and **`EXPECTED_FRAME_COUNTS = {"clip_1": 362, "clip_2": 114}`**, **`EXPECTED_GUIDE_PAIRS = {"clip_1": (114, 131, 264), "clip_2": (114,)}`**, and **`LAST_FRAME_SECONDS = {"clip_1": 15.04, "clip_2": 4.75}`** — the in-repo expected pairs A7.a requires, so no private standalone workflow is read. The values are hand-derived from `round(seconds*24)` up-aligned to `17k+5`, and the fixture module asserts nothing about production code (the consumers do).
+
+2. **`image_descriptor(name, data)`** — a descriptor-shaped mapping carrying an opaque content identity (a sha256 of the synthetic bytes) and no path, plus **`SYNTHETIC_IMAGES`**: image `A` (a flat synthetic PNG-like identity, used simultaneously as clip 1's First anchor, clip 1's Last anchor, a clip 1 guide and clip 2's Last anchor), image `B` and image `C` as the movable guides. The roster is the dedup/ordinal material for A1: one distinct payload attaching once while each clip keeps its native ordinals.
+
+3. **`fl2va_clips(...)`** — the canonical two-clip clip payload list: aligned durations, `first_frame`/`last_frame` descriptors per a permutation argument (`both`, `first_only`, `last_only`, `none`), `guides` rows in the modern shape (`{guide_id, frame, frame_idx, timing_mode}`) with a Fixed row at 114 and movable rows at 131/264 for clip 1 and a Fixed row at 114 for clip 2, and a `guides_only` / `zero_guides` / `no_imagery` variant so A1's permutations come from one builder.
+
+4. **`FakeTransport`** — a callable matching the provider adapter's injected-transport contract: it records every call (request body reference, never a credential), returns a configured body, and can be configured to raise a provider error, to be paused (a `release()` method) for the A3 late-response cases, or to count `calls`. It never performs egress. **`RaisingEnv`** lives here too (a mapping whose `__getitem__`/`get` raise) so a step can prove no environment read happened.
+
+5. **`ConditionerSpy`** — a double for `make_fl2va_conditioning` that records, per call, the exact `prompt` text, `frame_count`, the First/Last presence, and the ordered `guide_frames` (`resolved_index` values, not images) and returns a sentinel conditioning/latent pair. **`SamplerSpy`** counts sampler invocations. **`LoaderSpy`** records reference-image reads by identity and can be configured to fail for a missing identity.
+
+6. **`limit_boundary_fixtures()`** — the two boundary fixtures A1 requires: one whose distinct-attachment count is exactly `max_request_images(clip_count)` and whose encoded body is exactly `MAX_REQUEST_BYTES` (accepted), and one that exceeds each limit by one (refused before any credential read). Both are constructed from synthetic bytes only and from the module's own constants — never from a real image.
+
+7. **`standin_roots(tmp_path)`** — returns the explicit isolated `user`, `cache`, `temp` and `profile` directories created under `tmp_path`, each asserted to resolve inside `tmp_path`, with a teardown helper that refuses to delete anything outside it.
+
+### File: tests/fl2va_host_standin.py (create)
+
+The isolated stand-in host for A7 (and reused by A3's node-path assertions):
+
+- **`class HostStandin`** as a context manager: creates the isolated roots from `standin_roots`, an explicit environment mapping whose only key is the provider variable pointing at a synthetic value that never leaves the process, a generated workflow/config document written inside the temp root, and the injected doubles (`FakeTransport`, `LoaderSpy`, `ConditionerSpy`, `SamplerSpy`, a fake renderer that records its arguments and returns a synthetic result). It exposes `run(...)` which drives the node's enhanced path through the existing seam injection (the `transport=`/`env=`/`renderer=`/`image_loader=` arguments `_extend_enhanced` already accepts) and records the outcome.
+- **Confinement guarantees, asserted in code:** every resolved path used by the host is under the run's temp root; `close()` terminates and removes nothing outside it; no real credential is read; no service, model or weight is started or downloaded; the generated workflow/config is discarded with the root.
+- **`A7_DOUBLES`** documentation constant naming the permitted external-boundary fake (the transport) and the real collaborators that stay real inside it (the record store, the digest comparison, the admission decision) so a consumer test cannot accidentally mock the boundary under test.
+
+### File: tests/test_fl2va_fixtures.py (create)
+
+The fixture module's own contract test: the fixture harness is itself a tested unit, because every later oracle's credibility depends on it being what it claims.
+
+## Files to Create/Modify
+
+| File | Action |
+|---|---|
+| `tests/fl2va_fixtures.py` | create |
+| `tests/fl2va_host_standin.py` | create |
+| `tests/test_fl2va_fixtures.py` | create |
+
+## Unit Test Requirements
+
+Categorization: TestType `unit` (the stand-in host is exercised as an `integration`-shaped double but with no real external process, so it stays `unit` with a documented boundary fake); Speed `fast`; Determinism `deterministic`; no quarantine. `tmp_path` only.
+
+### RED first (required before any implementation)
+
+1. Author `tests/test_fl2va_fixtures.py` first against the declared API (`fl2va_fixtures.EXPECTED_FRAME_COUNTS`, `fl2va_clips`, `FakeTransport`, `ConditionerSpy`, `limit_boundary_fixtures`, `fl2va_host_standin.HostStandin`).
+2. Run `python -m pytest tests/test_fl2va_fixtures.py -q` and record RED: `ModuleNotFoundError` for the two new modules. (For a harness step the RED evidence is the missing module, not a wrong value — the point is that no later step can pass by accident on a fixture that was never created.)
+3. Implement the harness, then confirm the fixture-contract test is GREEN **before** any consumer step runs; a consumer failing later must not be diagnosable as "the fixture was wrong".
+
+### Test Scenarios
+
+1. **Frame-pair truth.** `EXPECTED_FRAME_COUNTS` matches a locally recomputed alignment for 15.0 s and 4.75 s (362 and 114), `EXPECTED_GUIDE_PAIRS` names 114/131/264 and 114, and `LAST_FRAME_SECONDS` is 15.04 and 4.75 — computed in the test from the documented formula over the literals, never by calling the production alignment helper (a tautology if it did).
+2. **Roster material.** `fl2va_clips("both")` yields the four permutations and the guide-only/zero-guide/no-imagery variants; the same content identity appears as clip 1's First, clip 1's Last, a guide, and clip 2's Last, and the distinct-attachment count over that roster is 1.
+3. **Doubles behave as advertised.** `FakeTransport` records each call and returns the configured body; a paused transport returns nothing until `release()`; `RaisingEnv` raises on any lookup; `ConditionerSpy` records the exact prompt/frame_count/ordered resolved indices; `SamplerSpy` counts exactly one per sampling call; `LoaderSpy` raises for an unknown identity.
+4. **Limit boundaries.** The at-limit fixture is exactly at both the image-count and byte limits (asserted with the same two helpers the request builder uses, which is legitimate here because the fixture's claim *is* "at the boundary"); the over-limit fixture exceeds each by one and the request builder refuses it with zero transport calls.
+5. **Confinement.** Every path returned by `standin_roots(tmp_path)` resolves inside `tmp_path`; `HostStandin` writes its generated workflow/config only inside the root; `close()` leaves the run temp root empty and never touches a resolved non-temporary path; the environment mapping the host builds contains only the synthetic provider variable and no real credential.
+6. **No egress, no spawned child.** No transport call performs network I/O (the double is a plain callable with no urlopen), no process is spawned, and the host is safe to run twice in one session.
+
+### Dependencies to Mock
+
+The transport is the one permitted external-boundary fake (`A7_DOUBLES`); the record store, digest comparison and admission decision stay real. Filesystem work uses `tmp_path` only.
+
+### State Verification
+
+`HostStandin.close()` removes its root completely and the test asserts the temp directory is empty afterwards; the fixture module creates no file at import time.
+
+### Run Command
+
+```
+python -m pytest tests/test_fl2va_fixtures.py -q
+python -m pytest tests -m "not quarantine and not veryslow and not doc_contract" -n 6 --dist worksteal -q
+python -m pytest tests -m "veryslow and not quarantine" -q
+```
+
+## Test Ownership
+
+group: fl2va-fixture-harness
+action: create
+contracts: A1 (roster/dedup/limit fixtures), A5 (reuse fixture identities), A7 (stand-in host doubles)
+files: tests/fl2va_fixtures.py, tests/fl2va_host_standin.py, tests/test_fl2va_fixtures.py
+
+unit: py-fl2va-fixture-harness
+covers: tests/fl2va_fixtures.py and tests/fl2va_host_standin.py (the synthetic clips, image roster, fake transport, spies, limit fixtures, isolated roots and stand-in host)
+consumers: tests/test_prompt_enhancement_flow.py (step 05), tests/test_prompt_enhancement_render.py (steps 06, 07), tests/test_fl2va_guide_rows.py (step 08), tests/test_fl2va_resume_snapshot.py (step 09)
+build-units: tests/fl2va_fixtures.py, tests/fl2va_host_standin.py, tests/test_fl2va_fixtures.py
+
+**Affected test paths:** `tests/fl2va_fixtures.py` (mode: add), `tests/fl2va_host_standin.py` (mode: add), `tests/test_fl2va_fixtures.py` (mode: add).
+
+## Acceptance Criteria
+
+1. The in-repo expected pairs (362 frames, 4.75 s → 114, 11.00 s → 264, last-frame 15.04 s) exist as fixture data, so no acceptance test reads a private standalone workflow.
+2. The roster exercises one content identity as First, Last, guide and another clip's Last, so the A1 dedup/ordinal assertions need no bespoke fixture.
+3. Two limit-boundary fixtures exist, one exactly at each limit and one over each, both synthetic.
+4. The stand-in host runs entirely inside the run temp root, reads no real credential, starts no service/model/weight and leaves nothing behind after `close()`.
+5. No production file is created or modified by this step; the fixture module performs no network, no subprocess and no import-time file write.
+6. The Python suite is green with zero failures and zero collection errors.
+
+## Premise references
+
+G2/G3 (conditioner and attachment identities: `fl2va_engine.py:1247-1338`), G9 (`max_request_images` and `MAX_REQUEST_BYTES`, `prompt_enhancement.py:992-997,1020-1021,1027-1037,1444-1500`), G13/G12 (the surfaces the later browser/UI lanes replace, for roster parity only). Spec: `## Acceptance and test migration` (A1 roster/limits, A5 fixture identities, A7 no-weight host), `## Environmental Impact` criteria 1, 2, 3 and 5, and `Test artifacts` in `## Test lifecycle and gates`.
+
+## Boundary declaration
+
+Durable/stateful boundary: **the run's temporary root only.** The host creates and deletes directories exclusively under the `tmp_path` it is given; it never resolves or deletes a non-temporary path, never mutates `os.environ`, and never writes the repository's `config.yaml` (it is read-only to tests). This step is the plan's declared environment-confinement owner for the Python lane, and it leaves that state clean at teardown.
+
+## Test Lifecycle Declaration
+
+| Field | Declaration |
+|---|---|
+| Retires | none |
+| Amends | none |
+| Replaces | none |
+| Preserves | every existing test module: the new harness is additive and nothing in `tests/prompt-enhancement.test.mjs`, `tests/test_prompt_enhancement.py`, `tests/test_prompt_enhancement_flow.py`, `tests/test_prompt_enhancement_render.py`, `tests/test_prompt_regeneration_flow.py` or `tests/prompt-scroll-preservation.test.mjs` is rewritten. The existing module-local doubles in those files stay exactly as they are; the shared harness is consumed only by the new FL2VA modules, so no green test's fixture shape can shift underneath it |
+| Adds | `tests/test_fl2va_fixtures.py`: frame-pair truth, roster material, double behaviour, the two limit boundaries, confinement and teardown |
+| Harness-change | `tests/fl2va_fixtures.py` — the plan-wide synthetic fixture module (fake transport, loader/conditioner/sampler spies, two-clip First/Last/guide roster, limit fixtures, isolated roots). `tests/fl2va_host_standin.py` — the isolated in-process stand-in host (generated workflow/config, injected doubles, explicit user/cache/temp roots, confined teardown) |
+| Quarantine | none |
+
+## Rollback
+
+Deleting the three files removes only unused test infrastructure: no product code and no existing test imports them, so the historical suite is unaffected. A consumer step that already landed would then fail at import, which is the correct signal; the rollback order is therefore step 04's consumers first, then this step.

@@ -1,0 +1,565 @@
+{
+  "plan_id": "CA-03-fl2va-guide-enhancement",
+  "spec_id": "CA-03",
+  "iteration": "ca-03-fl2va-guide-enhancement",
+  "project_name": "ComfyUI MiniMax H3 Extender",
+  "project_initials": "CA",
+  "github_issue": "#8",
+  "created_at": "2026-11-29",
+  "status": "draft",
+  "spec_binding": {
+    "path": ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/specs/CA-03-specs.md",
+    "sha256": "9DFEC66DEF4260A58B3AED1BC726672E131E9C3BD69F0FE62370C24AEA9E1262",
+    "commit": "2ee99b0",
+    "base_commit": "91f1415933755e86d352670b17851b5b98dc8cd4",
+    "verdict": "APPROVED-WITH-MINOR (Round 3) + CONFIRMED at 9DFEC66D...AEA9E1262 (Round 3 confirmation)",
+    "verified_this_session": "sha256 recomputed 2026-11-29 in the worktree and equal to the bound value; HEAD = 2ee99b0"
+  },
+  "identity_inputs": {
+    "index_path": ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/plan_index.json",
+    "step_paths": [
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-01-request-timing-and-guide-rows.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-02-response-grammar-and-precedence.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-03-schedule-and-cue-validation.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-04-synthetic-fixtures-and-standin-host.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-05-fl2va-head-revision-and-scope-gate.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-06-fl2va-dispatch-and-enhanced-render.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-07-reuse-digest-provenance-and-applied-frames.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-08-guide-row-schema-and-pin.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-09-approval-admission-and-resume.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-10-guide-strip-timing-and-lifecycle.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-11-pe-region-in-flow-and-clipboard-copy.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-12-refusal-stale-and-resume-states.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-13-isolated-browser-lane-hit-tests.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-14-example-workflows-and-docs.md",
+      ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/plans/CA-03-fl2va-guide-enhancement/CA-step-15-test-migration-closure-and-evidence.md"
+    ],
+    "byte_identity_rule": "sha256 over the exact bytes of the index file and of every step file listed above, in the listed order, plus the bound spec sha256",
+    "checker": "callagent_server.workflow.plan_ownership --phase a / --phase b (CA-151)",
+    "working_commit": "2ee99b0632a442153aa1085439199945264bb6e1",
+    "identity_hash": null,
+    "identity_hash_note": "NOT computed, estimated or invented here. The plan identity is derived at registration/review from the inputs listed above (index + step byte identities, spec sha256, checker version, working commit); this artifact registers only the inputs."
+  },
+  "notes": "Planned against the APPROVED spec specs/CA-03-specs.md (sha256 9DFEC66D...AEA9E1262, commit 2ee99b0) and the code-anchored gap register reports/code-anchored-gap.md (rows G1-G14, source-reproduced at ec48520; no product file changed between 8c0fe69 and this plan's base, so every cited file:line resolves). Premise references use the spec's own register: each step names the G-rows (and inline spec section/file:line anchors) it depends on instead of the templated P-<phase>-<n> ids, because this spec carries no P-register (the Round 3 trim replaced it with the G-register; spec-review Round 3 §4 verified the register against the worktree). Scope is exactly the code-anchored gap: the four production surfaces the spec's touched-surface table names (extender.py, prompt_enhancement.py, fl2va_engine.py, web/extender.js) plus tests, two new example graphs, README.md and CHANGES.md. No new production module, no new Python/Node dependency (the browser lane uses the locally installed Chromium and Node's built-in WebSocket). Deliberately NOT planned: multi-clip scene/transition scheduling, hybrid Ref2VA guides, First-from-Previous (first_source=previous_clip stays refused), Continue Existing Video, provider batching, Ref2VA Motion On. The plan creates/modifies 25 non-plan files: 4 production (modify), 2 docs (modify), 2 example graphs (create), 6 existing test modules (modify), 9 new test/harness/lane files (create), 2 iteration reports (create).",
+  "parallel_safety": "checked: no two same-wave steps share a file, and every multi-step file is serialized by an explicit depends_on chain. Contention map (file -> [steps]): extender.py -> [05,06,07,08,09] (chain 05->06->07->08->09); prompt_enhancement.py -> [01,02,03,05,07] (chain 01->02->03->05->07); fl2va_engine.py -> [07]; web/extender.js -> [10,11,12] (chain 10->11->12); tests/test_prompt_enhancement.py -> [01,02]; tests/test_prompt_enhancement_flow.py -> [05,09]; tests/test_prompt_regeneration_flow.py -> [05]; tests/test_prompt_enhancement_render.py -> [06,07]; tests/prompt-enhancement.test.mjs -> [10,11,12]; tests/test_h3_test_workflows.py -> [14]; README.md -> [14]; CHANGES.md -> [14]; Workflow/H3 FL2VA PE test 1 - review first.json -> [14]; Workflow/H3 FL2VA PE test 2 - automatic.json -> [14]; every other path (new test modules, the two harness modules, the two browser-lane files, the two reports) has exactly one owning step. Every multi-step file is serialized by an explicit depends_on edge (extender.py: 05->06 behavior+resource, 06->07 resource, 07->08 behavior+resource, 08->09 behavior+resource; prompt_enhancement.py: 01->02 resource, 02->03 resource, 03->05 behavior+resource, 05->07 (transitively via 06 with the same-order chain) resource; web/extender.js: 10->11 resource, 11->12 resource). Wave layout (also encoded in the `waves` array; the depends_on graph is the scheduling authority and agrees with it): W1 = {01, 02, 03, 04} (levels [01,04] then [02] then [03]: 04's harness files are disjoint from 01's contract files and run in parallel; 02 and 03 extend the same two files as 01 and therefore follow it); W2 = {05, 06, 07, 08, 09} (five topological levels, all serialized); W3 = {10, 11, 12} plus {13} (13 depends on 12 and touches only new lane files outside the default `tests/*.test.mjs` glob); W4 = {14} (dep 09, 12); W5 = {15} (dep 13, 14). Test ownership: exactly one write owner per declared group; the three shared test modules (tests/test_prompt_enhancement.py, tests/test_prompt_enhancement_flow.py, tests/prompt-enhancement.test.mjs) each carry several differently named groups owned by different steps in different waves, which is the declared pattern for a test file several steps must extend. Step 15 (evidence/closure) declares no test-ownership group: it writes no test and no production file, and a verify-only group has no responsible owner (plan-writing.md Test Ownership rules).",
+  "waves": [
+    {
+      "wave": 1,
+      "label": "Pure contract layer (no renderer, dispatch or frontend change)",
+      "steps": [1, 2, 3, 4],
+      "levels": [[1, 4], [2], [3]],
+      "parallel_note": "01 (request wire) and 04 (fixture harness) are file-disjoint and may run in the same dispatch; 02 follows 01 on prompt_enhancement.py + tests/test_prompt_enhancement.py; 03 follows 02 for the same reason.",
+      "gate": "pure-unit gate: `python -m pytest tests/test_prompt_enhancement.py tests/test_fl2va_schedule_validation.py tests/test_fl2va_fixtures.py -q` green with zero failures and zero collection errors. No dispatch, renderer, browser or host lane is involved; nothing in this wave changes Off, Ref2VA or the FL2VA render path."
+    },
+    {
+      "wave": 2,
+      "label": "Backend integration (enablement, dispatch, reuse/provenance, guide rows, admission/resume)",
+      "steps": [5, 6, 7, 8, 9],
+      "levels": [[5], [6], [7], [8], [9]],
+      "parallel_note": "All five serialize on extender.py / prompt_enhancement.py; no two of them may share a dispatch.",
+      "gate": "brokered Python affected-unit gate: the fast-default lane `python -m pytest -m \"not quarantine and not veryslow and not doc_contract\" -n 6 --dist worksteal` over the declared Python test unit, zero failures AND zero collection errors, plus the Off/Ref2VA regression modules (tests/test_prompt_enhancement_flow.py, tests/test_prompt_regeneration_flow.py, tests/test_prompt_enhancement_render.py) green."
+    },
+    {
+      "wave": 3,
+      "label": "Frontend (guide strip, in-flow PE region + readability + clipboard copy, refusal/stale/resume states, isolated browser hit-test lane)",
+      "steps": [10, 11, 12, 13],
+      "levels": [[10], [11], [12], [13]],
+      "parallel_note": "10, 11 and 12 serialize on web/extender.js and tests/prompt-enhancement.test.mjs; 13 adds only new lane files and runs last because it asserts the delivered controls.",
+      "gate": "the full tracked Node suites (`node --test` over tests/*.test.mjs, stubbed DOM, no browser) green with zero failures, plus the isolated headless-browser lane receipt for A6 (hit tests at both viewports)."
+    },
+    {
+      "wave": 4,
+      "label": "Example workflows and documentation",
+      "steps": [14],
+      "levels": [[14]],
+      "parallel_note": "single step; its five touched files are disjoint and are edited by one worker.",
+      "gate": "workflow structural oracle (tests/test_h3_test_workflows.py incl. the new FL2VA pair parametrization) green; README/CHANGES review against the delivered behaviour. No code gate type change."
+    },
+    {
+      "wave": 5,
+      "label": "Test-migration closure and evidence",
+      "steps": [15],
+      "levels": [[15]],
+      "parallel_note": "single step; writes only iteration report files.",
+      "gate": "the global Test-Hygiene conjunction: brokered fast-default suite receipt AND the in-scope hard VerySlow receipt, each with zero failures AND zero collection errors (comparisons forensic-only), plus the recorded A6 browser receipt and A7 stand-in host receipt, and the migration-closure reconciliation of the seven dispositions and the eighteen named successors."
+    }
+  ],
+  "plan_level_decisions": [
+    {
+      "id": "D-1",
+      "kind": "spec ambiguity (flagged, mechanically resolved)",
+      "question": "The spec requires `Extend RequestClip with an integer frame_count beside duration_seconds` (spec line 48) and adds a per-clip `guide_schema`/guide-row member, but the Test-Migration Summary declares `Amends (mechanical): none` (spec line 192). `tests/test_prompt_enhancement.py::test_data_model_is_frozen_with_the_contract_fields` (line 219) asserts the exact `dataclasses.fields` tuple of `RequestClip` and `SceneRequest`, so the required extension cannot land without touching it.",
+      "resolution": "Step 01 declares ONE mechanical Amend of that test: the expected field tuples gain `frame_count` (+ the FL2VA guide-row tuple on `RequestClip`, `schema_id` and `request_id` on `SceneRequest`) and the semantic assertion (frozen dataclass, exactly the contract fields, FrozenInstanceError on assignment) is unchanged and still enforced.",
+      "why_not_silent": "Declared in the step's Test Lifecycle Declaration and in this decisions list; the guard keeps the same detection power and gains the new declared fields. No other existing test is amended or retired.",
+      "raises": "plan review should confirm that a mechanical Amend forced by the spec's own field-extension instruction is inside the spec's `Amends: none` intent; if not, it is a Class S spec change, not a plan edit."
+    },
+    {
+      "id": "D-2",
+      "kind": "technical",
+      "question": "How to put FL2VA timing/guide rows on the wire without changing Ref2VA behaviour.",
+      "resolution": "`clip_fingerprint_inputs(...)` gains one optional `fl2va=None` keyword; only when it is supplied does the returned mapping gain `frame_count` and `guides` (ordered `[guide_id, frame-asset identity, authored frame_idx, timing_mode]`). The Ref2VA call sites pass nothing, so every Ref2VA base fingerprint, proposal identity and approval stays byte-identical. The FL2VA request text and manifest line are new functions selected by `SceneRequest.schema_id`; the existing Ref2VA `_manifest_line`/`_request_text`/`build_request_body` output is untouched.",
+      "why": "Spec: `Keep Ref2VA PE behaviour except the approved common UX and the typed/fail-closed response changes`. Adding fingerprint keys unconditionally would stale live Ref2VA approvals and break the plan-wide Preserve disposition."
+    },
+    {
+      "id": "D-3",
+      "kind": "technical (fills the spec's named transport)",
+      "question": "The spec names the declaration's vehicle as `an existing internal /h3_extender state route (extender.py:8697-9114)` and forbids the queue submission carrier; the existing internal route block contains fifteen routes but none carries an arbitrary working-state payload, so a handler must be added inside that block.",
+      "resolution": "Add exactly one POST handler, `/h3_extender/enhancement/state`, inside the existing internal `/h3_extender` route block (extender.py:8697-9114). It is an internal node route under the existing prefix (not a new public endpoint, which the spec scopes to the provider request/response), it accepts only the owning owner/project, validates the fingerprint, and writes at most one atomic record write (nothing when the fingerprint is unchanged).",
+      "rejected": "Reusing `/h3_extender/project/prepare_save` or `/h3_extender/ref/edit` — both mutate project/ref state, which a working-state declaration must not; and the queue submission carrier, which would spend a Prepare call (explicitly forbidden by spec line 97)."
+    },
+    {
+      "id": "D-4",
+      "kind": "technical",
+      "question": "Where the FL2VA head/revision/approval record lives.",
+      "resolution": "A distinct, versioned FL2VA record in `prompt_enhancement.py`'s existing owner-scoped store directory: `<cache_root>/prompt_enhancement/<owner>.fl2va.json` with its own bounded ring, carrying `head_revision`, `record_identity`, `approval_generation`, `action_state`, `fingerprint`, `schema`, `mode`, `coverage`, `entries` (clip_id, final prompt, guide rows) and `applied` guide frames. The Ref2VA proposal record file, schema and reader/writer stay untouched (no migration).",
+      "why": "Spec §Atomic review: `stored under a distinct/versioned FL2VA record so modes never share approval`; a shared record would let an FL2VA approval admit a Ref2VA render and vice versa (A7.b)."
+    },
+    {
+      "id": "D-5",
+      "kind": "technical",
+      "question": "Where the authoritative applied guide frame is recorded, so Fixed pinning can only read it.",
+      "resolution": "In the FL2VA record's `applied` member, written in the same operation as the clip's descriptor commit (the render commit or the exact-match reuse commit), keyed `clip_id -> {guide_id -> {image_id, frame_idx}}`. Never written by approval, by the review display, by a terminal UI status, or by an interrupted/unrendered clip.",
+      "why": "Spec §Fixed pinning: the authoritative event is the clip's render commit or exact-match reuse commit (the descriptor write), never approval and never the terminal UI status."
+    },
+    {
+      "id": "D-6",
+      "kind": "technical",
+      "question": "When the one-time legacy provenance migration runs.",
+      "resolution": "Inside `fl2va_engine.sync_fl2va_manifest` (the existing manifest read/rewrite seam) before any enhanced write can occur, gated by a manifest-level `provenance_migration: 1` marker; it stamps `provenance = {schema: 1, origin: \"legacy\"}` on exactly the descriptors that carry no provenance member, then writes once atomically. Per-descriptor `origin` afterwards is one of `legacy`/`off`/`enhanced`; an unreadable, unsupported or post-marker-missing provenance is `unknown` and misses in both reuse paths.",
+      "why": "Spec §Provenance classes: genuine legacy is proved positively, never inferred from a missing field; a torn enhanced write cannot look legacy."
+    },
+    {
+      "id": "D-7",
+      "kind": "spec ambiguity (flagged, conservatively resolved)",
+      "question": "The spec's outcome says a user opens `either FL2VA test workflow`, but the two shipped graphs (`Workflow/H3 PE test 1 - review first.json`, `Workflow/H3 PE test 2 - automatic.json`) are Ref2VA graphs and `tests/test_h3_test_workflows.py::test_enhancement_mode_and_scope_per_file` (line 591) pins `generation_mode == \"ref2va\"`; converting them would also move the node inventory and model-chain pins.",
+      "resolution": "Wave 4 adds two NEW FL2VA example graphs (`Workflow/H3 FL2VA PE test 1 - review first.json`, `Workflow/H3 FL2VA PE test 2 - automatic.json`) carrying the timed-guide payload, and extends the workflow oracle additively with a new parametrization. The existing Ref2VA pair and every pinned assertion about it stay byte-identical.",
+      "why_not_silent": "The conversion reading would require amending several existing pinned tests, which the spec's `Retire`/`Amend = none` disposition forbids and which would exceed the code-anchored gap.",
+      "raises": "plan review should confirm the additive-graph reading; if `either FL2VA test workflow` means converting the existing pair, that is a Class S spec change."
+    },
+    {
+      "id": "D-8",
+      "kind": "technical (fixes the spec's plan-fixed vocabulary)",
+      "question": "The spec says the anchored refusal allowlist is `fixed in the plan and never extended from provider content`, and fixes the closed reason classes but not the literal phrases.",
+      "resolution": "Fixed closed allowlist, matched case-insensitively as a PREFIX of the trimmed text (sentence start = offset 0) and only when the next character is absent or is not a letter: `i'm sorry`, `i am sorry`, `sorry,`, `i can't help`, `i cannot help`, `i can't assist`, `i cannot assist`, `i'm unable`, `i am unable`, `unable to comply`, `i must decline`, `i have to decline`, `i won't`, `i will not`, `as an ai`. A match anywhere other than offset 0 never matches, so an isolated word inside valid prompt text cannot trigger it. The list lives in `prompt_enhancement.py` as a module constant and no provider content can extend it.",
+      "why": "Spec line 90 requires the allowlist to be closed, plan-fixed and fail-closed; A4 asserts a mid-sentence phrase is invalid rather than refused."
+    },
+    {
+      "id": "D-9",
+      "kind": "spec ambiguity (flagged: product-visible text format)",
+      "question": "The spec requires the server to substitute, per guide, `the timestamp materialized from each guide's validated integer index` so `the accepted guide and the prompt time agree by construction`, but does not fix the emitted spelling. A5(ii) requires the emitted text's timestamp to change with the index (131 -> 132).",
+      "resolution": "Proposed (to confirm): each accepted `[G<n>]` token becomes `[G<n> @ <seconds> s]` with `<seconds> = f\"{resolved_index / 24:.2f}\"` (24 fps clip-local), e.g. `[G2 @ 5.50 s]` for index 132 and `[G1 @ 4.75 s]` for index 114. Presentation only: the authoritative value remains the integer index, and the substituted text is what the conditioner receives.",
+      "raises": "This is the only product-visible string the plan chooses; it is raised for user/reviewer confirmation rather than decided silently. If a different spelling is wanted, only the substitution formatter changes (step 03) and A5(ii)'s emitted-text assertion follows it."
+    },
+    {
+      "id": "D-10",
+      "kind": "technical",
+      "question": "Whether the plan may create new production modules.",
+      "resolution": "No. Every production change lands in the four files the spec's touched-surface table names (`extender.py`, `prompt_enhancement.py`, `fl2va_engine.py`, `web/extender.js`). New files in this plan are test modules, test-harness modules, the isolated browser lane, two example graphs and two iteration reports only.",
+      "why": "The spec's touched-surface table is the delivery surface; a new module would be an unreviewed scope addition."
+    },
+    {
+      "id": "D-11",
+      "kind": "technical",
+      "question": "The spec requires an approval to be admitted only with the current `(revision, record identity, approval generation)`, but the one-shot carrier's grammar is closed to four shapes and one of them is already an opaque 64-hex digest. Adding a multi-member approval shape would reopen the closed grammar and its tests.",
+      "resolution": "The approval value stays one opaque digest, now defined over the triple: `sha256({\"v\": 1, \"revision\", \"identity\", \"generation\"})`, computed by the backend from the current head and compared with `hmac.compare_digest` at admission and again immediately before the renderer is invoked. The payload exposes it as `approval_token`; the browser submits it through the existing carrier. An approval for an earlier revision is therefore stale even when its text is byte-identical, and the carrier grammar, `CARRIER_KINDS`, `parse_carrier` and their tests are untouched.",
+      "why": "Keeps a Preserves item intact (closed carrier grammar + its tests) while satisfying invariant 5 exactly; the alternative was a grammar change the plan must not make."
+    },
+    {
+      "id": "D-12",
+      "kind": "technical",
+      "question": "The typed FE↔BE contract requires the browser to send the authored-input `fingerprint` on every declaration and submission, and the backend compares it within the same operation, so a browser/backend recipe mismatch would advance the head on every arrival.",
+      "resolution": "`prompt_enhancement.fl2va_input_fingerprint` (step 05) is the single owner of the recipe: sha256 over the canonical JSON (`sort_keys`, compact separators, ASCII) of `{v, mode, brief, system_prompt, model, clip_ids, timing, anchors, guides}` with the members named once. The frontend mirrors exactly that recipe in step 12 and a fixed cross-module parity vector is asserted on both sides, so a drift fails a test instead of silently staling every proposal. The value is re-read from each payload, never persisted, and excluded are seeds, validation/lock state, generated prompts, proposal identity, approval generation and render/cache transients.",
+      "why": "One recipe, one testable parity vector; without it the 'unchanged fingerprint writes nothing' rule would be dead code in practice."
+    }
+  ],
+  "test_lifecycle_declaration": {
+    "scope": "plan-wide declaration; each step restates its own seven fields and the per-step table is the authority for that step",
+    "Retires": "none — nothing is retired: every superseded expectation is replaced by a stronger successor contract (the five Replace rows below), no test loses a successor, and no public-API/config/storage/security guard is dropped",
+    "Amends": "one mechanical amend, declared under D-1: tests/test_prompt_enhancement.py::test_data_model_is_frozen_with_the_contract_fields (line 219) — the expected `dataclasses.fields` tuples gain the new declared fields; the frozen-dataclass semantics stay identical. No other mechanical amend exists; adding module constants does not break tests/test_prompt_enhancement.py::test_published_constants_match_the_contract (line 174), which asserts existing constants only",
+    "Replaces": "five semantic Replace rows, each with its successor and owner: (R1) tests/test_prompt_enhancement_flow.py:780-826 SCOPE_CASES scoped per consumer + tests/test_prompt_regeneration_flow.py:2030-2060 test_the_scope_gate_wins_over_every_carrier -> step 05; (R2) tests/test_prompt_enhancement.py:2403-2420 (two prose-extraction / first-balanced-object tests) -> step 02; (R3) tests/prompt-enhancement.test.mjs:1119-1167 copy-to-source assertions -> step 11; (R4) tests/prompt-enhancement.test.mjs:1617-1651 absolute-overlay panel test -> steps 11 (in-flow DOM half) and 13 (A6 hit-test successor test_panel_is_in_flow_and_controls_are_hit_testable)",
+    "Preserves": "enumerated per step; plan-wide the preserved set is the remaining SCOPE_CASES rows (motion, clip_by_clip, prompt pack), test_scope_error_is_none_for_off (incl. its retained Off+FL2VA case) and test_scope_error_supported_combination_is_none, carrier precedence and zero-cost refusal, envelope/fence/text-block and quoted-braces parser positives, per-card Proposed/Applied/uncovered/never-Applied labels, prompt scroll/selection persistence (tests/prompt-scroll-preservation.test.mjs untouched), every pinned test of the two existing Ref2VA example graphs, and every existing FL2VA Off-path and cache suite",
+    "Adds": "FL2VA wire/response contract, merged-schedule and cue grammar, head/revision/arrival, enablement dispatch + cross-mode replay + unsupported-input no-spend, reuse digest + provenance classes + applied frames, legacy/modern guide rows + pin, admission/lock-unlock/action-plan counters + resume snapshot, guide-strip lifecycle, in-flow PE region + readability + clipboard-only copy, refusal/stale/resume states, A1-A7 oracles (18 named successors + the additional oracles listed per step)",
+    "Harness-change": "step 04 creates the synthetic fixture module (fake transport, fake loader/conditioner spy, the 362-frame two-clip First/Last/guide fixture with the in-repo expected pairs 362/114/264) and the stand-in host runner; step 13 creates the isolated headless-browser lane (test-only profile, local stand-in URL, both viewports). No shared existing fixture is rewritten, and tests/prompt-enhancement.test.mjs's own DOM harness is reused unchanged rather than extracted",
+    "Quarantine": "none — no test enters quarantine; no new flaky marker is required and no existing quarantine changes"
+  },
+  "test_migration_dispositions": [
+    {
+      "lifecycle_intent": "Retire / Amend (mechanical) / Quarantine",
+      "affected_surface": "none (except the single forced mechanical amend under D-1, which the spec's `Amends: none` did not foresee)",
+      "why": "Nothing is retired without a successor contract; no affected item is a mechanical-only update apart from the field-tuple extension the spec's own `Extend RequestClip` instruction forces; no test is quarantined",
+      "step_owners": ["01 (the declared mechanical amend only)"]
+    },
+    {
+      "lifecycle_intent": "Replace (semantic)",
+      "affected_surface": "tests/test_prompt_enhancement_flow.py:789/805 SCOPE_CASES consumers + tests/test_prompt_regeneration_flow.py:2040",
+      "why": "`FL2VA is always refused` is obsolete; successor = A7.a positive dispatch + A7.c unsupported cases, with SCOPE_CASES scoped per consumer (test_scope_error_is_none_for_off keeps an explicit Off+FL2VA case asserting `_enhancement_scope_error(mode=\"off\", generation_mode=\"fl2va\", ...) is None`)",
+      "step_owners": ["05"]
+    },
+    {
+      "lifecycle_intent": "Replace (semantic)",
+      "affected_surface": "tests/test_prompt_enhancement.py:2403-2420",
+      "why": "prose extraction and first-balanced-object scanning are superseded by exact-one-object parsing; successor keeps envelope, one-fence and text-block positives and asserts the prose-wrapped and two-object negatives",
+      "step_owners": ["02"]
+    },
+    {
+      "lifecycle_intent": "Replace (semantic)",
+      "affected_surface": "tests/prompt-enhancement.test.mjs:1119-1167 (the copy block at 1138-1147)",
+      "why": "Copy-to-source is superseded by clipboard-only Copy with no authored-text, cache, approval or head mutation; the Proposed/Applied/uncovered/never-Applied label assertions in the same test are preserved",
+      "step_owners": ["11"]
+    },
+    {
+      "lifecycle_intent": "Replace (semantic)",
+      "affected_surface": "tests/prompt-enhancement.test.mjs:1617-1651",
+      "why": "the absolute-overlay panel is superseded by in-flow layout plus the A6 hit tests; the scroll/selection persistence assertions carry into the successors (step 11's in-DOM in-flow test and step 13's browser hit-test test)",
+      "step_owners": ["11", "13"]
+    },
+    {
+      "lifecycle_intent": "Preserve",
+      "affected_surface": "all remaining rows named in test_lifecycle_declaration.Preserves",
+      "why": "they protect Off, the other unsupported rows, carrier precedence, zero-work safety, Ref2VA behaviour and the legacy guide coercion",
+      "step_owners": ["every step (each step's Preserves field)"]
+    },
+    {
+      "lifecycle_intent": "Add",
+      "affected_surface": "new oracles for A1-A7 (see named_successors and each step's Adds field)",
+      "why": "new behaviour needs new oracles; item-level paths are fixed per step",
+      "step_owners": ["01", "02", "03", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14"]
+    },
+    {
+      "lifecycle_intent": "Harness-change",
+      "affected_surface": "tests/fl2va_fixtures.py, tests/fl2va_host_standin.py, tests/test_fl2va_fixtures.py (step 04); tests/browser-lane/fl2va_browser_lane.mjs and tests/browser-lane/fl2va-browser-lane.test.mjs (step 13)",
+      "why": "execution infrastructure for the new oracles; no new production dependency and no rewrite of an existing green fixture",
+      "step_owners": ["04", "13"]
+    }
+  ],
+  "named_successors": [
+    {"name": "test_parse_keeps_envelope_one_fence_and_text_blocks", "step": 2, "file": "tests/test_prompt_enhancement.py", "covers": "A4 wrappers"},
+    {"name": "test_strict_parse_rejects_prose_wrapped_and_two_objects", "step": 2, "file": "tests/test_prompt_enhancement.py", "covers": "A4 rejection"},
+    {"name": "test_fl2va_dispatch_uses_fl2va_renderer_with_dormant_motion", "step": 6, "file": "tests/test_prompt_enhancement_render.py", "covers": "A7.a"},
+    {"name": "test_cross_mode_approval_replay_is_refused", "step": 6, "file": "tests/test_prompt_enhancement_render.py", "covers": "A7.b"},
+    {"name": "test_unsupported_fl2va_inputs_spend_nothing", "step": 5, "file": "tests/test_prompt_enhancement_flow.py", "covers": "A7.c"},
+    {"name": "test_copy_text_does_not_mutate_source_or_approval", "step": 11, "file": "tests/prompt-enhancement.test.mjs", "covers": "A3/A6 copy"},
+    {"name": "test_panel_is_in_flow_and_controls_are_hit_testable", "step": 13, "file": "tests/browser-lane/fl2va-browser-lane.test.mjs", "covers": "A6"},
+    {"name": "test_action_plan_counters", "step": 9, "file": "tests/test_prompt_enhancement_flow.py", "covers": "A3"},
+    {"name": "test_legacy_modern_guide_discriminator", "step": 8, "file": "tests/test_fl2va_guide_rows.py", "covers": "A2"},
+    {"name": "test_pin_uses_applied_frame_only", "step": 8, "file": "tests/test_fl2va_guide_rows.py", "covers": "A2"},
+    {"name": "test_provenance_classes_at_computed_decision", "step": 7, "file": "tests/test_prompt_enhancement_render.py", "covers": "A5 provenance"},
+    {"name": "test_resume_snapshot_binding_and_revocation", "step": 9, "file": "tests/test_fl2va_resume_snapshot.py", "covers": "A5 resume"},
+    {"name": "test_status_precedence_refusal_vs_truncation", "step": 2, "file": "tests/test_prompt_enhancement.py", "covers": "A4 precedence"},
+    {"name": "test_anchored_refusal_in_plain_reply_is_refused_and_mid_sentence_is_invalid", "step": 2, "file": "tests/test_prompt_enhancement.py", "covers": "A4 row 3"},
+    {"name": "test_head_declaration_advances_revision_and_edit_then_prepare_is_admitted", "step": 5, "file": "tests/test_fl2va_record_head.py", "covers": "A3 arrival"},
+    {"name": "test_unlock_keeps_covered_approval_admittable", "step": 9, "file": "tests/test_prompt_enhancement_flow.py", "covers": "A3 lock/unlock"},
+    {"name": "test_reuse_digest_covers_non_text_inputs", "step": 7, "file": "tests/test_prompt_enhancement_render.py", "covers": "A5(i)"},
+    {"name": "test_reuse_digest_covers_index_with_prompt_only_stored_digest", "step": 7, "file": "tests/test_prompt_enhancement_render.py", "covers": "A5(i.b)"}
+  ],
+  "acceptance_mapping": [
+    {
+      "id": "A1",
+      "claim": "one aligned integer authority for request roster, last-frame timestamp, review display and conditioner; First/Last permutations, guides-only, zero-guide and no-image requests keep the supported tags; repeated content attaches once with native per-clip ordinals; deduplicated union preflighted against max_request_images(clip_count) and MAX_REQUEST_BYTES with one boundary fixture at each limit refused before any credential read",
+      "steps": [1, 4, 6, 8],
+      "oracles": "step 01 request/fingerprint/manifest tests (frame_count on the wire, clip-local first_index/last_index, last-frame time 361/24=15.04 s, playback 362/24=15.08 s); step 04 fixture (two differently sized clips 362 and 114, First/Last permutations, one clip's First == Last == a guide == another clip's Last, the two limit boundary fixtures); step 06 conditioner/loader spy asserts the exact integers reach make_fl2va_conditioning and that the Ref2VA renderer is never called; step 08 asserts the authored and resolved integers (and a negative authored index resolving against the aligned length)"
+    },
+    {
+      "id": "A2",
+      "claim": "Fixed and movable guides mixed; legacy round-trip normalizes a missing-mode row to Fixed with deterministic ids that are never reassigned; strict modern validation rejects raw-value violations with clip and row and never repairs into Fixed zero; exact frame integers reach conditioning; local infeasibility sends zero online requests; pin fixtures keep authored/proposed/applied distinct",
+      "steps": [1, 3, 8, 10],
+      "oracles": "step 01 row container and discriminator contract; step 03 merged-schedule feasibility + cue grammar (interior bounds, strictly increasing, 17-frame gap, anchor collisions, duplicate ids, impossible ranges, provider-subset-only schedule, duplicate JSON keys, raw timestamp/frame assertions, cuts key); step 08 legacy/modern discriminator, strict raw-value validation, pin fixtures 131/132/130 with the interrupted-batch and stale-callback non-pin cases; step 10 asserts the strip shows authored/proposed/applied distinctly and never shows a proposed frame as applied"
+    },
+    {
+      "id": "A3",
+      "claim": "Review-first Prepare -> view frame and full prompt -> Expand/Copy -> Approve with one fake provider call for Prepare and zero for Approve and no render-only dependency in Prepare; every action-plan row asserted with provider-call, publication, admission and status counters; the head's arrival channel exercised incl. superseded revision, identical fingerprint and replayed token; paused response released late; identical provider bytes still yield a new approval generation",
+      "steps": [5, 9, 11, 12],
+      "oracles": "step 05 arrival/revision tests (edit/toggle/remove advance the head; Prepare -> edit -> Prepare admitted and spends its one call; behind-revision with equal fingerprint admitted, with differing fingerprint stale; replay refused separately); step 09 action-plan counters incl. lock/unlock branches, repeated Prepare, zero-eligible hard error, Regenerate all, Regenerate one peer bytes + new approval generation, paused/late response zero additional calls, stale approval resolves render inputs but never samples; step 11 review display + Expand + Copy + Approve; step 12 status vocabulary and Previous banner"
+    },
+    {
+      "id": "A4",
+      "claim": "Automatic fresh Run gives one fake request and starts fake sampling only after an accepted full result; the six-row precedence table is exercised in order incl. refusal vs truncation vs structural invalidity, the anchored plain-reply branch and its mid-sentence negative; wrapper acceptance/rejection matrix; all are zero renders with no replacement record and no raw response exposed",
+      "steps": [2, 6],
+      "oracles": "step 02 precedence/wrapper/anchored-allowlist tests (including `finish_reason: length` outranking structural invalidity, and an anchored plain reply outranking `length`); step 06 Automatic fresh-run render assertion (one request, sampling only after an accepted full result, zero renders on every non-ok branch)"
+    },
+    {
+      "id": "A5",
+      "claim": "versioned per-clip digest over conditioning and sampling inputs gates the FL2VA computed branch (guide bytes, effective seed, role-bound peer image, and the index term); composed template -> approval -> computed miss -> conditioner with the emitted timestamp changed; provenance classes at the computed decision; interrupt-after-one-clip Resume against the admitted snapshot; absent/mismatched/revoked snapshot refuses before sampling with zero calls",
+      "steps": [7, 9, 6],
+      "oracles": "step 07 A5(i) three-variant seam, A5(i.b) prompt-only stored digest pair, A5(ii) composed flow, provenance classes (enhanced exact match/mismatch incl. timing-only, after-migration unknown misses in Off, migration-stamped legacy Off control keeps old caching, Validated still locks); step 09 resume binding/revocation/one-shot/failed-resume-retryable and the ordinary-Run-does-not-resume case; step 06's conditioner spy supplies the emitted-text assertion used by A5(ii)"
+    },
+    {
+      "id": "A6",
+      "claim": "at wide and narrow viewports with PE open, every changed media and PE control is discovered by role/accessible name and hit-tested at its visual centre; Expand/Collapse and Copy keep focus predictable and alter no approval; resize and scroll move no focus and no approval; Automatic and Review-first open in their authored modes and Automatic exits automatic-preparing into a closed automatic member",
+      "steps": [11, 12, 13],
+      "oracles": "step 11 in-flow layout + readability + clipboard copy (stubbed-DOM assertions on structure, focus and no-approval-mutation); step 12 the closed ten-member planState set and the nine automatic-* members with no automatic-ready; step 13 the isolated headless-browser lane performing the hit tests at both viewports on the two generated FL2VA templates and recording the geometry receipt"
+    },
+    {
+      "id": "A7",
+      "claim": "a. positive approved FL2VA dispatch with a dormant motion_context: approved prompt, guide indices and roster reach the FL2VA conditioning boundary unchanged, FL2VA renderer and manifest selected, Ref2VA renderer/manifest/Motion path never invoked, one sample, dormant flag admitted; b. cross-mode replay refused with zero calls/samples/writes/admissions/head advance; c. the five unsupported inputs fail with zero provider calls, zero samples, no render, no state change and a message naming the combination",
+      "steps": [5, 6],
+      "oracles": "step 05 the scope gate's refusal set (previous_clip First source, Continue Existing Video, wired Prompt Pack, active Latent Refine, non-full_batch run_mode), dormant motion neutral, Off unchanged, and the zero-call/zero-write assertions; step 06 the dispatch/renderer/manifest selection, the conditioner spy payload, the Ref2VA-never-invoked and Ref2VA-Motion-path-never-invoked assertions, one sample, and cross-mode replay refusal"
+    }
+  ],
+  "environmental_impact": {
+    "note": "Assessed against the spec's six bound-criterion checks and consistent with it. A fake transport is not isolation: these declarations hold whether or not the provider is faked. No paid provider call, GPU render, real weights or user media is used by any plan step, and no installed service, user workflow or credential is read or modified.",
+    "bound_criteria": [
+      {"criterion": 1, "name": "Real-process spawning", "bound": true, "mitigation": "the brokered runner spawns pytest and node --test children; the A6 lane spawns one headless browser and the A7 lane one isolated stand-in host. Every child starts with an explicit isolated user/cache/temp root under the run temp directory, the browser uses a test-only headless profile, the stand-in host is launched only for A7, and the lane that started a child terminates it. The broker records commit and workspace state on its receipt."},
+      {"criterion": 2, "name": "Environment-variable reads/writes", "bound": true, "mitigation": "the Node lane reads H3_EXTENDER_SOURCE (tests/prompt-enhancement.test.mjs:9-12, variable at line 10) and the provider path reads its API-key variable only when a request is needed. Tests pass environment and transport doubles explicitly and never mutate os.environ; child lanes set only variables pointing inside the run temp root; no credential is present in any lane."},
+      {"criterion": 3, "name": "Home or cache directory resolution", "bound": true, "mitigation": "an explicit temporary cache root (tmp_path) for every record/cache test, a throwaway browser profile inside the run temp root, and a stand-in user directory created under the temp root; no test reads or writes the user's installed ComfyUI user or cache directory and teardown never targets a resolved non-temporary root."},
+      {"criterion": 4, "name": "Live dispatch or provisioning alongside the test phase", "bound": true, "mitigation": "the broker is the test dispatch surface and publishes workspace_head_commit/workspace_dirty*; no agent dispatch is part of gate execution; the A6/A7 lanes provision only inside the run temp root; the installed service, models and weights are never started, downloaded or modified; egress is denied by the transport/env doubles and the browser lane navigates only to the local stand-in URL."},
+      {"criterion": 5, "name": "Config or whitelist plumbing", "bound": true, "mitigation": "bound for the broker and the stand-in host only. No CallAgent configuration, permission or whitelist is mutated or injected; the repository config.yaml is read-only to tests; the stand-in host's configuration and workflow are generated inside the temp root and discarded with it."},
+      {"criterion": 6, "name": "Recursive deletes or cleanup on path-derived roots", "bound": true, "mitigation": "test teardown removes temp roots; the feature drops stale derived preview files (fl2va_engine._invalidate_derived_preview, fl2va_engine.py:1341-1364) and stale plan indices (extender._drop_stale_indices, extender.py:7006). Deletes are restricted to paths under the run's temporary root or the explicit cache root the caller passed in; a resolved path outside those roots is never deleted; derived-preview invalidation removes only known derived files of one plan."}
+    ],
+    "gate_scope": "Gate-class scope is the affected independent unit declared per step (tests/*.py for the Python lane, tests/*.test.mjs for the Node lane, plus the two lanes' own runners). No unrelated unit becomes an implicit gate prerequisite.",
+    "artifacts": "two synthetic workflow templates (Review first and Automatic) with no private content, plus one stand-in-based host run; no deployment in this stage"
+  },
+  "steps": [
+    {
+      "number": 1,
+      "id": "CA03-01",
+      "file": "CA-step-01-request-timing-and-guide-rows.md",
+      "wave": 1,
+      "description": "FL2VA request timing and guide rows on the wire (prompt_enhancement.py): add the aligned integer `frame_count` beside `duration_seconds` on RequestClip, the frozen FL2VA guide-row value type and the per-clip `guide_schema: 2` container contract, the `fl2va-enhancement/1` schema id plus the request marker and ordered requested clip ids on SceneRequest, the optional `fl2va=` argument on clip_fingerprint_inputs so only the FL2VA path gains frame_count/guide-row fingerprint terms (Ref2VA fingerprints stay byte-identical), and a separate FL2VA request text/manifest line carrying frame_count, guide ids with beat tokens and timing modes, and clip-local first_index/last_index. No dispatch, renderer, parser or frontend change.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement.py"
+      ],
+      "depends_on": [],
+      "dependency_reason": "none",
+      "parallel_group": "W1 level A with step 04 (disjoint files)",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 2,
+      "id": "CA03-02",
+      "file": "CA-step-02-response-grammar-and-precedence.md",
+      "wave": 1,
+      "description": "FL2VA response grammar, refusal precedence and the typed answer object (prompt_enhancement.py): replace the prose-tolerant first-balanced-object scan with exact-one-object parsing after envelope decode and one fence strip (duplicate JSON keys rejected during decode), add the closed `fl2va-enhancement/1` member table including per-guide `guide_frames` integer indices for movable guides only, and implement the fixed six-row status precedence with the closed reason classes, the plan-fixed anchored-refusal allowlist and the Ref2VA `prompts` shape preserved. Retires nothing: the two superseded prose-extraction tests are replaced by the two named successors.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement.py"
+      ],
+      "depends_on": [1],
+      "dependency_reason": "resource: same two files as step 01 (prompt_enhancement.py, tests/test_prompt_enhancement.py)",
+      "parallel_group": "W1 level B",
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 3,
+      "id": "CA03-03",
+      "file": "CA-step-03-schedule-and-cue-validation.md",
+      "wave": 1,
+      "description": "Pure merged-schedule feasibility and cue grammar (prompt_enhancement.py): after decode and before any credential read, validate the whole Fixed + movable series in card order (movable indices in 1..frame_count-2, strictly increasing, at least 17 frames from every neighbour including Fixed rows, no frame already held by First/Last, one forward earliest-legal scan for feasibility, no provisional placement ever reaching conditioning, duplicate ids/invalid fixed indices/contradictory order refused with clip and rows named), and validate the closed `[G<n>]` cue grammar (each declared token exactly once in card order, no undeclared bracket token, no explicit `N.NN s`/`frame N`/`#N` assertion, no second schedule block, no unresolved placeholder, no undeclared picture/Subject/Video/Audio tag, no `cuts` key or cut token) with the server-substituted timestamp.",
+      "touches": [
+        "prompt_enhancement.py",
+        "tests/test_fl2va_schedule_validation.py"
+      ],
+      "depends_on": [2],
+      "dependency_reason": "resource: same prompt_enhancement.py file as steps 01-02",
+      "parallel_group": "W1 level C",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 4,
+      "id": "CA03-04",
+      "file": "CA-step-04-synthetic-fixtures-and-standin-host.md",
+      "wave": 1,
+      "description": "Shared synthetic test harness for the whole plan (new test-only modules): the fake transport, the fake loader/conditioner/sampler spies, the two-clip First/Last/guide fixture (15 s -> 362 frames, 4.75 s -> 114, 11.00 s -> 264, a Fixed guide at 114 and movable guides at 131/264, one image reused as one clip's First and Last and as a guide and another clip's Last), the two request-limit boundary fixtures, and the isolated stand-in host runner that materialises a temporary user/cache/temp root, a generated workflow/config and a local URL. No production file is touched.",
+      "touches": [
+        "tests/fl2va_fixtures.py",
+        "tests/fl2va_host_standin.py",
+        "tests/test_fl2va_fixtures.py"
+      ],
+      "depends_on": [],
+      "dependency_reason": "none",
+      "parallel_group": "W1 level A with step 01 (disjoint files)",
+      "complexity": "standard",
+      "status": "pending"
+    },
+    {
+      "number": 5,
+      "id": "CA03-05",
+      "file": "CA-step-05-fl2va-head-revision-and-scope-gate.md",
+      "wave": 2,
+      "description": "Owner-scoped FL2VA record with the single head, the working-state declaration arrival channel, and enablement (prompt_enhancement.py + extender.py): the distinct versioned FL2VA record (`<cache_root>/prompt_enhancement/<owner>.fl2va.json` + ring) carrying head_revision, record identity, approval generation, action state, fingerprint, schema, mode, coverage and entries; one atomic write per advance and nothing for an unchanged fingerprint; the total arrival order per owner; the one POST `/h3_extender/enhancement/state` handler inside the existing internal route block; and `_enhancement_scope_error` admitting FL2VA while still refusing previous_clip First source, Continue Existing Video, a connected Prompt Pack, an active Latent Refine and a non-full_batch run_mode, with a dormant motion_context neutral and Off unchanged.",
+      "touches": [
+        "prompt_enhancement.py",
+        "extender.py",
+        "tests/test_fl2va_record_head.py",
+        "tests/test_prompt_enhancement_flow.py",
+        "tests/test_prompt_regeneration_flow.py"
+      ],
+      "depends_on": [3],
+      "dependency_reason": "behavior+resource: consumes the FL2VA request/row contract (steps 01-03) and serializes on prompt_enhancement.py",
+      "parallel_group": "W2 level A",
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 6,
+      "id": "CA03-06",
+      "file": "CA-step-06-fl2va-dispatch-and-enhanced-render.md",
+      "wave": 2,
+      "description": "Enablement dispatch and the enhanced FL2VA render (extender.py): select the FL2VA cache manifest (read-only fl2va_engine.fl2va_cache_state), the FL2VA conditioner (`make_fl2va_conditioning`) and the FL2VA renderer for an admitted enhanced FL2VA action by generation_mode alone; pass the approved prompt and the merged guide indices through new keyword-only parameters on `_extend_fl2va`; never use the Ref2VA manifest, `_run_ref2va_independent` or the Ref2VA Motion path for an enhanced FL2VA render; admit a dormant motion_context; refuse a current Ref2VA approval replayed into FL2VA and a current FL2VA approval replayed into Ref2VA with zero calls, zero samples, no write, no admission and no head advance.",
+      "touches": [
+        "extender.py",
+        "tests/test_prompt_enhancement_render.py"
+      ],
+      "depends_on": [5],
+      "dependency_reason": "behavior+resource: needs the record/head decision fields and serializes on extender.py",
+      "parallel_group": "W2 level B",
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 7,
+      "id": "CA03-07",
+      "file": "CA-step-07-reuse-digest-provenance-and-applied-frames.md",
+      "wave": 2,
+      "description": "Provenance-gated computed reuse, the versioned per-clip digest and the authoritative applied-frame write (extender.py + fl2va_engine.py): compare a versioned per-clip digest over the inputs that reach conditioning and sampling (final text, role-bound asset content, ordered guide ids/content/resolved indices, aligned frame_count/fps/size, effective seed, effective LoRAs and sigmas; unknown identity is a miss) before the FL2VA computed hard-reuse branch; write `provenance = {schema: 1, origin: \"off\"|\"enhanced\", digest?}` in the same atomic descriptor write as the segment; run the one-time legacy migration in `sync_fl2va_manifest` behind a manifest marker; close the four provenance classes (legacy/off/enhanced/unknown) so a timing-only change misses and Validated still locks; and record the applied guide frame per clip at the render commit or exact-match reuse commit.",
+      "touches": [
+        "extender.py",
+        "fl2va_engine.py",
+        "prompt_enhancement.py",
+        "tests/test_prompt_enhancement_render.py"
+      ],
+      "depends_on": [6],
+      "dependency_reason": "resource: same extender.py and tests/test_prompt_enhancement_render.py; behavior: needs the committed enhanced descriptor path (and the pure applied-frame transition extends the step-05 record module, which is already serialized before this step)",
+      "parallel_group": "W2 level C",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 8,
+      "id": "CA03-08",
+      "file": "CA-step-08-guide-row-schema-and-pin.md",
+      "wave": 2,
+      "description": "Modern guide-row schema, the legacy/modern discriminator, strict raw-value validation and Fixed pinning (extender.py): `guide_schema: 2` beside `guides` with `{guide_id, frame, frame_idx, timing_mode}` and no project-format bump (PROJECT_FORMAT_VERSION stays 4); legacy normalization unchanged for legacy clips; modern rows validated on the raw persisted values before any coercion (frame present, frame_idx a JSON integer, guide_id present and unique, timing_mode in the closed pair, no unknown key, at most three rows) with the clip and offending row named and never repaired into Fixed zero; wired merged-schedule validation after decode and before any credential read; the pin rule that captures only the last authoritative applied frame for that same row and image and only while it satisfies the full Fixed constraints (interior bounds, ascending order, 17-frame gaps, no First/Last anchor), otherwise preserving the authored value; and the per-guide payload rows (proposedFrame, appliedFrame, resolvedSeconds, lifecycle).",
+      "touches": [
+        "extender.py",
+        "tests/test_fl2va_guide_rows.py"
+      ],
+      "depends_on": [7],
+      "dependency_reason": "behavior+resource: the pin reads the applied-frame records written by step 07 and serializes on extender.py",
+      "parallel_group": "W2 level D",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 9,
+      "id": "CA03-09",
+      "file": "CA-step-09-approval-admission-and-resume.md",
+      "wave": 2,
+      "description": "Revision-bound approval, admission, the inherited action plan and the resume snapshot (extender.py): approval admitted only with the current (revision, record identity, approval generation) triple and a terminal result publishing/admitting only when its triple equals the head exactly; a fresh approval generation on every accepted replacement while the content-only reuse digest is unchanged; Previous kept byte-identical on refusal/invalid and reload never promoting a stored record; the crash-safe admission boundary before any renderer/sampler call with render inputs still resolved for a stale approval; the inherited action plan counters (repeated Prepare, zero eligible + missing Validated checkpoint, both lock/unlock branches, Regenerate all, one-clip Regenerate with peers retained); and the resume snapshot's binding, revocation, one-shot and failed-retry rules with zero provider calls on any refusal.",
+      "touches": [
+        "extender.py",
+        "tests/test_prompt_enhancement_flow.py",
+        "tests/test_fl2va_resume_snapshot.py"
+      ],
+      "depends_on": [8],
+      "dependency_reason": "behavior+resource: admission compares the head, the digest decision and the applied frames; serializes on extender.py",
+      "parallel_group": "W2 level E",
+      "complexity": "frontier",
+      "status": "pending"
+    },
+    {
+      "number": 10,
+      "id": "CA03-10",
+      "file": "CA-step-10-guide-strip-timing-and-lifecycle.md",
+      "wave": 3,
+      "description": "Guide strip timing ownership, row identity and the proposed/applied lifecycle (web/extender.js): stable `guide_id` on every row with deterministic legacy ids, the Fixed / PE chooses ownership control, the authored frame field that typing never rewrites from a render, the per-guide timing-result status (Fixed / Proposed / Applied frame and time) and the per-clip review state (Proposed / Applied / Previous / Out of date), with per-card focus, scroll and selection surviving repaints, the three-row cap and the existing add/replace/remove controls kept.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-enhancement.test.mjs"
+      ],
+      "depends_on": [8],
+      "dependency_reason": "behavior: renders the per-guide payload rows and lifecycle produced by step 08",
+      "parallel_group": "W3 level A",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 11,
+      "id": "CA03-11",
+      "file": "CA-step-11-pe-region-in-flow-and-clipboard-copy.md",
+      "wave": 3,
+      "description": "In-flow Prompt Enhancement region, prompt readability and clipboard-only Copy (web/extender.js): replace the absolutely positioned panel body with an in-flow expandable region so no expansion obscures another control and the media strip stays persistently reachable above the panel with each clip's First/Last group aligned to its card; make the review full text selectable, vertically resizable, keyboard-expandable and height/scroll/selection/focus preserving across repaints; and make Copy use the clipboard only, never writing authored text, cache, approval or head, reporting a clipboard failure without disabling Approve. Replaces the copy-to-source and overlay-panel test expectations with their named successors.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-enhancement.test.mjs"
+      ],
+      "depends_on": [10],
+      "dependency_reason": "resource: same two files as step 10",
+      "parallel_group": "W3 level B",
+      "complexity": "standard",
+      "status": "pending"
+    },
+    {
+      "number": 12,
+      "id": "CA03-12",
+      "file": "CA-step-12-refusal-stale-and-resume-states.md",
+      "wave": 3,
+      "description": "Refusal, incomplete, stale, Previous and resume states plus the working-state declaration sender (web/extender.js): render the two fixed no-video lines distinctly from configuration/transport errors, show Previous as visible but never approvable, disable in-flight actions with a stated reason, hide Manual actions in Automatic, hide proposal controls (not authored inputs) in Off, show Resume only for an interrupted plan with a recoverable snapshot and disable it with a stated reason otherwise, keep revision only in memory (re-read on load, reload and every status response, never persisted), send one FE->BE declaration on an authored edit / guide-mode toggle / add-replace-remove and none for an unchanged fingerprint, and keep the closed ten-member planState set with the nine automatic-* members and no automatic-ready.",
+      "touches": [
+        "web/extender.js",
+        "tests/prompt-enhancement.test.mjs"
+      ],
+      "depends_on": [11],
+      "dependency_reason": "resource: same two files as steps 10-11",
+      "parallel_group": "W3 level C",
+      "complexity": "expert",
+      "status": "pending"
+    },
+    {
+      "number": 13,
+      "id": "CA03-13",
+      "file": "CA-step-13-isolated-browser-lane-hit-tests.md",
+      "wave": 3,
+      "description": "Isolated headless-browser acceptance lane for A6 (new test-only files): launch one headless browser with a test-only profile inside the run temp root, load the two generated FL2VA workflow templates against the local stand-in host URL at wide and narrow viewports with PE open, discover every changed media and PE control by role/accessible name and hit-test that the element at the control's visual centre is that control or its descendant, assert Expand/Collapse and Copy keep focus predictable and alter no approval, assert resize and scroll move neither focus nor approval, assert Review first and Automatic open in their authored modes, and assert Automatic leaves automatic-preparing only into a closed automatic member. Records the dependency set (web/extender.js, the workflow templates, the stand-in URL) in the lane receipt.",
+      "touches": [
+        "tests/browser-lane/fl2va_browser_lane.mjs",
+        "tests/browser-lane/fl2va-browser-lane.test.mjs"
+      ],
+      "depends_on": [12],
+      "dependency_reason": "behavior: asserts the delivered FE controls and states from steps 10-12",
+      "parallel_group": "W3 level D",
+      "complexity": "standard",
+      "status": "pending"
+    },
+    {
+      "number": 14,
+      "id": "CA03-14",
+      "file": "CA-step-14-example-workflows-and-docs.md",
+      "wave": 4,
+      "description": "Two new FL2VA example graphs and the documentation (new + modified artifacts): create `Workflow/H3 FL2VA PE test 1 - review first.json` and `Workflow/H3 FL2VA PE test 2 - automatic.json` as FL2VA graphs (fl2va_model chain, generation_mode fl2va, motion_context off, run_mode full_batch, refinement off, one enhancement_mode per file) carrying the timed-guide payload (`guide_schema: 2`, a Fixed row and a movable row per clip), blank prompts/First/Last/guides, a short usage note, no credentials, no private metadata and no internal sink node; extend `tests/test_h3_test_workflows.py` additively with the FL2VA pair as a new parametrization (node inventory, FL2VA model link only, mode/scope per file, widget parity, blank content, sanitization, link integrity, guide row shape) while leaving every existing Ref2VA assertion untouched; then document the delivered behaviour in README.md and record the changes in CHANGES.md.",
+      "touches": [
+        "Workflow/H3 FL2VA PE test 1 - review first.json",
+        "Workflow/H3 FL2VA PE test 2 - automatic.json",
+        "tests/test_h3_test_workflows.py",
+        "README.md",
+        "CHANGES.md"
+      ],
+      "depends_on": [9, 12],
+      "dependency_reason": "behavior: the graphs and the docs describe delivered backend admission and frontend states",
+      "parallel_group": "W4 level A",
+      "complexity": "standard",
+      "status": "pending"
+    },
+    {
+      "number": 15,
+      "id": "CA03-15",
+      "file": "CA-step-15-test-migration-closure-and-evidence.md",
+      "wave": 5,
+      "description": "Test-migration closure and the acceptance evidence records (iteration reports only, no product or test file): record the closure reconciliation of the seven test-lifecycle dispositions and the eighteen named successors against the delivered files, the A6 isolated-browser-lane receipt (result plus its dependency set) and the A7 stand-in-host lane receipt (result plus its dependency set), the brokered fast-default and in-scope hard VerySlow gate receipts with commit and workspace state, and the honest statement of what is not claimed (visual parity on real weights stays optional and non-gating). Changes no test and no production file; owns no test group.",
+      "touches": [
+        ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/reports/test-migration-closure.md",
+        ".harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/reports/acceptance-evidence.md"
+      ],
+      "depends_on": [13, 14],
+      "dependency_reason": "evidence: records the receipts of the lanes and the migration closure after every code and artifact step",
+      "parallel_group": "W5 level A",
+      "complexity": "low",
+      "status": "pending"
+    }
+  ],
+  "non_plan_evidence": "The brokered Stage-5.5 baseline and Stage-7 gate receipts are workflow evidence, not plan steps; step 15 only records them. The optional non-gating real-weights visual check is not planned."
+}
