@@ -227,3 +227,95 @@ Mechanical checks on the amended spec: the manifest YAML block parses and all 27
 **Composed options rather than exclusive choices.** R2-B2 declares the working-state edit event *and* keeps the next-submission fingerprint fallback, so a submission racing its declaration is still admitted while a delayed result still cannot publish. R2-B6 keeps the plain-reply anchored branch in its own precedence row instead of deleting it, because A4 requires that refusal to be decidable.
 
 **Deliberate non-changes.** None: all six Round 2 blocking findings and all six non-blocking findings were changed. `mechanism-dispositions.md` was not edited: its recorded hashes are historical, and this amendment does not certify that report.
+
+## Amendment change/no-change — after Round 3 trim
+
+Amender: `ca03-trim-r3` (delegated document amender; independent of both reviewers and of the Round 1 and
+Round 2 amenders).
+Artifact amended: `.harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/specs/CA-03-specs.md`.
+Previous sha256: `C3D3E0E447058C179E669BF1E450159DC20804943FB7C51FBAA7EDFC6BCCCBCA` (408 lines).
+New sha256: `327D3CE629D5FEDC0CA9F59DBC4CE923A78BB786EEA93607CC597482F7C9634E` (247 lines, 188 non-blank;
+re-read end to end after the final edit).
+New iteration report: `.harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/reports/code-anchored-gap.md`
+— the code-anchored inventory (untracked; no code, test, workflow, plan or dispositions-report file touched).
+Round 1 and Round 2 text above are reviewer-owned and were not edited; this section is the amender's
+attribution only. It does not certify resolution and changes no verdict, finding identity, failure scenario,
+status or fix-attempt count. Nothing was committed.
+
+### Trim rationale
+
+An independent check found the spec at 408 lines re-stating mechanisms the code already implements.
+Re-reading the code at `ec48520` produced the inventory in `reports/code-anchored-gap.md`: of fourteen
+requirements, four are already satisfied unmodified — guide payload acceptance, First/Last-then-guides
+ordering with native picture ordinals, the request ceilings, and the lazy boundary — and ten need code.
+The trim therefore replaces re-specification with citation: implemented behaviour is named once with its
+`file:line` and register row, and the normative text that remains is only what the code does not yet do.
+Each removed passage was (a) a restatement of implemented behaviour now cited, (b) a duplicate explanation
+of a decision that survives elsewhere, or (c) derivation arithmetic a planner can re-run from the cited
+function. The result is 39% shorter by line and 34% shorter by bytes. The residual above this round's
+150–220-line target is the mandated closed wire tables, the executable frontend inventory, the eight
+invariants, the seven acceptance criteria and the seven test-migration dispositions, each already one line
+per row.
+
+### What was removed, and where its substance now lives
+
+| removed passage | disposition |
+|---|---|
+| 14-row premise table (P1–P14) | Replaced by the register reference to `reports/code-anchored-gap.md` (rows G1–G14) plus seven inline anchors; the recorded-only qualifier is retained. |
+| 15-row action/eligibility table | Replaced by the inherited-action-plan paragraph (eligibility, `reuse`/`supplement`/`full`, `full`/`merge`/`replace`, call and admission counts, lock/unlock) and A3's per-row counters. R1-B3's outcomes survive as requirements; the rows restated `prompt_enhancement.py:381-389,583-609,702-773`. |
+| 27-entry `plan_transitions` list | Replaced by the five new or changed transitions plus the closed-cycle rule and the `automatic-*` exit rule; the inherited cycle is already implemented panel behaviour. |
+| Attachment-label / picture-ordinal derivation | One baseline citation (`fl2va_engine.py:1247-1338`) plus A1's assertions. |
+| Request-ceiling arithmetic | One citation (`prompt_enhancement.py:992-997,1020-1037,1444-1500`) stating the FL2VA request reuses the existing builder and no new budget. |
+| Lazy-hook restatement | One boundary bullet citing `extender.py:6806-6810`. |
+| Guide cap and coercion prose | One citation (`extender.py:3014-3037`) inside the legacy-row bullet. |
+| Alignment arithmetic narrative | One requirement line plus register row G1; the derivation moves to the report. |
+| "Code-anchored baseline" bullets (duplicate geography) | Removed; the report carries them. |
+| Pretty-printed wire example (17 lines) | One compact but complete valid example (4 lines). |
+| `layout_transitions` and canvas element rows | Removed from the manifest; canvas is not actuated by A6, and panel/full-text states are stated to be FE-only in one sentence. |
+| Benefit table (7 rows) | One classified paragraph naming the A-series oracle for each claimed benefit. |
+| Decision-trace prose duplication | One attribution paragraph plus the touched-surface table. |
+
+### The eight retained invariants and where they live
+
+| # | invariant | section |
+|---|---|---|
+| 1 | the exact aligned integer `frame_count` is the only timing authority | `## Resolved invariants` 1; `## Timing, guide rows, and schedule` (Request timing); A1 |
+| 2 | per-guide integer indices, movable guides only | invariants 2; `## Response grammar and refusal` (`guide_frames`); A5 |
+| 3 | Fixed is local-only; pinning uses the applied frame under the full Fixed constraints | invariants 3; Timing (Fixed pinning); A2 |
+| 4 | closed wire grammar and refusal precedence | invariants 4; Response grammar (member table, wrappers, precedence, cue grammar); A4 |
+| 5 | one owner-scoped head; approval/revision binding | invariants 5; `## Approval, revision, and arrival`; A3 |
+| 6 | provenance gates the FL2VA computed-reuse branch | invariants 6; `## Cache, provenance, and resume`; A5 |
+| 7 | legacy/modern guide-row discrimination and Off untouched | invariants 7; Timing (Row schema, Discriminator); A2 |
+| 8 | load-versus-no-load boundary | invariants 8; `## Load, sample, and admission`; A3 |
+
+Other outcomes retained unchanged in substance: the executable frontend inventory and the typed FE↔BE
+contract with the closed `planState` set and region dependencies; A1–A7; the seven test-migration
+dispositions and the eighteen named successor tests; the six bound environmental criteria; the user and
+agent decision trace, touched surfaces and receipts; and the withdrawn alternatives.
+
+### Moved to `## Not in this increment`
+
+Multi-clip scene/transition scheduling beyond per-clip timing; hybrid Ref2VA guides; First-from-Previous;
+Continue Existing Video; provider batching; Motion On for Ref2VA. The first four were previously implied by
+the manifest/sketch ambition or by the refusal inventory and are now explicitly follow-up. The refusals
+themselves stay in force for this increment (A7.c), so nothing became permitted by moving it here.
+
+### Round 1 and Round 2 findings
+
+**No Round 1 or Round 2 finding was reversed, weakened or reopened.** Every outcome those rounds resolved
+is still specified: R1-B1 (six bound environmental criteria); R1-B2 and R2-B2 (head, arrival channel,
+content-plus-revision admission); R1-B3 and R2-B4 (action plan and conditional unlock); R1-B4 and R2-B6
+(closed grammar, precedence, anchored fallback); R1-B5 (attachment labels versus native ordinals, now
+cited to the unchanged code); R1-B6 (modern validation and pinning); R1-B7 (provenance classes); R1-B8 and
+R2-B3 (A5 i / i.b / ii split); R1-B9 (resume); R1-B10, R2-B1 and R2-B5 (dispatch, dormant Motion,
+no-load versus no-sample); R1-B11 (manifest, typed contract, region dependencies, hit tests); R1-B12 and
+R2-N2 (dispositions and the per-consumer `SCOPE_CASES` split); R1-N1 (register with recorded qualifiers);
+R1-N2 (attribution, touched surfaces, benefit classification, receipts); R2-N1 (scope-gate coverage);
+R2-N3 (closed `planState`, FE-only layout states); R2-N4 (mode dropdown in A6, row counters); R2-N5
+(`guide_schema` container, no project-format bump); R2-N6 (citation targets).
+
+Mechanical checks on the trimmed spec: the manifest YAML block parses (4 regions, 24 elements, 5
+transitions); every `plan_transitions` endpoint is a member of the closed `planState` set; markdown tables
+are pipe-consistent (escaped `\|` inside cells); no stale premise (`P1`–`P14`) or report-row (`G15`)
+references remain; the report and sketch links resolve. This repository defines no `doc_contract` marker or
+guard (`pytest.ini`, `tests/`), so no document lane applied and no test was run.
