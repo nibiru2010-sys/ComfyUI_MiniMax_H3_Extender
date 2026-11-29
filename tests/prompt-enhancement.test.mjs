@@ -340,7 +340,10 @@ async function fixture(options = {}) {
         FormData,
         File,
         navigator: { clipboard },
-        fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+        // Every HTTP interaction is a local stub. The default answers one successful empty
+        // JSON body; a case that has to observe the region's own routes installs its own
+        // recorder before the load/arrival hook runs (`options.fetch`).
+        fetch: options.fetch || (async () => ({ ok: true, json: async () => ({ ok: true }) })),
     });
     vm.runInContext(source, context);
     // Layout, workflow capture and native-widget helpers are unrelated to the
@@ -563,6 +566,25 @@ async function fixture(options = {}) {
             // Flush the module's own serialized reconciliation: a no-op scheduled through
             // the production entry point resolves once every queued task has settled.
             return vm.runInContext("scheduleEnhancementReconcile(() => undefined)", context, { filename: "driver" });
+        },
+        // The production arrival entry point: the head readback the load/configure hook and
+        // the explicit reload path call. It is awaited here so a case can observe the
+        // adoption, not merely that a request went out.
+        arrival() {
+            return vm.runInContext(
+                "refreshEnhancementHead(node, node.__h3Extender)",
+                context,
+                { filename: "driver" },
+            );
+        },
+        // The production declaration sender, called directly (never through a DOM event) so a
+        // case can prove the unchanged-fingerprint no-op without an edit.
+        declare() {
+            return vm.runInContext(
+                "sendEnhancementWorkingState(node, node.__h3Extender)",
+                context,
+                { filename: "driver" },
+            );
         },
         setEnhancement(patch) {
             Object.assign(enhancement(), patch);
@@ -3438,4 +3460,526 @@ test("a Ref2VA carrier stays pair-free and an unavailable fingerprint refuses in
     assert.equal(fl2va.runtime().enhancementReservation, null,
         "the refused action releases its reservation");
     assert.match(fl2va.noticeText(), /fingerprint/i);
+});
+
+// ------------------------------------------------- the arrival readback and the declaration
+//
+// R1-B2: the client never read the persisted head back on load and never declared a working
+// state, so an authored edit could not make the stored review stale server-side and a reload
+// could not show what the server holds. These cases drive the real module's own two entry
+// points (`refreshEnhancementHead`, `sendEnhancementWorkingState`) and the production load
+// hook, and read the fingerprint from the backend's own recipe rather than a literal.
+//
+// The head is memory-only by contract, so a reload oracle has to say what the browser holds:
+// a session that has already received a payload holds the head's project token (the execution
+// path publishes it); a cold page load holds nothing and the server's refusal is the foreign
+// case below. Both are asserted; neither is faked with a token the browser invented.
+
+const HEAD_ROUTE = "/h3_extender/enhancement/state";
+const PROJECT_TOKEN = "p".repeat(32);
+// Longer than the module's own debounce window, so a settled edit has been sent.
+const DECLARE_WAIT = 350;
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// One recorder for the region's own HTTP surface on the state route: a GET is the head
+// readback, a POST is the working-state declaration. Nothing else is expected here.
+function headCalls({ readback = null, declaration = null } = {}) {
+    const calls = [];
+    const fetchStub = async (url, options = {}) => {
+        const method = String(options.method || "GET").toUpperCase();
+        const body = options.body ? JSON.parse(String(options.body)) : null;
+        calls.push({ url, method, body });
+        const answer = method === "GET" ? readback : declaration;
+        if (typeof answer === "function") return answer({ url, method, body, calls });
+        return answer || { ok: true, json: async () => ({ ok: true, bound: false, revision: 0 }) };
+    };
+    return {
+        calls,
+        fetch: fetchStub,
+        gets: () => calls.filter((call) => call.method === "GET"),
+        posts: () => calls.filter((call) => call.method === "POST"),
+    };
+}
+
+function boundReadback(extra = {}) {
+    return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+            ok: true,
+            bound: true,
+            revision: 5,
+            fingerprint: HASH_B,
+            approval_generation: 4,
+            approval_token: "k".repeat(64),
+            project_token: PROJECT_TOKEN,
+            snapshot_id: null,
+            plan_state: "stale",
+            ...extra,
+        }),
+    };
+}
+
+// The declaration reply echoes the fingerprint the client declared, exactly as the backend's
+// own record readback does after the atomic advance.
+function declarationReply(extra = {}) {
+    return ({ body }) => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+            ok: true,
+            bound: true,
+            changed: true,
+            revision: Number(body.revision) + 1,
+            fingerprint: body.fingerprint,
+            approval_generation: 5,
+            approval_token: "k".repeat(64),
+            project_token: body.project_token,
+            snapshot_id: null,
+            plan_state: "stale",
+            ...extra,
+        }),
+    });
+}
+
+// A ready Review-first FL2VA region whose head the browser has already read: revision 3 at
+// HASH_A, holding the head's project token.
+async function seatedFl2vaFixture({ fetch: fetchStub } = {}) {
+    const f = await fl2vaEnhancementFixture("review_first");
+    f.context.fetch = fetchStub;
+    f.runtime().enhancementHead.projectToken = PROJECT_TOKEN;
+    f.runtime().enhancementHead.revision = 3;
+    f.runtime().enhancementHead.fingerprint = HASH_A;
+    f.complete(fl2vaPayload({ revision: 3 }));
+    assert.equal(f.statusText(), READY_TEXT, "the fixture starts from a current proposal");
+    return f;
+}
+
+test("arrival re-reads the head with the held token and a moved head is shown out of date", async () => {
+    const head = headCalls({ readback: boundReadback() });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    const answer = await f.arrival();
+    assert.ok(answer && answer.status === 200, "the arrival resolved the server's answer");
+
+    assert.equal(head.gets().length, 1, "arrival performs exactly one head readback");
+    assert.equal(head.posts().length, 0, "a readback is never a declaration");
+    const url = head.gets()[0].url;
+    assert.ok(url.startsWith(`${HEAD_ROUTE}?`), `the readback is the existing state route: ${url}`);
+    const query = new URLSearchParams(url.slice(HEAD_ROUTE.length + 1));
+    assert.equal(query.get("owner_id"), "7");
+    assert.equal(query.get("project_token"), PROJECT_TOKEN,
+        "the browser presents the project token it holds");
+
+    // The server's head is adopted: revision, fingerprint, project token and the rest.
+    assert.equal(f.runtime().enhancementHead.revision, 5);
+    assert.equal(f.runtime().enhancementHead.fingerprint, HASH_B);
+    assert.equal(f.runtime().enhancementHead.projectToken, PROJECT_TOKEN);
+    assert.equal(f.runtime().enhancementHead.generation, 4);
+    assert.equal(f.runtime().enhancementHead.token, "k".repeat(64));
+    assert.equal(f.enhancement().headState, "bound");
+
+    // The stored review the page shows was built at revision 3 from HASH_A, so it is not the
+    // head's content any more: it renders as out of date and Approve is unavailable, rather
+    // than a reload silently leaving it ready.
+    assert.equal(f.enhancement().status, "changed");
+    assert.equal(f.enhancement().planState, "stale");
+    assert.notEqual(f.statusText(), READY_TEXT, "a moved head is never rendered as ready");
+    assert.match(f.statusText(), /^Proposal out of date/);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.submissions.length, 0, "the readback spends no provider call and queues nothing");
+});
+
+test("a reload that cannot present a token names the unverified head instead of showing it ready", async () => {
+    const head = headCalls({
+        readback: {
+            ok: false,
+            status: 409,
+            json: async () => ({ ok: false, reason: "foreign_project" }),
+        },
+    });
+    // A cold page reload: this page has received no payload, so it holds neither the project
+    // token nor a proposal. The stored head exists server-side, and the readback it can make
+    // is refused by design - the region must say so rather than invite a Queue against a head
+    // it could not read.
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+    f.context.fetch = head.fetch;
+    assert.equal(f.runtime().enhancementHead.projectToken, "");
+    assert.equal(f.enhancement().hasPayload, false);
+
+    await f.arrival();
+
+    assert.equal(head.gets().length, 1);
+    assert.equal(head.posts().length, 0, "a refused readback is not retried and declares nothing");
+    const query = new URLSearchParams(head.gets()[0].url.slice(HEAD_ROUTE.length + 1));
+    assert.equal(query.get("project_token"), "", "nothing is invented in place of the token");
+    assert.equal(query.get("owner_id"), "7");
+
+    assert.equal(f.runtime().enhancementHead.verified, false);
+    assert.equal(f.enhancement().headState, "foreign",
+        "an unverifiable stored head is its own named state");
+    assert.match(f.statusText(), /could not be re-read/i,
+        "the region states the unverified head instead of Queue-to-prepare");
+    assert.match(f.statusText(), /Queue once/i, "the bounded line says how to recover");
+    assert.match(f.statusText(), /not shown as current/i);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.match(f.noticeText(), /could not be re-read/i, "the bounded line is visible");
+    // The authored state the user holds is untouched by a failed readback.
+    assert.equal(f.widget("scene_brief").value, "");
+});
+
+test("an unbound readback adopts revision 0 and never promotes the held proposal to current", async () => {
+    const head = headCalls({
+        readback: { ok: true, status: 200, json: async () => ({ ok: true, bound: false, revision: 0 }) },
+    });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    await f.arrival();
+
+    assert.equal(f.runtime().enhancementHead.verified, true);
+    assert.equal(f.runtime().enhancementHead.revision, 0);
+    assert.equal(f.runtime().enhancementHead.fingerprint, "");
+    assert.equal(f.enhancement().headState, "unbound");
+    // No record means the held proposal is not the server's current head: it is not ready.
+    assert.notEqual(f.statusText(), READY_TEXT);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(head.posts().length, 0);
+});
+
+test("a workflow load re-reads the head through the production load hook", async () => {
+    const head = headCalls({ readback: boundReadback({ revision: 2, fingerprint: HASH_C }) });
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        loadOrder: true,
+        fetch: head.fetch,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+    // The hook is async; give its one round trip a turn to settle.
+    await sleep(0);
+
+    assert.equal(head.gets().length, 1, "the load hook fetches the head readback exactly once");
+    const query = new URLSearchParams(head.gets()[0].url.slice(HEAD_ROUTE.length + 1));
+    assert.equal(query.get("owner_id"), "7");
+    assert.equal(query.get("project_token"), "",
+        "a cold page load holds no token, and none is invented");
+    assert.equal(f.runtime().enhancementHead.revision, 2);
+    assert.equal(f.runtime().enhancementHead.fingerprint, HASH_C);
+    assert.equal(f.enhancement().headState, "bound");
+    assert.equal(head.posts().length, 0, "a load reads, it never declares");
+});
+
+test("an authored edit declares exactly one working state with the carrier's own fingerprint", async () => {
+    const head = headCalls({ readback: boundReadback({ revision: 3, fingerprint: HASH_A }), declaration: declarationReply() });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    const brief = f.byNav(USER_PROMPT);
+    brief.value = "The harbour at dusk";
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+
+    const posts = head.posts();
+    assert.equal(posts.length, 1, "one settled authored edit is exactly one declaration");
+    assert.equal(posts[0].url, HEAD_ROUTE, "the internal state route is the destination");
+    const body = posts[0].body;
+    assert.deepEqual(
+        Object.keys(body).sort(),
+        ["action_state", "declaration_id", "fingerprint", "owner_id", "project_token", "revision", "seq"],
+        "exactly the seven declared members",
+    );
+    assert.equal(body.owner_id, "7");
+    assert.equal(body.project_token, PROJECT_TOKEN);
+    assert.equal(body.revision, 3, "the declaration carries the revision this browser last read");
+    assert.equal(Number.isInteger(body.seq), true);
+    assert.equal(Number.isInteger(body.seq) && body.seq >= 0, true);
+    assert.ok(String(body.declaration_id).length > 0, "the declaration id is a fresh opaque id");
+    assert.equal(String(body.declaration_id).includes("The harbour"), false);
+    assert.equal(JSON.stringify(body).includes("dusk"), false,
+        "no prompt text travels in a declaration");
+
+    // The declared digest is the backend's own for the new authored inputs, and it is the very
+    // value the submission carrier's builder computes: one implementation, not two.
+    const expected = backendOracle({
+        op: "fingerprint",
+        authored: { ...fl2vaAuthored("review_first"), brief: "The harbour at dusk" },
+    });
+    assert.equal(body.fingerprint, expected.fingerprint,
+        "the declaration carries the backend recipe's digest for the authored inputs");
+    const pair = await f.run("enhancementSubmissionPair(node.__h3Extender)");
+    assert.equal(pair.fingerprint, body.fingerprint,
+        "the carrier and the declaration compute the fingerprint with the same function");
+    assert.equal(body.action_state, "stale",
+        "the edit moved the ready proposal out of date, so the head is declared stale");
+
+    // The declaration is a zero-provider-call arrival: no queue submission, no approval.
+    assert.equal(f.submissions.length, 0);
+    assert.equal(f.widget("enhancement_approval").value, "");
+
+    // The adopted reply is the server's word: the revision advanced and the region is stale.
+    assert.equal(f.runtime().enhancementHead.revision, 4);
+    assert.equal(f.runtime().enhancementHead.fingerprint, body.fingerprint);
+    assert.notEqual(f.statusText(), READY_TEXT);
+
+    // The same edit again is current in content: the DOM guard and the sender both no-op.
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1, "an unchanged authored value sends nothing");
+});
+
+test("a burst of edits collapses into one declaration and a repaint is a no-op", async () => {
+    const head = headCalls({ readback: boundReadback({ revision: 3, fingerprint: HASH_A }), declaration: declarationReply() });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    const brief = f.byNav(USER_PROMPT);
+    for (const value of ["The", "The harbour", "The harbour at dusk"]) {
+        brief.value = value;
+        brief.dispatch("input");
+    }
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1, "a burst inside one settle window is one declaration");
+
+    // A second settled edit is one more declaration, with the next sequence and the newest
+    // fingerprint (no edit is lost, and the client counter only moves forward).
+    brief.value = "The harbour at dusk, wide";
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 2);
+    assert.ok(head.posts()[1].body.seq > head.posts()[0].body.seq,
+        "the follow-up declaration carries the next sequence");
+    assert.notEqual(head.posts()[1].body.fingerprint, head.posts()[0].body.fingerprint,
+        "the follow-up carries the newest fingerprint");
+
+    // A mere repaint declares nothing, and the sender itself is a no-op on an unchanged
+    // fingerprint (mirroring the backend's "unchanged fingerprint writes nothing").
+    const before = head.posts().length;
+    f.run("render(node, node.__h3Extender)");
+    f.run("render(node, node.__h3Extender)");
+    f.run("paintEnhancementRegion(node, node.__h3Extender)");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, before, "a repaint never declares a working state");
+    assert.equal(await f.declare(), false, "an unchanged fingerprint sends nothing");
+    assert.equal(head.posts().length, before);
+});
+
+test("a declaration never fires while a prompt-only pass is in flight", async () => {
+    const head = headCalls({ readback: boundReadback({ revision: 3, fingerprint: HASH_A }), declaration: declarationReply() });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    // Hold the prompt-only host call open so the pass is genuinely in flight.
+    const realQueuePrompt = f.api.queuePrompt;
+    let release = null;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let posted = false;
+    f.api.queuePrompt = async (...args) => {
+        posted = true;
+        await gate;
+        return realQueuePrompt.apply(f.api, args);
+    };
+    const pending = f.submit("prepare", "all");
+    for (let attempt = 0; attempt < 200 && !posted; attempt += 1) await flush();
+    assert.equal(posted, true, "the prompt-only pass reached the host");
+    assert.notEqual(f.runtime().enhancementReservation, null, "the pass is in flight");
+
+    // A guide removal during the flight is an authored edit that does not retire the pass
+    // (`removeClipFrame` is not one of the `markEnhancementChanged` callers), so the sender
+    // must defer rather than interleave a declaration with the submission.
+    f.byNav(guideNav("clip_1", "g1", "remove")).dispatch("click");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 0,
+        "no declaration while the prompt-only pass is in flight");
+
+    release();
+    assert.equal(await pending, true);
+    f.api.queuePrompt = realQueuePrompt;
+    // The pass is only over once its terminal payload arrives; only then is the region free
+    // of a prompt-only action (the deferred declaration must wait for exactly that).
+    f.executed("prompt-1");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1,
+        "the deferred declaration fires exactly once, after the pass settled");
+});
+
+test("edits during one in-flight declaration collapse into one follow-up", async () => {
+    let release = null;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let held = false;
+    const head = headCalls({
+        readback: boundReadback({ revision: 3, fingerprint: HASH_A }),
+        declaration: async ({ body }) => {
+            // Hold the first declaration's round trip open so later edits arrive in flight.
+            if (!held) {
+                held = true;
+                await gate;
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    ok: true,
+                    bound: true,
+                    changed: true,
+                    revision: Number(body.revision) + 1,
+                    fingerprint: body.fingerprint,
+                    project_token: body.project_token,
+                }),
+            };
+        },
+    });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+    const brief = f.byNav(USER_PROMPT);
+
+    brief.value = "First edit";
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1, "the first declaration is in flight");
+    const firstSeq = head.posts()[0].body.seq;
+
+    for (const value of ["Second", "Third", "The final state"]) {
+        brief.value = value;
+        brief.dispatch("input");
+        await sleep(20);
+    }
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1, "no second declaration is started while one is in flight");
+
+    release();
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 2, "exactly one follow-up carries the collapsed edits");
+    assert.ok(head.posts()[1].body.seq > firstSeq,
+        "the follow-up carries the next sequence");
+    const expected = backendOracle({
+        op: "fingerprint",
+        authored: { ...fl2vaAuthored("review_first"), brief: "The final state" },
+    });
+    assert.equal(head.posts()[1].body.fingerprint, expected.fingerprint,
+        "the follow-up carries the newest authored state, so no edit is lost");
+});
+
+test("a rejected declaration is its own bounded state and is never retried", async () => {
+    const head = headCalls({
+        readback: boundReadback({ revision: 3, fingerprint: HASH_A }),
+        declaration: {
+            ok: false,
+            status: 409,
+            json: async () => ({ ok: false, reason: "foreign_project" }),
+        },
+    });
+    const f = await seatedFl2vaFixture({ fetch: head.fetch });
+
+    const brief = f.byNav(USER_PROMPT);
+    brief.value = "The harbour at dusk";
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+
+    assert.equal(head.posts().length, 1, "one attempt, never a retry loop");
+    assert.equal(f.enhancement().headState, "declaration-rejected",
+        "a refused declaration is a named state, not a silent success");
+    assert.notEqual(f.statusText(), READY_TEXT, "the review is not shown as current");
+    assert.match(f.noticeText(), /declaration/i);
+    assert.match(f.noticeText(), /not accepted|could not be declared/i,
+        "the bounded line says the declaration failed");
+    // The authored value and the approval carrier are untouched by the failure.
+    assert.equal(f.widget("scene_brief").value, "The harbour at dusk");
+    assert.equal(f.widget("enhancement_approval").value, "");
+    assert.equal(f.submissions.length, 0);
+
+    await sleep(DECLARE_WAIT * 2);
+    assert.equal(head.posts().length, 1, "a rejection is never retried automatically");
+
+    // The next authored change sends again: exactly one fresh attempt.
+    brief.value = "Another scene";
+    brief.dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 2);
+});
+
+test("each structural authored edit declares one working state", async () => {
+    const head = headCalls({ readback: boundReadback({ revision: 3, fingerprint: HASH_A }), declaration: declarationReply() });
+    // Two plans, so a plan removal is an available edit, and one guide to re-index/remove.
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        systemPrompt: FL2VA_SYSTEM_PROMPT,
+        model: FL2VA_MODEL,
+        clips: [
+            fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")]),
+            fl2vaClip("clip_2", []),
+        ],
+    });
+    f.context.fetch = head.fetch;
+    f.widget("scene_brief").value = FL2VA_BRIEF;
+    f.runtime().enhancementHead.projectToken = PROJECT_TOKEN;
+    f.runtime().enhancementHead.revision = 3;
+    f.runtime().enhancementHead.fingerprint = HASH_A;
+    f.complete(fl2vaPayload({ revision: 3 }));
+
+    // An authored guide index.
+    const authored = f.byNav(guideNav("clip_1", "g1", "frame"));
+    authored.value = "120";
+    authored.dispatch("change");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 1, "an authored index declares once");
+
+    // A duration edit changes the aligned frame count.
+    const duration = f.findNumberInput("150");
+    assert.ok(duration, "the card carries its duration input");
+    duration.value = "9.5";
+    duration.dispatch("change");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 2, "a duration edit declares once");
+
+    // A guide removal drops a row from the fingerprint.
+    f.byNav(guideNav("clip_1", "g1", "remove")).dispatch("click");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 3, "a guide removal declares once");
+
+    // A plan removal changes the ordered clip ids.
+    const remove = f.findIn(f.runtime().cards, (element) => (
+        element.tagName === "BUTTON" && /Remove this FL2VA plan/.test(String(element.title))
+    ));
+    assert.ok(remove, "the card carries its plan remove control");
+    assert.equal(remove.disabled, false, "a two-plan timeline can lose one");
+    remove.dispatch("click");
+    await sleep(DECLARE_WAIT);
+    assert.equal(head.posts().length, 4, "a plan removal declares once");
+
+    const fingerprints = head.posts().map((call) => call.body.fingerprint);
+    assert.equal(new Set(fingerprints).size, fingerprints.length,
+        "each structural edit declares a distinct fingerprint");
+    const seqs = head.posts().map((call) => call.body.seq);
+    assert.deepEqual([...seqs].sort((a, b) => a - b), seqs, "the client sequence only advances");
+    assert.equal(f.submissions.length, 0, "no structural edit spends a provider call");
+});
+
+test("an Off region and a non-FL2VA region declare nothing", async () => {
+    const off = await fixture({ generationMode: "fl2va", enhancementMode: "off", motionContext: false, clips: [fl2vaClip("clip_1", [])] });
+    const offHead = headCalls({ declaration: declarationReply() });
+    off.context.fetch = offHead.fetch;
+    off.runtime().enhancementHead.projectToken = PROJECT_TOKEN;
+    off.byNav(USER_PROMPT).value = "Off scene";
+    off.byNav(USER_PROMPT).dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(offHead.calls.length, 0, "an Off region neither reads nor declares");
+    assert.equal(await off.declare(), false);
+
+    const ref2va = await fixture({ generationMode: "ref2va", enhancementMode: "review_first", motionContext: false });
+    const refHead = headCalls({ declaration: declarationReply() });
+    ref2va.context.fetch = refHead.fetch;
+    ref2va.runtime().enhancementHead.projectToken = PROJECT_TOKEN;
+    ref2va.byNav(USER_PROMPT).value = "Ref2VA scene";
+    ref2va.byNav(USER_PROMPT).dispatch("input");
+    await sleep(DECLARE_WAIT);
+    assert.equal(refHead.calls.length, 0,
+        "the head is FL2VA's, so a Ref2VA edit declares nothing");
+    assert.equal(await ref2va.declare(), false);
 });

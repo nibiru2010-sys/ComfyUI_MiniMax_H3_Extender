@@ -22,6 +22,13 @@
 //   conditioning calls).
 // * A refusal or an invalid answer renders nothing and leaves the record byte-identical.
 // * Both media variants (loaded and empty) run the whole sequence.
+// * The Prepare request carries the clip card's own imagery: the body declares its attached
+//   image roster, every declared label immediately precedes its own image part, and the
+//   receipt records the labels and their count.  "Attach once" is observed as a count below
+//   the declared role-slot total (several roles share one content identity), never assumed.
+// * A receipt recorded beside this module is re-checked on every run: when its recorded
+//   Prepare `request_sha256` no longer matches the body this code sends, the lane records a
+//   failing step, so a stale receipt is detectable instead of silently accepted.
 //
 // What it honestly cannot measure offline
 // ----------------------------------------
@@ -76,6 +83,16 @@ export const SHIM_PATH = resolve(HERE, "fl2va_host_shim.mjs");
 export const BROWSER_LANE_PATH = resolve(HERE, "fl2va_browser_lane.mjs");
 export const RECEIPT_NAME = "fl2va-a3-lane-receipt.json";
 export const CREDENTIAL_PATTERN = /(?:api[_-]?key|token|secret|passw|credential)/i;
+//: The Prepare carrier's nonce is pinned.  The request body's only volatile member is its
+//: `Request marker`, which echoes the carrier nonce; pinning it makes the recorded
+//: `request_sha256` a reproducible fingerprint of the current code instead of one random
+//: idempotency key.  Any content change - timing, guide rows, the attached imagery or its
+//: labels - therefore changes the hash, and a recorded hash can be re-derived and compared.
+export const PREPARE_NONCE = "fl2va-a3-lane-prepare";
+//: The step name that re-checks the receipt recorded beside this module.
+export const RECORDED_RECEIPT_STEP = "recorded_receipt_request_hash_matches_the_current_body";
+//: The receipt the direct entry point records next to this module.
+export const RECORDED_RECEIPT_PATH = resolve(HERE, RECEIPT_NAME);
 
 export class LaneUnavailable extends Error {
     constructor(reason) {
@@ -398,6 +415,194 @@ export function typedCarrier(view, kind, nonce) {
     });
 }
 
+// ---------------------------------------------------------------- the request body as evidence
+
+/**
+ * The attachment roster one FL2VA request body declares, read from the body itself.
+ *
+ * The lane never re-derives the expected text: it reads what the production request builder
+ * actually put on the wire.  Returned members:
+ *
+ * * `count` - the declared `Attached images: N` count (`0` when the body attaches none).
+ * * `labels` - the declared labels, in the order the body names them.
+ * * `image_count` - the number of `image_url` parts in the user message.
+ * * `image_labels` - the label text part immediately before each image part, in order
+ *   (`null` where an image part has no label part in front of it).
+ * * `guide_images` - each clip line's `guide_images` association (`"[G1]=<label>, ..."`), in
+ *   manifest order; an empty string when the clip declares no attached guide image.
+ * * `declared_role_slots` - how many picture slots and guide beats the clip lines declare.
+ *   A `count` below it is the "attach once" observation: several roles share one identity.
+ *
+ * `null` when the body is not one JSON object with a user message (a foreign or truncated
+ * body cannot be read as evidence and must never be reported as an empty roster).
+ */
+export function attachmentRoster(bodyText) {
+    let body = null;
+    try {
+        body = JSON.parse(String(bodyText ?? ""));
+    } catch {
+        return null;
+    }
+    const messages = Array.isArray(body && body.messages) ? body.messages : [];
+    const user = messages.find((message) => message && message.role === "user");
+    const parts = user && Array.isArray(user.content) ? user.content : [];
+    const texts = [];
+    const imageLabels = [];
+    let pending = null;
+    for (const part of parts) {
+        if (!part || typeof part !== "object") continue;
+        if (part.type === "text") {
+            const text = String(part.text ?? "");
+            const label = /^Attached image (.+):$/.exec(text);
+            if (label) {
+                pending = label[1];
+            } else {
+                pending = null;
+                texts.push(text);
+            }
+            continue;
+        }
+        if (part.type === "image_url") {
+            imageLabels.push(pending);
+            pending = null;
+        }
+    }
+    const text = texts.join("\n");
+    const marker =
+        /Attached images: (\d+) \(one per distinct image identity, in role order\): ([^.]+)\. Each label appears immediately before its image\./.exec(
+            text,
+        );
+    const guideImages = {};
+    let pictureSlots = 0;
+    let guideSlots = 0;
+    for (const line of text.split("\n")) {
+        const clip = /^- clip_id=(\S+)/.exec(line);
+        if (!clip) continue;
+        const pictures = / picture_images=([\s\S]*?) audio_slots_fixed=/.exec(line);
+        const guides = / guide_images=(.+)$/.exec(line);
+        if (pictures) pictureSlots += (pictures[1].match(/Picture \d+=/g) || []).length;
+        if (guides) guideSlots += (guides[1].match(/\[G\d+\]=/g) || []).length;
+        guideImages[clip[1]] = guides ? guides[1].trim() : "";
+    }
+    return {
+        count: marker ? Number(marker[1]) : 0,
+        labels: marker
+            ? marker[2]
+                  .split(",")
+                  .map((item) => item.trim())
+                  .filter(Boolean)
+            : [],
+        image_count: imageLabels.length,
+        image_labels: imageLabels,
+        guide_images: guideImages,
+        declared_role_slots: pictureSlots + guideSlots,
+    };
+}
+
+/** Every `step -> request_sha256` a receipt records, for staleness comparison. */
+export function recordedRequestHashes(receipt) {
+    const hashes = new Map();
+    for (const step of (receipt && receipt.sequence) || []) {
+        const sha = step && step.evidence && step.evidence.request_sha256;
+        if (typeof sha === "string" && sha) hashes.set(String(step.step), sha);
+    }
+    return hashes;
+}
+
+/**
+ * The steps whose recorded request hash no longer describes the current body.
+ *
+ * Only steps the recorded receipt pins are compared: a step that recorded a hash but whose
+ * current counterpart records none is drift too, because the receipt then describes a body
+ * this code cannot reproduce.
+ */
+export function requestHashDrift(recordedReceipt, currentReceipt) {
+    const recorded = recordedRequestHashes(recordedReceipt);
+    const current = recordedRequestHashes(currentReceipt);
+    const drift = [];
+    for (const [step, sha] of recorded.entries()) {
+        if (!current.has(step)) {
+            drift.push({
+                step,
+                recorded_sha256: sha,
+                current_sha256: null,
+                reason: "the step recorded a request hash but the current run records none",
+            });
+            continue;
+        }
+        if (current.get(step) !== sha) {
+            drift.push({
+                step,
+                recorded_sha256: sha,
+                current_sha256: current.get(step),
+                reason: "the recorded request body hash no longer matches the body this code sends",
+            });
+        }
+    }
+    return drift;
+}
+
+/**
+ * The staleness step: the receipt recorded beside this module must describe the body this
+ * code sends, or the lane fails.  Never a silent read - an unreadable receipt is a failure,
+ * an absent one is a named skip, and a run that regenerates it names its own exemption.
+ */
+function recordedReceiptCheck(currentReceipt, refreshReceipt) {
+    if (refreshReceipt) {
+        return {
+            step: RECORDED_RECEIPT_STEP,
+            pass: null,
+            skipped: true,
+            evidence: {
+                receipt_path: RECORDED_RECEIPT_PATH,
+                reason:
+                    "this run regenerates the recorded receipt, so the hash it is about to " +
+                    "replace is not an oracle for it",
+            },
+        };
+    }
+    if (!existsSync(RECORDED_RECEIPT_PATH)) {
+        return {
+            step: RECORDED_RECEIPT_STEP,
+            pass: null,
+            skipped: true,
+            evidence: {
+                receipt_path: RECORDED_RECEIPT_PATH,
+                reason: "no receipt is recorded beside this module to compare against",
+            },
+        };
+    }
+    let recorded = null;
+    try {
+        recorded = JSON.parse(readFileSync(RECORDED_RECEIPT_PATH, "utf8"));
+    } catch (error) {
+        return {
+            step: RECORDED_RECEIPT_STEP,
+            pass: false,
+            evidence: {
+                receipt_path: RECORDED_RECEIPT_PATH,
+                reason: `the recorded receipt does not parse: ${trimText(error && error.message)}`,
+            },
+        };
+    }
+    const drift = requestHashDrift(recorded, currentReceipt);
+    return {
+        step: RECORDED_RECEIPT_STEP,
+        pass: drift.length === 0,
+        evidence: {
+            receipt_path: RECORDED_RECEIPT_PATH,
+            recorded_request_sha256: [...recordedRequestHashes(recorded)],
+            current_request_sha256: [...recordedRequestHashes(currentReceipt)],
+            drift,
+            reason:
+                drift.length === 0
+                    ? "every recorded request hash matches the body this code sends"
+                    : "the recorded receipt is stale; regenerate it with " +
+                      "`node tests/browser-lane/fl2va_a3_lane.mjs --receipt`",
+        },
+    };
+}
+
 // ---------------------------------------------------------------- the composition sequence
 
 class StepRecorder {
@@ -454,7 +659,9 @@ export async function runComposition({
     try {
         await recorder.step("prepare", async () => {
             const view = await host.authored();
-            const carrier = (await host.carrier("prepare")).carrier;
+            // The pinned nonce is what makes the recorded request hash reproducible: the only
+            // volatile member of the body is its request marker.
+            const carrier = (await host.carrier("prepare", PREPARE_NONCE)).carrier;
             const { row } = await host.submit(promptGraph(view, carrier));
             lastPrepared = { view, row };
             assertEqual(row.status, "ready", "prepare status");
@@ -495,6 +702,44 @@ export async function runComposition({
             ]) {
                 assertTrue(body.includes(expected), `the request body is missing ${expected}`);
             }
+            // The clip card's own imagery travels with the request: the canonical roster is
+            // First/Last plus three clip-1 and two clip-2 guide beats, but only three distinct
+            // content identities exist (A is First, Last, a guide and clip 2's Last; B and C
+            // each fill a guide on both clips).  The declared roster is therefore three
+            // labels, each attached once, and every label names the first role that owns it.
+            const roster = attachmentRoster(row.request.body_text);
+            assertTrue(roster !== null, "the Prepare request body is not one readable JSON object");
+            assertEqual(roster.count, 3, "Prepare attached image count");
+            assertEqual(
+                roster.labels,
+                ["first_1", "guide_1_2", "guide_1_3"],
+                "Prepare attached image labels",
+            );
+            assertEqual(
+                roster.image_labels,
+                roster.labels,
+                "an attached image part is not preceded by its declared label",
+            );
+            assertEqual(
+                roster.count,
+                new Set(roster.labels).size,
+                "the same image identity was attached more than once",
+            );
+            assertTrue(
+                roster.count < roster.declared_role_slots,
+                `attach once did not deduplicate: ${roster.count} attached image(s) for ` +
+                    `${roster.declared_role_slots} declared role slots`,
+            );
+            assertEqual(
+                roster.guide_images.clip_1,
+                "[G1]=first_1, [G2]=guide_1_2, [G3]=guide_1_3",
+                "clip_1 guide images",
+            );
+            assertEqual(
+                roster.guide_images.clip_2,
+                "[G1]=guide_1_2, [G2]=guide_1_3",
+                "clip_2 guide images",
+            );
             return {
                 prompt_id: row.prompt_id,
                 provider_calls: row.provider_calls,
@@ -502,6 +747,12 @@ export async function runComposition({
                 publications: row.publications,
                 admissions: row.admissions,
                 request_sha256: row.request.body_sha256,
+                prepare_nonce: PREPARE_NONCE,
+                attached_image_count: roster.count,
+                attached_image_labels: roster.labels,
+                attached_image_part_labels: roster.image_labels,
+                guide_images: roster.guide_images,
+                declared_role_slots: roster.declared_role_slots,
                 frame_counts: { clip_1: 362, clip_2: 192 },
                 committed_guide_frames: {
                     clip_1: descriptor.clip_1.guide_frames,
@@ -540,12 +791,12 @@ export async function runComposition({
             assertEqual(row.sampler_calls, 2, "approve samples");
             assertEqual(row.conditioner_calls, 2, "approve conditioning calls");
             assertEqual(row.status, "done", "approve enhancement status");
-            // F3 (reported to the lead): a render decision's payload token is the enhancement
-            // status "done", which is not a plan-state member, so `_fl2va_plan_state` maps it
-            // to "stale" instead of the closed member "applied".  The lane records the
-            // observed value and files it as an observed defect; it does not turn the
-            // composition counters into a pass by ignoring it, and it does not fail this
-            // step for a defect the lane is chartered to report, not to repair.
+            // The render decision's payload token is the renderer's terminal "done" status;
+            // `_fl2va_plan_state` maps it to the closed plan-state member "applied" - the
+            // applied arm of ready -> generating -> applied|interrupted - which is what this
+            // receipt records.  The lane still compares the observed member with the expected
+            // one and, if they ever diverge, files that as the named defect below instead of
+            // turning the composition counters green by subtraction.
             const planState = row.plan_state;
             const bundle = Object.fromEntries(row.applied_bundle.map((entry) => [entry.clip_id, entry]));
             assertEqual(bundle.clip_1.frame_count, 362, "applied clip_1 frame count");
@@ -713,6 +964,12 @@ export async function runComposition({
                 prepared.row.request.body_text.includes("guides=none"),
                 "the empty-media request still declares guide rows",
             );
+            // The empty variant declares no endpoint and no guide image, so the request
+            // attaches nothing: no attached-image roster and no image part.
+            const roster = attachmentRoster(prepared.row.request.body_text);
+            assertTrue(roster !== null, "the empty-media request body is not readable JSON");
+            assertEqual(roster.count, 0, "empty-media attached image count");
+            assertEqual(roster.image_count, 0, "empty-media attached image parts");
             const descriptor = Object.fromEntries(
                 prepared.row.committed_descriptor.map((entry) => [entry.clip_id, entry]),
             );
@@ -731,6 +988,7 @@ export async function runComposition({
             return {
                 frame_counts: { clip_1: 362, clip_2: 192 },
                 guide_indices: { clip_1: [], clip_2: [] },
+                attached_image_count: roster.count,
                 media_present: false,
             };
         });
@@ -1181,6 +1439,11 @@ async function driveSequence(page, host, deadlineMs) {
         shown = await readPromptText(page, "clip_1");
         const descriptor = prepared &&
             prepared.committed_descriptor.find((row) => row.clip_id === "clip_1");
+        // The real frontend's own submission carries the clip-card imagery too: the same
+        // three role labels, attached once, observed from the request the page posted.
+        const preparedRoster =
+            prepared && prepared.request ? attachmentRoster(prepared.request.body_text) : null;
+        const preparedLabels = preparedRoster ? preparedRoster.labels : [];
         sequence.push({
             step: "browser_prepare",
             pass: Boolean(
@@ -1190,7 +1453,11 @@ async function driveSequence(page, host, deadlineMs) {
                     ledger.counters.renderer_entries === 0 &&
                     shown &&
                     descriptor &&
-                    shown === descriptor.prompt,
+                    shown === descriptor.prompt &&
+                    preparedRoster &&
+                    preparedRoster.count === 3 &&
+                    JSON.stringify(preparedLabels) ===
+                        JSON.stringify(["first_1", "guide_1_2", "guide_1_3"]),
             ),
             evidence: {
                 provider_calls: prepared ? prepared.provider_calls : null,
@@ -1200,6 +1467,8 @@ async function driveSequence(page, host, deadlineMs) {
                 shown_text_matches_descriptor: Boolean(
                     shown && descriptor && shown === descriptor.prompt,
                 ),
+                attached_image_count: preparedRoster ? preparedRoster.count : null,
+                attached_image_labels: preparedLabels,
             },
         });
         if (!sequence[sequence.length - 1].pass) return sequence;
@@ -1400,6 +1669,11 @@ async function waitForCounter(host, predicate, deadline) {
  * Run the whole A3 lane: composition (always) then the browser sequence (when producer and
  * browser exist), write the receipt inside the run temp root and return it.
  *
+ * `refreshReceipt` is set by the direct entry point when it is about to write the receipt
+ * beside this module: that run replaces the recorded receipt, so the recorded hashes it is
+ * checked against are not an oracle for it, and the staleness step records the named skip
+ * instead of a guaranteed mismatch.  Every other run re-checks the recorded receipt.
+ *
  * @returns {Promise<{receipt:Object, root:string, receiptPath:string}>}
  */
 export async function runA3Lane({
@@ -1410,6 +1684,7 @@ export async function runA3Lane({
     browserPath = process.env.H3_BROWSER_PATH || null,
     promptEnhancement = null,
     keepRoot = false,
+    refreshReceipt = false,
 } = {}) {
     const resolvedRoot = resolve(String(root));
     mkdirSync(resolvedRoot, { recursive: true });
@@ -1505,6 +1780,12 @@ export async function runA3Lane({
         }
     }
 
+    // The receipt recorded beside this module is an oracle, not a souvenir: when a hash it
+    // pinned no longer describes the body this code sends, the lane says so with a failing
+    // step.  A run that is itself regenerating that receipt records the named skip instead,
+    // because the hash it would be compared against is the one it is about to replace.
+    receipt.sequence.push(recordedReceiptCheck(receipt, refreshReceipt));
+
     // The host-side composition is the lane's own acceptance surface; the browser section is
     // reported separately because it depends on step 13's producer and on the product's
     // frontend/backend repairs (F1/F2).  A failing browser step never turns the host-side
@@ -1524,10 +1805,10 @@ export async function runA3Lane({
             {
                 id: "F3",
                 summary:
-                    "an admitted render's FL2VA plan state is reported as \"stale\": a render " +
-                    "decision carries the enhancement status token \"done\", which " +
-                    "`_fl2va_plan_state` does not accept as a plan-state member " +
-                    "(extender.py:6145 / 6990-7003)",
+                    "an admitted render's FL2VA plan state is not the expected \"applied\" " +
+                    "member: the render decision carries the renderer's terminal status token, " +
+                    "which `_fl2va_plan_state` (extender.py) must map to the applied arm " +
+                    "(extender.py `_enhancement_payload`)",
             },
         ]
         : [];
@@ -1561,7 +1842,11 @@ if (isDirectRun) {
         process.exit(0);
     }
     const root = newRunRoot();
-    const { receipt } = await runA3Lane({ root, keepRoot: args.has("--keep-root") });
+    const { receipt } = await runA3Lane({
+        root,
+        keepRoot: args.has("--keep-root"),
+        refreshReceipt: args.has("--receipt"),
+    });
     if (args.has("--receipt")) {
         writeFileSync(
             resolve(HERE, RECEIPT_NAME),

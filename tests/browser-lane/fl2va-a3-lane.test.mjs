@@ -29,12 +29,15 @@ import {
     LANE_VERSION,
     LaneUnavailable,
     RECEIPT_NAME,
+    RECORDED_RECEIPT_STEP,
     REPO_ROOT,
     SHIM_PATH,
     TEMPLATE_PATH,
     childEnvironment,
     driveReviewFirst,
     newRunRoot,
+    recordedRequestHashes,
+    requestHashDrift,
     runA3Lane,
     sha256Of,
     startA3Host,
@@ -96,6 +99,42 @@ test("test_review_first_prepare_review_expand_copy_approve", async (t) => {
     assert.deepEqual(prepare.committed_guide_frames.clip_1, { g1: 114, g2: 131, g3: 264 });
     assert.deepEqual(prepare.committed_guide_frames.clip_2, { g1: 60, g2: 96 });
 
+    // Step 1 (imagery): the Prepare body carries the clip card's own First/Last/guide
+    // images.  The canonical roster declares eight role slots and three distinct content
+    // identities, so the request attaches three labelled images - once each - and every
+    // label names the first role that owns it.
+    assert.equal(prepare.attached_image_count, 3, "Prepare attached no clip-card imagery");
+    assert.deepEqual(
+        prepare.attached_image_labels,
+        ["first_1", "guide_1_2", "guide_1_3"],
+        "the Prepare request's attached image labels moved",
+    );
+    assert.deepEqual(
+        prepare.attached_image_part_labels,
+        prepare.attached_image_labels,
+        "an attached image part is not preceded by its declared label",
+    );
+    assert.equal(
+        new Set(prepare.attached_image_labels).size,
+        prepare.attached_image_count,
+        "an image identity was attached more than once",
+    );
+    assert.ok(
+        prepare.attached_image_count < prepare.declared_role_slots,
+        "attach once did not deduplicate the roles: " +
+            `${prepare.attached_image_count} attached for ${prepare.declared_role_slots} slots`,
+    );
+    assert.equal(
+        prepare.guide_images.clip_1,
+        "[G1]=first_1, [G2]=guide_1_2, [G3]=guide_1_3",
+        "clip_1's guide beats are not paired with their attached images",
+    );
+    assert.equal(
+        prepare.guide_images.clip_2,
+        "[G1]=guide_1_2, [G2]=guide_1_3",
+        "clip_2's guide beats are not paired with their attached images",
+    );
+
     // Step 6: Approve costs zero further provider calls, one admission, one render.
     const approve = byStep(receipt, "approve_renders_the_admitted_inputs").evidence;
     assert.equal(approve.admissions, 1, "Approve did not admit exactly once");
@@ -125,14 +164,24 @@ test("test_review_first_prepare_review_expand_copy_approve", async (t) => {
     assert.equal(existsSync(receiptPath), false, "the receipt survived inside the temp root");
 
     // The A3 receipt is the machine-readable evidence handed to step 15; the direct entry
-    // point writes it next to the lane.  When that file is present it must parse and agree.
+    // point writes it next to the lane.  It is committed, so it must parse and agree.
     const beside = resolve(REPO_ROOT, "tests", "browser-lane", RECEIPT_NAME);
-    if (existsSync(beside)) {
-        const parsed = JSON.parse(readFileSync(beside, "utf8"));
-        assert.equal(parsed.lane_version, LANE_VERSION);
-        assert.ok(Array.isArray(parsed.sequence) && parsed.sequence.length > 0);
-        assert.ok(Array.isArray(parsed.dependency_set) && parsed.dependency_set.length > 0);
-    }
+    assert.ok(existsSync(beside), "the recorded A3 receipt is missing");
+    const parsed = JSON.parse(readFileSync(beside, "utf8"));
+    assert.equal(parsed.lane_version, LANE_VERSION);
+    assert.ok(Array.isArray(parsed.sequence) && parsed.sequence.length > 0);
+    assert.ok(Array.isArray(parsed.dependency_set) && parsed.dependency_set.length > 0);
+
+    // The lane re-checks the receipt it recorded beside itself on every run: a recorded
+    // request hash that no longer describes the body this code sends is a failing step.
+    const staleness = byStep(receipt, RECORDED_RECEIPT_STEP);
+    assert.ok(staleness, `the lane recorded no ${RECORDED_RECEIPT_STEP} step`);
+    assert.equal(
+        staleness.pass,
+        true,
+        `the recorded receipt is stale: ${JSON.stringify(staleness.evidence)}`,
+    );
+    assert.deepEqual(staleness.evidence.drift, [], "the recorded receipt drifted from the code");
 
     await t.test("browser: the real Review-first sequence (late-bound producer)", async (tt) => {
         const unavailable = receipt.browser.unavailable;
@@ -157,7 +206,63 @@ test("test_review_first_prepare_review_expand_copy_approve", async (t) => {
     });
 });
 
-// ---------------------------------------------------------------- 2. no render-only dependency
+// ---------------------------------------------------------------- 2. the recorded receipt
+
+test("test_recorded_receipt_describes_the_current_request_body", async () => {
+    const beside = resolve(REPO_ROOT, "tests", "browser-lane", RECEIPT_NAME);
+    assert.ok(existsSync(beside), "the recorded A3 receipt is missing");
+    const recorded = JSON.parse(readFileSync(beside, "utf8"));
+    const { receipt } = await laneReceipt({ browser: false });
+
+    // Every request hash the receipt pins still describes the body this code sends.
+    assert.deepEqual(
+        [...recordedRequestHashes(recorded)],
+        [...recordedRequestHashes(receipt)],
+        "a recorded request hash is stale; regenerate with " +
+            "`node tests/browser-lane/fl2va_a3_lane.mjs --receipt`",
+    );
+    const recordedPrepare = byStep(recorded, "prepare");
+    const currentPrepare = byStep(receipt, "prepare");
+    assert.ok(recordedPrepare && currentPrepare, "the receipt is missing the Prepare step");
+    assert.match(recordedPrepare.evidence.request_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(
+        recordedPrepare.evidence.request_sha256,
+        currentPrepare.evidence.request_sha256,
+        "the recorded Prepare request hash describes an older body",
+    );
+
+    // The recorded imagery roster is the one the current body carries.
+    assert.equal(
+        recordedPrepare.evidence.attached_image_count,
+        currentPrepare.evidence.attached_image_count,
+    );
+    assert.deepEqual(
+        recordedPrepare.evidence.attached_image_labels,
+        currentPrepare.evidence.attached_image_labels,
+    );
+    assert.deepEqual(recordedPrepare.evidence.guide_images, currentPrepare.evidence.guide_images);
+});
+
+test("test_a_stale_recorded_request_hash_is_detected", () => {
+    const sha = (digit) => digit.repeat(64);
+    const stale = { sequence: [{ step: "prepare", evidence: { request_sha256: sha("0") } }] };
+    const current = { sequence: [{ step: "prepare", evidence: { request_sha256: sha("1") } }] };
+
+    const drift = requestHashDrift(stale, current);
+    assert.equal(drift.length, 1, "a mismatched request hash was accepted");
+    assert.equal(drift[0].step, "prepare");
+    assert.equal(drift[0].recorded_sha256, sha("0"));
+    assert.equal(drift[0].current_sha256, sha("1"));
+    assert.match(drift[0].reason, /no longer matches/i);
+
+    // A matching receipt drifts nowhere; a pinned step whose current run lost the hash is
+    // drift too (the receipt would describe a body this code cannot reproduce).
+    assert.deepEqual(requestHashDrift(current, current), []);
+    const dropped = { sequence: [{ step: "prepare", evidence: {} }] };
+    assert.equal(requestHashDrift(current, dropped).length, 1);
+});
+
+// ---------------------------------------------------------------- 3. no render-only dependency
 
 test("test_prepare_has_no_render_only_dependency", async () => {
     const { receipt } = await laneReceipt({ browser: false });
@@ -204,7 +309,7 @@ test("test_prepare_has_no_render_only_dependency", async () => {
     );
 });
 
-// ---------------------------------------------------------------- 3. the Resume control
+// ---------------------------------------------------------------- 4. the Resume control
 
 test("test_resume_control_is_exercised", async (t) => {
     const { receipt } = await laneReceipt();
@@ -227,7 +332,7 @@ test("test_resume_control_is_exercised", async (t) => {
     );
 });
 
-// ---------------------------------------------------------------- 4. fail-closed
+// ---------------------------------------------------------------- 5. fail-closed
 
 test("test_lane_is_fail_closed", async (t) => {
     // A host that cannot start is a named unavailability, never a hang and never a pass.
@@ -277,7 +382,7 @@ test("test_lane_is_fail_closed", async (t) => {
     rmSync(dir, { recursive: true, force: true });
 });
 
-// ---------------------------------------------------------------- 5. confinement
+// ---------------------------------------------------------------- 6. confinement
 
 test("test_confinement", async () => {
     const root = newRunRoot();
@@ -349,7 +454,7 @@ function readdirSyncSafe(dir) {
     }
 }
 
-// ---------------------------------------------------------------- 6. the mutation self-check
+// ---------------------------------------------------------------- 7. the mutation self-check
 
 test("test_lane_fails_when_the_guide_index_invariant_regresses", async () => {
     const tracked = resolve(REPO_ROOT, "prompt_enhancement.py");

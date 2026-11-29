@@ -246,6 +246,77 @@ test("test_authored_modes_and_the_automatic_state_closure", async () => {
     assert.equal(result.automatic.unqualified_member_qualified, true);
 });
 
+// R1-B2 on the real module: the arrival readback and the working-state declaration are
+// genuinely browser-only behaviours (the product's own `fetch` and WebCrypto on its own load
+// hook), so this is the one place they are observed instead of stubbed. The token comes from
+// a published execution payload, which is the path that mints it server-side.
+test("test_the_head_arrival_channel_reads_on_arrival_and_declares_one_edit", async () => {
+    const result = await lane();
+    assert.equal(result.unavailable, null,
+        `the head arrival channel needs an available lane: ${JSON.stringify(result.unavailable)}`);
+    assert.ok(Array.isArray(result.head_arrival) && result.head_arrival.length === result.viewports.length,
+        "the lane recorded no head-arrival evidence per viewport");
+
+    for (const viewport of result.viewports) {
+        const readback = result.checks.find(
+            (entry) => entry.id === "head-readback-on-arrival" && entry.viewport === viewport.name,
+        );
+        assert.ok(readback && readback.pass,
+            `${viewport.name}: ${describeFailure(result, "head-readback-on-arrival")}`);
+        assert.ok(readback.evidence.readback_requests.length >= 1,
+            "the page issued no head readback request");
+        assert.ok(readback.evidence.readback_requests.every((url) => url.includes("/h3_extender/enhancement/state")),
+            "the arrival read did not use the internal state route");
+        assert.equal(readback.evidence.presented_owner, readback.evidence.owner_id,
+            "the readback did not present this node's owner id");
+        assert.equal(readback.evidence.adopted.head_state, "unbound",
+            "the region did not adopt the stand-in's unbound answer");
+        assert.equal(readback.evidence.adopted.verified, true,
+            "the region did not treat the server's answer as authoritative");
+
+        const declared = result.checks.find(
+            (entry) => entry.id === "authored-edit-declares-once" && entry.viewport === viewport.name,
+        );
+        assert.ok(declared && declared.pass,
+            `${viewport.name}: ${describeFailure(result, "authored-edit-declares-once")}`);
+        const body = declared.evidence.declared_body;
+        assert.deepEqual(
+            Object.keys(body).sort(),
+            ["action_state", "declaration_id", "fingerprint", "owner_id", "project_token", "revision", "seq"],
+            "the declaration body is not the seven declared members",
+        );
+        assert.equal(body.owner_id, declared.evidence.owner_id,
+            "the declaration did not present this node's owner id");
+        assert.equal(body.project_token, declared.evidence.seated_head.token,
+            "the declaration did not present the head's project token");
+        assert.equal(body.revision, 5, "the declaration did not carry the revision the page last read");
+        assert.match(String(body.fingerprint), /^[0-9a-f]{64}$/,
+            "the declaration did not carry a canonical recomputed fingerprint");
+        assert.equal(body.action_state, "stale",
+            "an authored edit did not declare the review out of date");
+        assert.equal(JSON.stringify(body).includes(declared.evidence.authored_value), false,
+            "prompt text travelled in a declaration");
+        assert.equal(declared.evidence.provider_calls_before, declared.evidence.provider_calls_after,
+            "the declaration spent a host queue submission");
+        assert.equal(declared.evidence.adopted_after.revision, 6,
+            "the region did not adopt the server's advanced revision");
+        assert.equal(declared.evidence.adopted_after.fingerprint, body.fingerprint,
+            "the region did not adopt the declared fingerprint");
+        assert.notEqual(declared.evidence.adopted_after.status, "ready",
+            "the region still presents the review as ready after declaring it stale");
+        assert.equal(declared.evidence.adopted_after.approval_value, "",
+            "a declaration built an approval carrier");
+
+        const noop = result.checks.find(
+            (entry) => entry.id === "repaint-declares-nothing" && entry.viewport === viewport.name,
+        );
+        assert.ok(noop && noop.pass,
+            `${viewport.name}: ${describeFailure(result, "repaint-declares-nothing")}`);
+        assert.equal(noop.evidence.declarations_after, noop.evidence.declarations_before,
+            "a repaint, a resize or an unchanged value sent a declaration");
+    }
+});
+
 test("test_receipt_carries_the_dependency_set_and_parses", async () => {
     const result = await lane();
     assert.equal(result.unavailable, null, `the receipt needs an available lane: ${JSON.stringify(result.unavailable)}`);

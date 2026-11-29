@@ -414,6 +414,44 @@ function startStandIn({ roots, documents, templates }) {
             response.end(body);
             return;
         }
+        if (url.pathname === "/h3_extender/enhancement/state") {
+            // The arrival channel's own route, answered with the backend's shape: a GET is the
+            // head readback (an owner with no stored record reads back unbound at revision 0,
+            // creating nothing) and a POST is one working-state declaration, which the backend
+            // acknowledges by advancing the revision to the declared fingerprint.
+            if (request.method === "POST") {
+                const chunks = [];
+                request.on("data", (chunk) => chunks.push(chunk));
+                request.on("end", () => {
+                    let declared = {};
+                    try {
+                        declared = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                    } catch (_) {
+                        declared = {};
+                    }
+                    const revision = Number.isInteger(declared.revision)
+                        ? declared.revision + 1
+                        : 1;
+                    response.writeHead(200, { "content-type": "application/json" });
+                    response.end(JSON.stringify({
+                        ok: true,
+                        bound: true,
+                        changed: true,
+                        revision,
+                        fingerprint: String(declared.fingerprint || ""),
+                        approval_generation: 3,
+                        approval_token: "lane-approval-token",
+                        project_token: String(declared.project_token || ""),
+                        snapshot_id: null,
+                        plan_state: "stale",
+                    }));
+                });
+                return;
+            }
+            response.writeHead(200, { "content-type": "application/json" });
+            response.end(JSON.stringify({ ok: true, bound: false, revision: 0 }));
+            return;
+        }
         if (url.pathname.startsWith("/h3_extender/")) {
             // Every other product route is a no-op stand-in: the lane measures the region's
             // controls and geometry, not the backend's answers (step 16 owns composition).
@@ -729,6 +767,10 @@ export async function openPage(client, { url, viewport, logger }) {
     const { sessionId } = await client.send("Target.attachToTarget", { targetId, flatten: true });
     const pageConsole = [];
     const requests = [];
+    // The same traffic as `requests`, with the method and (for a POST) the serialized body:
+    // the arrival channel's readback is a GET and its declaration is a POST on one route, so
+    // the two are told apart by what the browser actually sent.
+    const requestLog = [];
     const errors = [];
     client.onMessage((message) => {
         if (message.sessionId !== sessionId) return;
@@ -745,7 +787,13 @@ export async function openPage(client, { url, viewport, logger }) {
             errors.push(String(description));
             if (logger) logger(`[page error] ${description}`);
         } else if (message.method === "Network.requestWillBeSent") {
-            requests.push(message.params.request?.url || "");
+            const sent = message.params.request || {};
+            requests.push(sent.url || "");
+            requestLog.push({
+                url: String(sent.url || ""),
+                method: String(sent.method || "GET").toUpperCase(),
+                postData: typeof sent.postData === "string" ? sent.postData : null,
+            });
         }
     });
     await client.send("Page.enable", {}, sessionId);
@@ -780,6 +828,7 @@ export async function openPage(client, { url, viewport, logger }) {
         pageConsole,
         pageErrors: [...errors, ...(pageErrors || [])],
         requests,
+        requestLog,
         boot: lane,
         async close() {
             await client.send("Target.closeTarget", { targetId }).catch(() => {});
@@ -1621,6 +1670,230 @@ async function measureInvariants({ client, page, viewport, clipId }) {
     };
 }
 
+// ------------------------------------------------- R1-B2: the head arrival channel
+//
+// The arrival readback and the working-state declaration are only observable in a browser:
+// they are the product's own `fetch`/WebCrypto on its own load hook, and a stubbed host in
+// Node cannot show that the page really sent them. A published execution payload is what
+// mints the head's project token (the backend publishes it on that same path), so this
+// measurement runs after one.
+//
+// What is NOT asserted here: a real page navigation cannot authenticate the readback (the
+// token lives only in the page's memory by contract), so the foreign/unverified state and
+// the rejected declaration are covered by `tests/prompt-enhancement.test.mjs`, where the
+// readback's refusal is driven against the real module.
+
+const STATE_ROUTE = "/h3_extender/enhancement/state";
+
+function stateRouteCalls(requestLog, method) {
+    return requestLog.filter((entry) => (
+        entry.url.includes(STATE_ROUTE) && entry.method === method
+    ));
+}
+
+async function measureHeadArrival({ client, page, viewport, clipId }) {
+    const checks = [];
+    const add = (id, name, pass, evidence) => {
+        checks.push({ id, name, viewport: viewport.name, status: pass ? "pass" : "fail", pass: Boolean(pass), evidence });
+    };
+    const requestLog = page.requestLog;
+
+    // (1) On arrival the region fetched the head readback: a GET on the internal state route
+    // with this node's owner id and the project token it holds (empty on a cold page).
+    let bootGets = stateRouteCalls(requestLog, "GET");
+    try {
+        await waitFor(() => stateRouteCalls(requestLog, "GET").length > 0, {
+            timeout: 15000,
+            label: "the region's arrival head readback",
+        });
+    } catch (_) {
+        // Recorded as the check's own failure below, never as an exception.
+    }
+    bootGets = stateRouteCalls(requestLog, "GET");
+    const ownerId = await page.evaluate("String(window.__h3Lane.node && window.__h3Lane.node.id || '')");
+    const queryOf = (rawUrl) => new URL(rawUrl, "http://127.0.0.1").searchParams;
+    const firstQuery = bootGets.length ? queryOf(bootGets[0].url) : null;
+    const arrivalState = await (async () => {
+        try {
+            await waitFor(async () => {
+                const state = await page.evaluate(`(() => {
+                  const region = window.__h3Lane.runtime();
+                  return {
+                    head_state: String(region.headState || ""),
+                    verified: Boolean(window.__h3Lane.node.__h3Extender.enhancementHead.verified),
+                  };
+                })()`);
+                return state.verified && state.head_state !== "reading";
+            }, { timeout: 15000, label: "the arrival readback's adoption" });
+        } catch (_) {
+            // Recorded as the check's own failure below.
+        }
+        return page.evaluate(`(() => {
+          const region = window.__h3Lane.runtime();
+          return {
+            head_state: String(region.headState || ""),
+            verified: Boolean(window.__h3Lane.node.__h3Extender.enhancementHead.verified),
+            bound: Boolean(window.__h3Lane.node.__h3Extender.enhancementHead.bound),
+            status: String(region.status || ""),
+          };
+        })()`);
+    })();
+    add(
+        "head-readback-on-arrival",
+        "the region fetches the stored head readback on arrival, with its owner and its token",
+        bootGets.length > 0
+            && Boolean(firstQuery)
+            && firstQuery.get("owner_id") === ownerId
+            && firstQuery.has("project_token")
+            && arrivalState.verified === true
+            && arrivalState.head_state === "unbound",
+        {
+            readback_requests: bootGets.map((entry) => entry.url),
+            owner_id: ownerId,
+            presented_owner: firstQuery ? firstQuery.get("owner_id") : null,
+            presented_token: firstQuery ? firstQuery.get("project_token") : null,
+            adopted: arrivalState,
+            stand_in_answer: "an owner with no stored record reads back unbound at revision 0",
+        },
+    );
+
+    // (2) One authored edit declares exactly one working state, with the seven-member body,
+    // the recomputed fingerprint, no prompt text and zero provider calls.
+    const publish = await page.evaluate(`(() => {
+      const node = window.__h3Lane.node;
+      window.__h3Lane.dispatch("executed", {
+        node: node.id,
+        prompt_id: "lane-head-seated",
+        output: { h3_extender_state: [{
+          plan_state: "ready",
+          enhancement_mode: "review_first",
+          enhancement_status: "ready",
+          enhancement_identity: "lane-head-proposal",
+          approval_generation: 2,
+          approval_token: "lane-approval-token",
+          revision: 5,
+          project_token: "lane-project-token",
+          enhancement_entries: [
+            { clip_id: ${JSON.stringify(clipId)}, label: "Opening", prompt: "Wide establishing shot of a quiet harbour at dawn." },
+          ],
+        }] },
+      });
+      const head = node.__h3Extender.enhancementHead;
+      return { revision: Number(head.revision || 0), token: String(head.projectToken || ""), verified: Boolean(head.verified) };
+    })()`);
+    const promptPostsBefore = await page.evaluate("window.__h3Lane.host.queuePrompts.length");
+    const statePostsBefore = stateRouteCalls(requestLog, "POST").length;
+
+    // A real authored edit of a fingerprint field through the product's own control.
+    const editValue = "Lane head arrival edit";
+    await page.evaluate(`(() => {
+      const brief = document.querySelector('[data-ai-nav="extender.general.user-prompt"]');
+      brief.value = ${JSON.stringify(editValue)};
+      brief.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    })()`);
+    let statePosts = [];
+    try {
+        await waitFor(() => stateRouteCalls(requestLog, "POST").length > statePostsBefore, {
+            timeout: 15000,
+            label: "the authored edit's working-state declaration",
+        });
+    } catch (_) {
+        // Recorded as the check's own failure below.
+    }
+    // Give a duplicate (a second declaration for the same edit) time to appear before the
+    // count is read: a repaint or a re-timer must not add one.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    statePosts = stateRouteCalls(requestLog, "POST");
+    const declared = statePosts.length
+        ? (() => {
+            try {
+                return JSON.parse(statePosts[0].postData || "{}");
+            } catch (_) {
+                return null;
+            }
+        })()
+        : null;
+    const sealed = await page.evaluate(`(() => {
+      const region = window.__h3Lane.runtime();
+      const head = window.__h3Lane.node.__h3Extender.enhancementHead;
+      return {
+        revision: Number(head.revision || 0),
+        fingerprint: String(head.fingerprint || ""),
+        status: String(region.status || ""),
+        plan_state: String(region.planState || ""),
+        status_line: (document.querySelector('[data-ai-nav="extender.prompt-enhancement.status"]') || {}).textContent || "",
+        approval_value: String((window.__h3Lane.node.widgets.find((w) => w.name === "enhancement_approval") || {}).value || ""),
+      };
+    })()`);
+    const promptPostsAfter = await page.evaluate("window.__h3Lane.host.queuePrompts.length");
+    const expectedKeys = ["action_state", "declaration_id", "fingerprint", "owner_id", "project_token", "revision", "seq"];
+    add(
+        "authored-edit-declares-once",
+        "one authored edit sends one seven-member working-state declaration, and spends no provider call",
+        statePosts.length === statePostsBefore + 1
+            && Boolean(declared)
+            && JSON.stringify(Object.keys(declared).sort()) === JSON.stringify(expectedKeys)
+            && declared.owner_id === ownerId
+            && declared.project_token === publish.token
+            && declared.revision === 5
+            && /^[0-9a-f]{64}$/.test(String(declared.fingerprint || ""))
+            && ["idle", "preparing", "ready", "generating", "applied", "interrupted", "stale"].includes(String(declared.action_state || ""))
+            && declared.action_state === "stale"
+            && !JSON.stringify(declared).includes(editValue)
+            && promptPostsAfter === promptPostsBefore
+            && sealed.approval_value === ""
+            && sealed.revision === 6
+            && sealed.fingerprint === String(declared && declared.fingerprint || ""),
+        {
+            declared_body: declared,
+            declaration_requests: statePosts.map((entry) => entry.url),
+            owner_id: ownerId,
+            seated_head: publish,
+            adopted_after: sealed,
+            provider_calls_before: promptPostsBefore,
+            provider_calls_after: promptPostsAfter,
+            provider_call_seam: "the lane host records the product's own api.queuePrompt/app.queuePrompt calls",
+            authored_value: editValue,
+        },
+    );
+
+    // (3) A repaint and an unchanged authored value declare nothing: the arrival channel is
+    // edit-driven, never repaint-driven.
+    const beforeNoOps = stateRouteCalls(requestLog, "POST").length;
+    await client.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width: viewport.width, height: Math.max(600, viewport.height - 40), deviceScaleFactor: 1, mobile: false },
+        page.sessionId,
+    ).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await client.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false },
+        page.sessionId,
+    ).catch(() => {});
+    await page.evaluate(`(() => {
+      const brief = document.querySelector('[data-ai-nav="extender.general.user-prompt"]');
+      brief.dispatchEvent(new Event("input", { bubbles: true }));
+      window.dispatchEvent(new Event("resize"));
+      return true;
+    })()`);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const afterNoOps = stateRouteCalls(requestLog, "POST").length;
+    add(
+        "repaint-declares-nothing",
+        "a repaint, a resize and an unchanged authored value send no declaration",
+        afterNoOps === beforeNoOps,
+        {
+            declarations_before: beforeNoOps,
+            declarations_after: afterNoOps,
+            actions: ["viewport resize down", "viewport resize back", "input event with the unchanged value", "window resize"],
+        },
+    );
+
+    return { checks, arrival: arrivalState, declared, seated: publish };
+}
+
 // The Automatic closure: drive the real host event channel and observe the plan state the
 // region actually holds at each frame. Every observed member must be one of the nine
 // closed `automatic-` members; an out-of-set prefixed token or a compound token must be
@@ -1958,14 +2231,30 @@ export async function runLane(options = {}) {
                 controls,
                 expectMode: "review_first",
             });
+            // R1-B2: the head arrival channel, measured on the real module before any payload
+            // is published (so the arrival readback's own unbound answer is what is observed),
+            // then seated with one execution payload, which is the path that mints the token.
+            const headArrival = await measureHeadArrival({
+                client: browser.client,
+                page,
+                viewport,
+                clipId: derived.clipIds[0],
+            });
             const invariants = await measureInvariants({
                 client: browser.client,
                 page,
                 viewport,
                 clipId: derived.clipIds[0],
             });
-            viewportRuns.push({ viewport, page, measured, invariants });
-            result.checks.push(...measured.checks, ...invariants.checks);
+            viewportRuns.push({ viewport, page, measured, invariants, headArrival });
+            result.checks.push(...measured.checks, ...headArrival.checks, ...invariants.checks);
+            result.head_arrival = result.head_arrival || [];
+            result.head_arrival.push({
+                viewport: viewport.name,
+                arrival: headArrival.arrival,
+                seated_head: headArrival.seated,
+                declared: headArrival.declared,
+            });
             allPageErrors.push(...page.pageErrors);
         }
 

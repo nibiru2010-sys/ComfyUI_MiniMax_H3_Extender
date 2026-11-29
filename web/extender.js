@@ -4700,6 +4700,9 @@ async function uploadClipFrame(node, runtime, clipIndex, kind, file, guideIndex 
         runtime.statusText = kind === "guide"
             ? `Clip ${clipIndex + 1} Guide ${guideIndex + 1} loaded`
             : `Clip ${clipIndex + 1} ${kind} frame loaded`;
+        // A guide or keyframe add/replace changes the fingerprint (the row identity, the
+        // authored index or the role-bound anchor), so it reaches the head on arrival.
+        requestEnhancementDeclaration(node, runtime, `${kind} frame changed`);
     } catch (error) {
         runtime.statusText = "FL2VA frame load failed";
         alert(String(error?.message || error));
@@ -4721,6 +4724,9 @@ function removeClipFrame(node, runtime, clipIndex, kind, guideIndex = -1) {
     }
     updateHidden(node, runtime);
     captureNativeWorkflowState(node, runtime);
+    // A guide removal (or a First/Last removal) drops a row from the fingerprint, so it
+    // reaches the head on arrival even though it is not a `markEnhancementChanged` edit.
+    requestEnhancementDeclaration(node, runtime, `${kind} frame removed`);
     render(node, runtime);
 }
 
@@ -6317,6 +6323,13 @@ function enhancementClipFrameCount(runtime, clip) {
     return h3FrameCountForDuration(clip?.duration);
 }
 
+// The count the fingerprint hashes. The backend derives it from the *authored duration*
+// (`_duration_to_frames`), never from the last payload, so a duration edit that no submission
+// has re-aligned yet still advances the head by exactly what the server would compute.
+function authoredEnhancementFrameCount(clip) {
+    return h3FrameCountForDuration(clip?.duration);
+}
+
 function enhancementClipFps(runtime, clip) {
     const payload = enhancementPayloadClip(runtime, clip?.id);
     const fps = Number(payload?.fps);
@@ -6394,7 +6407,12 @@ function enhancementReviewStateText(state) {
 
 // ---- the memory-only head and the JS fingerprint mirror ---------------------------------
 function enhancementHeadRecord(runtime) {
-    if (!runtime) return { revision: 0, generation: null, token: "", fingerprint: "", projectToken: "" };
+    if (!runtime) {
+        return {
+            revision: 0, generation: null, token: "", fingerprint: "", projectToken: "",
+            verified: false, bound: false,
+        };
+    }
     if (!runtime.enhancementHead || typeof runtime.enhancementHead !== "object") {
         runtime.enhancementHead = {
             revision: 0,
@@ -6402,6 +6420,11 @@ function enhancementHeadRecord(runtime) {
             token: "",
             fingerprint: "",
             projectToken: "",
+            // Whether this browser has actually read the persisted head. A restored graph or a
+            // cold page load starts unverified; only a readback, a declaration reply or a
+            // status payload makes the head authoritative for this page.
+            verified: false,
+            bound: false,
         };
     }
     return runtime.enhancementHead;
@@ -6426,6 +6449,17 @@ function adoptEnhancementHead(runtime, payload) {
     if (typeof payload.fingerprint === "string") head.fingerprint = payload.fingerprint;
     const token = payload.project_token ?? payload.projectToken;
     if (typeof token === "string" && token) head.projectToken = token;
+    if (Number.isInteger(revision) || (typeof token === "string" && token)) {
+        // A payload that names a revision (or the head's own project token) is the server's
+        // word about this owner's head: it is authoritative for this page from now on, and a
+        // later payload supersedes a failed declaration's named state.
+        head.verified = true;
+        head.bound = true;
+        if (Number.isInteger(revision)) {
+            rememberEnhancementProjectToken(runtime);
+            enhancementRuntimeState(runtime).headState = "bound";
+        }
+    }
     const enhancement = enhancementRuntimeState(runtime);
     const planState = payload.plan_state ?? payload.planState;
     if (typeof planState === "string") {
@@ -6438,6 +6472,456 @@ function adoptEnhancementHead(runtime, payload) {
         );
         enhancement.hasPayload = true;
     }
+}
+
+// ---- the arrival readback and the working-state declaration sender ----------------------
+//
+// The head is memory-only by contract, so a page reload starts without the head's project
+// token. Two arrival outcomes follow from that and both are named states, never a silent
+// "ready": a browser that holds the token re-reads the persisted head and adopts it (a head
+// that moved makes the held review out of date), and a cold page whose readback is refused
+// shows that the stored head could not be verified instead of presenting the stored review as
+// current.
+const ENHANCEMENT_STATE_ROUTE = "/h3_extender/enhancement/state";
+// The settle window of one authored edit: a burst of keystrokes inside it collapses into one
+// declaration, so a settled edit arrives exactly once.
+const ENHANCEMENT_DECLARE_DEBOUNCE_MS = 200;
+const ENHANCEMENT_HEAD_UNVERIFIED_TEXT =
+    "The stored review could not be re-read for this project, so it is not shown as current. "
+    + "Queue once to re-read the head.";
+const ENHANCEMENT_DECLARATION_REJECTED_TEXT =
+    "The working-state declaration was not accepted, so the stored review is not current. "
+    + "Queue once to re-read the head.";
+// The persisted subset of the closed plan-state set (1:1 with `FL2VA_ACTION_STATES` in
+// `prompt_enhancement.py`): a declaration may only name one of these.
+const FL2VA_ACTION_STATES = [
+    "idle", "preparing", "ready", "generating", "applied", "interrupted", "stale",
+];
+// owner id -> the head's project token, for the lifetime of this page only. A workflow load or
+// rebuild inside the same page constructs a fresh runtime and must still be able to present
+// the token the execution path published; nothing here is persisted anywhere.
+const enhancementHeadTokens = new Map();
+
+function enhancementProjectToken(runtime, ownerId = "") {
+    const head = enhancementHeadRecord(runtime);
+    const own = String(head.projectToken || "");
+    if (own) return own;
+    const key = String(ownerId ?? "");
+    return key ? String(enhancementHeadTokens.get(key) || "") : "";
+}
+
+function rememberEnhancementProjectToken(runtime) {
+    const head = enhancementHeadRecord(runtime);
+    const token = String(head.projectToken || "");
+    const owner = String(runtime?.enhancementNode?.id ?? runtime?.nodeId ?? "");
+    if (!token) return;
+    if (!owner) return;
+    enhancementHeadTokens.set(owner, token);
+}
+
+// The region's own plan state as one persisted action state. The closed vocabulary is the
+// backend's; the region's status tokens map onto it, and an unqualified Automatic member keeps
+// its base.
+function enhancementActionState(runtime) {
+    const enhancement = runtime?.enhancement || {};
+    const plan = fl2vaPlanStateBase(String(enhancement.planState || ""));
+    if (FL2VA_ACTION_STATES.includes(plan)) return plan;
+    const status = String(enhancement.status || "");
+    if (status === "ready") return "ready";
+    if (status === "done") return "applied";
+    if (status === "preparing" || status === "queued") return "preparing";
+    if (status === "generating" || status === "rendering") return "generating";
+    if (status === "interrupted") return "interrupted";
+    if (status === "changed" || status === "stale" || status === "out_of_date") return "stale";
+    if (status === "error" || status === "refused" || status === "invalid") return "stale";
+    return "idle";
+}
+
+// A head that moved retires the review the page holds: ready/done become out of date, so
+// Approve is disabled and the next action re-prepares against the new head.
+function staleEnhancementAgainstHead(runtime, reason) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    if (normalizeEnhancementMode(enhancement.mode) === "off") return false;
+    const status = String(enhancement.status || "");
+    if (status !== "ready" && status !== "done") return false;
+    enhancement.status = "changed";
+    if (runtime?.state?.generation_mode === "fl2va" && enhancement.planState) {
+        enhancement.planState = normalizeFl2vaPlanState(
+            "stale",
+            normalizeEnhancementMode(enhancement.mode) === "automatic",
+        );
+    }
+    enhancement.applied = false;
+    enhancement.superseded = false;
+    if (!Array.isArray(enhancement.changeCategories)) enhancement.changeCategories = [];
+    const label = capEnhancementText(reason, 40).trim() || "the stored head moved";
+    if (!enhancement.changeCategories.includes(label)) enhancement.changeCategories.push(label);
+    return true;
+}
+
+function enhancementHeadReadAllowed(node, runtime) {
+    if (!node || !runtime) return false;
+    if (!enhancementFl2vaMode(runtime)) return false;
+    return normalizeEnhancementMode(currentEnhancementMode(node, runtime)) !== "off";
+}
+
+// One GET on the existing internal state route: the server's head readback for this owner.
+// It creates, binds and advances nothing, and it is the only reason a reload can show a
+// server-side stale or foreign head instead of presenting the stored review as current.
+async function refreshEnhancementHead(node, runtime) {
+    if (!enhancementHeadReadAllowed(node, runtime)) return null;
+    if (runtime.enhancementHeadRead) return runtime.enhancementHeadRead;
+    const owner = String(node?.id ?? "");
+    if (!owner) return null;
+    if (typeof fetch !== "function" || !api || typeof api.apiURL !== "function") return null;
+    const enhancement = enhancementRuntimeState(runtime);
+    const readFor = enhancement;
+    const query = `owner_id=${encodeURIComponent(owner)}`
+        + `&project_token=${encodeURIComponent(enhancementProjectToken(runtime, owner))}`;
+    enhancement.headState = "reading";
+    const task = (async () => {
+        try {
+            const response = await fetch(
+                api.apiURL(`${ENHANCEMENT_STATE_ROUTE}?${query}`),
+                { cache: "no-store" },
+            );
+            const payload = await response.json().catch(() => ({}));
+            return {
+                status: Number(response?.status) || 0,
+                ok: response?.ok !== false,
+                payload: payload && typeof payload === "object" ? payload : {},
+            };
+        } catch (_) {
+            return { status: 0, ok: false, payload: {} };
+        }
+    })();
+    runtime.enhancementHeadRead = task
+        .then((answer) => {
+            runtime.enhancementHeadRead = null;
+            // A mode switch to Off replaces the region's state wholesale; a late readback
+            // must not paint into a region that no longer exists.
+            if (runtime.enhancement === readFor) adoptEnhancementHeadReadback(node, runtime, answer);
+            return answer;
+        })
+        .catch(() => {
+            runtime.enhancementHeadRead = null;
+            return null;
+        });
+    return runtime.enhancementHeadRead;
+}
+
+function adoptEnhancementHeadReadback(node, runtime, answer) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    const head = enhancementHeadRecord(runtime);
+    const payload = answer?.payload || {};
+    if (!answer || answer.ok === false || payload.ok === false) {
+        // A refused readback is a named state, never a silent success: a foreign token, a busy
+        // record and an unavailable route all mean this page cannot vouch for the stored head.
+        head.verified = false;
+        head.bound = false;
+        enhancement.headState = String(payload.reason || "") === "foreign_project"
+            ? "foreign"
+            : "unavailable";
+        staleEnhancementAgainstHead(runtime, "the stored review could not be re-read");
+        enhancement.message = capEnhancementText(
+            ENHANCEMENT_HEAD_UNVERIFIED_TEXT,
+            ENHANCEMENT_MESSAGE_LIMIT,
+        );
+        paintEnhancementRegion(node || runtime.enhancementNode || null, runtime);
+        return false;
+    }
+    const reported = payload.revision ?? payload.head_revision;
+    const revision = Number.isInteger(reported) ? reported : 0;
+    const bound = Boolean(payload.bound);
+    const previousRevision = enhancementHeadRevision(runtime);
+    const previousFingerprint = String(head.fingerprint || "");
+    head.verified = true;
+    head.bound = bound;
+    enhancement.headState = bound ? "bound" : "unbound";
+    if (!bound) {
+        // Nothing is bound for this owner: no stored record may be promoted to current, and a
+        // local proposal cannot outlive the record it was prepared against.
+        head.revision = 0;
+        head.fingerprint = "";
+        head.generation = null;
+        head.token = "";
+        head.projectToken = "";
+        staleEnhancementAgainstHead(runtime, "no stored head is bound");
+        paintEnhancementRegion(node || runtime.enhancementNode || null, runtime);
+        return true;
+    }
+    // The head is monotonic: a slower readback that resolves after a newer payload or
+    // declaration can never rewind what this page already adopted.
+    const fresh = revision >= previousRevision;
+    if (fresh && Number.isInteger(reported)) head.revision = revision;
+    const fingerprint = typeof payload.fingerprint === "string" ? payload.fingerprint : "";
+    if (fresh && fingerprint) head.fingerprint = fingerprint;
+    const generation = payload.approval_generation ?? payload.approvalGeneration;
+    if (fresh && generation !== undefined) {
+        head.generation = Number.isInteger(generation) ? generation : null;
+    }
+    if (fresh && typeof payload.approval_token === "string") head.token = payload.approval_token;
+    const projectToken = payload.project_token ?? payload.projectToken;
+    if (fresh && typeof projectToken === "string" && projectToken) head.projectToken = projectToken;
+    const snapshot = payload.snapshot_id ?? payload.snapshotId;
+    if (snapshot !== undefined) {
+        enhancement.snapshotId = typeof snapshot === "string" && snapshot ? snapshot : null;
+    }
+    if (fresh && (revision > previousRevision || (fingerprint && fingerprint !== previousFingerprint))) {
+        staleEnhancementAgainstHead(runtime, "the stored head moved");
+    }
+    paintEnhancementRegion(node || runtime.enhancementNode || null, runtime);
+    return true;
+}
+
+function enhancementDeclarationRecord(runtime) {
+    if (!runtime) return { timer: null, inFlight: false, pending: false, seq: 0, issued: 0 };
+    if (!runtime.enhancementDeclaration || typeof runtime.enhancementDeclaration !== "object") {
+        runtime.enhancementDeclaration = {
+            timer: null, inFlight: false, pending: false, seq: 0, issued: 0,
+        };
+    }
+    return runtime.enhancementDeclaration;
+}
+
+// A fresh, monotonic, memory-only sequence. The backend's fence is the persisted
+// `last_declaration_seq`, which the readback deliberately does not disclose, so a per-page
+// counter restarting at 1 after a reload would be a replayed arrival forever. A time-ordered
+// value keeps this client's own declarations monotonic across reloads and persists nothing.
+function nextEnhancementDeclarationSeq(runtime) {
+    const record = enhancementDeclarationRecord(runtime);
+    const previous = Number(record.seq || 0);
+    const now = Number(Date.now()) || 0;
+    const next = Math.max(previous + 1, now);
+    record.seq = next;
+    return next;
+}
+
+function freshEnhancementDeclarationId(runtime) {
+    const record = enhancementDeclarationRecord(runtime);
+    record.issued = Number(record.issued || 0) + 1;
+    const time = Date.now().toString(36);
+    const issued = record.issued.toString(36);
+    const random = Math.random().toString(36).slice(2, 8);
+    return `declare-${time}-${issued}-${random}`;
+}
+
+function enhancementDeclarationAllowed(node, runtime) {
+    if (!node || !runtime) return false;
+    if (normalizeEnhancementMode(currentEnhancementMode(node, runtime)) === "off") return false;
+    return enhancementFl2vaMode(runtime);
+}
+
+// One declaration per settled authored edit. A burst inside the settle window collapses into
+// the single pending declaration (which reads the newest authored state when it runs), and a
+// change arriving while a declaration is in flight collapses into one follow-up.
+function requestEnhancementDeclaration(node, runtime, category = "") {
+    if (!enhancementDeclarationAllowed(node, runtime)) return false;
+    if (runtime.hydrating) return false;
+    const record = enhancementDeclarationRecord(runtime);
+    record.category = capEnhancementText(category, 40).trim() || record.category || "";
+    if (record.inFlight) {
+        record.pending = true;
+        return true;
+    }
+    if (record.timer) return true;
+    if (typeof setTimeout !== "function") {
+        void sendEnhancementWorkingState(node, runtime);
+        return true;
+    }
+    record.timer = setTimeout(() => {
+        record.timer = null;
+        void sendEnhancementWorkingState(node, runtime);
+    }, ENHANCEMENT_DECLARE_DEBOUNCE_MS);
+    return true;
+}
+
+function cancelEnhancementDeclaration(runtime) {
+    const record = runtime?.enhancementDeclaration;
+    if (!record || typeof record !== "object") return false;
+    if (record.timer && typeof clearTimeout === "function") clearTimeout(record.timer);
+    record.timer = null;
+    record.pending = false;
+    return true;
+}
+
+// A declaration deferred by an in-flight prompt-only pass is released here: the pass's own
+// terminal path calls this, so the arrival lands exactly once and only after the region is
+// free. It is a no-op when nothing was deferred.
+function flushDeferredEnhancementDeclaration(runtime) {
+    const record = runtime?.enhancementDeclaration;
+    if (!record || typeof record !== "object" || !record.pending) return false;
+    const node = runtime.enhancementNode || null;
+    if (!node || !enhancementDeclarationAllowed(node, runtime)) {
+        record.pending = false;
+        return false;
+    }
+    if (record.inFlight || enhancementPromptOnlyBusy(runtime)) return false;
+    record.pending = false;
+    if (typeof setTimeout !== "function") {
+        void sendEnhancementWorkingState(node, runtime);
+        return true;
+    }
+    if (record.timer && typeof clearTimeout === "function") clearTimeout(record.timer);
+    record.timer = setTimeout(() => {
+        record.timer = null;
+        void sendEnhancementWorkingState(node, runtime);
+    }, 0);
+    return true;
+}
+
+// The coalescing declaration sender of the arrival channel. It never uses the queue
+// submission carrier (zero provider calls), never constructs an approval envelope, keeps its
+// body to exactly the seven declared members, and never fires for an unchanged fingerprint -
+// the same "writes nothing" rule the backend applies.
+async function sendEnhancementWorkingState(node, runtime) {
+    if (!enhancementDeclarationAllowed(node, runtime)) return false;
+    const record = enhancementDeclarationRecord(runtime);
+    if (record.inFlight) {
+        record.pending = true;
+        return false;
+    }
+    if (enhancementPromptOnlyBusy(runtime)) {
+        // A prompt-only pass in flight owns the region: an arrival must never interleave with
+        // the submission whose result the user is waiting for. The declaration waits for the
+        // pass's own terminal path (`flushDeferredEnhancementDeclaration`), so no timer chain
+        // re-arms against a pass that never settles, and none is lost while one is running.
+        record.pending = true;
+        return false;
+    }
+    const owner = String(node?.id ?? "");
+    if (!owner) return false;
+    const token = enhancementProjectToken(runtime, owner);
+    if (!token) {
+        // The server mints the project token on the first execution and the browser learns it
+        // from a readback; without it the route refuses by design, so no token is invented.
+        record.pending = false;
+        return false;
+    }
+    const fingerprint = await enhancementFingerprint(runtime);
+    if (!enhancementFingerprintIsCanonical(fingerprint)) {
+        record.pending = false;
+        return false;
+    }
+    const head = enhancementHeadRecord(runtime);
+    if (fingerprint === String(head.fingerprint || "")) {
+        record.pending = false;
+        return false;
+    }
+    if (typeof fetch !== "function" || !api || typeof api.apiURL !== "function") return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    const body = {
+        owner_id: owner,
+        project_token: token,
+        declaration_id: freshEnhancementDeclarationId(runtime),
+        seq: nextEnhancementDeclarationSeq(runtime),
+        revision: enhancementHeadRevision(runtime),
+        fingerprint,
+        action_state: enhancementActionState(runtime),
+    };
+    record.inFlight = true;
+    const category = String(record.category || "");
+    record.category = "";
+    let accepted = false;
+    try {
+        const response = await fetch(api.apiURL(ENHANCEMENT_STATE_ROUTE), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || !payload?.ok) {
+            // A refused declaration is its own bounded state: the review is not presented as
+            // current, the authored state and any approval are untouched, and nothing retries
+            // on its own - the next authored change sends again.
+            head.verified = false;
+            enhancement.headState = "declaration-rejected";
+            enhancement.message = capEnhancementText(
+                ENHANCEMENT_DECLARATION_REJECTED_TEXT,
+                ENHANCEMENT_MESSAGE_LIMIT,
+            );
+            record.pending = false;
+            paintEnhancementRegion(node, runtime);
+            return false;
+        }
+        accepted = true;
+        head.verified = true;
+        if (payload.bound === false) {
+            // The backend acknowledges an owner with no record as unbound without creating or
+            // binding anything: the page adopts that answer instead of inventing a head.
+            head.bound = false;
+            head.revision = 0;
+            head.fingerprint = "";
+            head.generation = null;
+            head.token = "";
+            head.projectToken = "";
+            enhancement.headState = "unbound";
+            record.pending = false;
+            paintEnhancementRegion(node, runtime);
+            return true;
+        }
+        head.bound = true;
+        const revision = payload.revision ?? payload.head_revision;
+        if (Number.isInteger(revision)) head.revision = revision;
+        // The server advanced to exactly the fingerprint this declaration carried, so this
+        // page now knows the head's content even when the reply omits it.
+        head.fingerprint = typeof payload.fingerprint === "string" && payload.fingerprint
+            ? payload.fingerprint
+            : fingerprint;
+        const generation = payload.approval_generation ?? payload.approvalGeneration;
+        if (Number.isInteger(generation)) head.generation = generation;
+        if (typeof payload.approval_token === "string") head.token = payload.approval_token;
+        const projectToken = payload.project_token ?? payload.projectToken;
+        if (typeof projectToken === "string" && projectToken) {
+            head.projectToken = projectToken;
+            rememberEnhancementProjectToken(runtime);
+        }
+        enhancement.headState = "declared";
+        if (payload.changed === true) {
+            staleEnhancementAgainstHead(runtime, category || "the stored head advanced");
+        }
+        paintEnhancementRegion(node, runtime);
+        return true;
+    } catch (_) {
+        head.verified = false;
+        enhancement.headState = "declaration-rejected";
+        enhancement.message = capEnhancementText(
+            ENHANCEMENT_DECLARATION_REJECTED_TEXT,
+            ENHANCEMENT_MESSAGE_LIMIT,
+        );
+        record.pending = false;
+        paintEnhancementRegion(node, runtime);
+        return false;
+    } finally {
+        record.inFlight = false;
+        // One follow-up at most, and never after a rejection (that would be a retry loop).
+        if (accepted && record.pending && !record.timer && typeof setTimeout === "function") {
+            record.pending = false;
+            record.timer = setTimeout(() => {
+                record.timer = null;
+                void sendEnhancementWorkingState(node, runtime);
+            }, ENHANCEMENT_DECLARE_DEBOUNCE_MS);
+        }
+    }
+}
+
+// The linked LLMModelPicker is another node's widget, so a model change is the one authored
+// fingerprint field this module is never told about. It is observed at the region's own read
+// point, change-driven: the first look records the value, and only a value that actually
+// differs from the last observed one requests a declaration. A repaint that observes nothing
+// new declares nothing.
+function noteEnhancementModelObservation(node, runtime) {
+    if (!node || !runtime || runtime.hydrating) return;
+    const resolved = resolvedEnhancementModelValue(node);
+    if (runtime.enhancementModelObserved === undefined) {
+        runtime.enhancementModelObserved = resolved;
+        return;
+    }
+    if (runtime.enhancementModelObserved === resolved) return;
+    runtime.enhancementModelObserved = resolved;
+    requestEnhancementDeclaration(node, runtime, "model");
 }
 
 // Python's `normalize_brief`: strip trailing whitespace per line and surrounding whitespace.
@@ -6498,7 +6982,7 @@ async function enhancementFingerprint(runtime) {
     for (const clip of clips) {
         const clipId = String(clip?.id ?? "");
         timing[clipId] = {
-            frame_count: fl2vaRecipeIndex(enhancementClipFrameCount(runtime, clip)),
+            frame_count: fl2vaRecipeIndex(authoredEnhancementFrameCount(clip)),
             fps: FL2VA_FPS,
         };
         anchors[clipId] = {
@@ -7041,6 +7525,8 @@ function render(node, runtime) {
                     invalidateFl2vaPlanAndFollowers(runtime, index + 2, true);
                 }
                 updateHidden(node, runtime);
+                // The ordered clip ids are part of the fingerprint: a clip insert arrives.
+                requestEnhancementDeclaration(node, runtime, "clip added");
                 render(node, runtime);
             });
             const deleteButton = document.createElement("button");
@@ -7062,6 +7548,8 @@ function render(node, runtime) {
                     }
                 }
                 updateHidden(node, runtime);
+                // The ordered clip ids are part of the fingerprint: a plan removal arrives.
+                requestEnhancementDeclaration(node, runtime, "clip removed");
                 render(node, runtime);
             });
             head.append(insertButton, deleteButton);
@@ -8188,6 +8676,9 @@ function hydrateRuntimeFromNativeWidgets(node, runtime, restoreCache = false) {
     // mirrors both and its proposal UI starts empty until the next Queue returns a
     // payload.
     enhancementRuntimeState(runtime).mode = currentEnhancementMode(node, runtime);
+    // A load/rebuild records the model it restored as already observed: reading it back is
+    // not an authored edit, so the paint after a load must declare nothing.
+    runtime.enhancementModelObserved = resolvedEnhancementModelValue(node);
     if (runtime.enhancementBriefInput) {
         runtime.enhancementBriefInput.value = String(getWidget(node, "scene_brief")?.value ?? "");
     }
@@ -8262,6 +8753,10 @@ function finalizeRuntimeAfterGraphLoad(node, runtime) {
     // Probe it only after ComfyUI has finished restoring links so F5/tab loads
     // never race the existing hydration/socket-order protection.
     setTimeout(() => { void refreshContinueVideoSocketState(node, runtime); }, 0);
+    // The head is memory-only, so a load/configure/rebuild re-reads what the server holds
+    // instead of trusting a restored graph's (or a previous page's) idea of the review. The
+    // read adopts the server's answer, and a head that moved makes the held review stale.
+    setTimeout(() => { void refreshEnhancementHead(node, runtime); }, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -8764,6 +9259,11 @@ function enhancementStateDefaults() {
         previousProposal: null,
         resumeAvailable: false,
         hasPayload: false,
+        // The arrival state of the persisted head in this page: "" (nothing read yet),
+        // "reading", "bound"/"unbound" (the server's answer was adopted), "foreign"/
+        // "unavailable" (the readback was refused, so the stored review is not shown as
+        // current) and "declaration-rejected" (the sender's own POST was refused).
+        headState: "",
         // The clip ids the matching render execution actually sampled (1-based `generated`
         // mapped onto the active timeline). Applied is shown only for these.
         appliedClipIds: new Set(),
@@ -9165,12 +9665,17 @@ function setEnhancementMode(node, runtime, mode) {
         return next;
     }
     paintEnhancementRegion(node, runtime);
+    // Arrival event (3): a mode switch into the region re-reads the persisted head, so the
+    // review the page shows is the head's, not a restored graph's guess.
+    if (node && next !== previous) setTimeout(() => { void refreshEnhancementHead(node, runtime); }, 0);
     return next;
 }
 
 function clearEnhancementUi(node, runtime) {
     if (!runtime) return;
     const mode = currentEnhancementMode(node, runtime);
+    // A region turned Off has no pending arrival: nothing may declare into it.
+    cancelEnhancementDeclaration(runtime);
     runtime.enhancement = enhancementStateDefaults();
     runtime.enhancement.mode = normalizeEnhancementMode(mode);
     // Leaving the region drops its transient submission bookkeeping: no record may
@@ -9195,14 +9700,20 @@ function clearEnhancementUi(node, runtime) {
 // (see enhancementNoteValidatedToggle).
 function markEnhancementChanged(runtime, category) {
     if (!runtime) return;
+    const node = runtime.enhancementNode || null;
+    // Every authored edit of this shape also reaches the head: the declaration sender is
+    // triggered here, before the early returns below, because the head advance is independent
+    // of whether the region happens to hold a ready proposal. The guide-ownership toggle is
+    // the one exception: its own bounded toggle POST already advances the head.
+    const label = capEnhancementText(category, 40).trim() || "inputs changed";
+    if (label !== "guide timing") requestEnhancementDeclaration(node, runtime, label);
     // An edit during a pending prompt-only pass retires that submission: its result would
     // describe inputs the user has already changed.
-    invalidatePendingEnhancement(runtime.enhancementNode || null, runtime, capEnhancementText(category, 40).trim() || "inputs changed");
+    invalidatePendingEnhancement(node, runtime, label);
     const enhancement = enhancementRuntimeState(runtime);
     if (normalizeEnhancementMode(enhancement.mode) === "off") return;
     const status = String(enhancement.status || "");
     if (status !== "ready" && status !== "done") return;
-    const label = capEnhancementText(category, 40).trim() || "inputs changed";
     enhancement.status = "changed";
     if (runtime?.state?.generation_mode === "fl2va" && enhancement.planState) {
         // The mode decides the family: an Automatic edit is stale in Automatic's own cycle,
@@ -9255,6 +9766,12 @@ function enhancementStatusLabel(runtime) {
     const fl2va = runtime?.state?.generation_mode === "fl2va";
     const planToken = String(enhancement.planState || "");
     const plan = fl2vaPlanStateBase(planToken);
+    // A head this page could not verify is its own named state: with nothing else claiming
+    // the region, the line says so instead of inviting a Queue that would admit against an
+    // unread head. A held proposal has already moved to out of date by this point.
+    if (status === "idle" && !enhancement.hasPayload && String(enhancement.headState || "") === "foreign") {
+        return ENHANCEMENT_HEAD_UNVERIFIED_TEXT;
+    }
     // The FL2VA plan state is the closed vocabulary's authority: refused, incomplete and
     // invalid are distinct bounded renderings, never a generic failure.
     if (fl2va && (planToken || enhancement.hasPayload)) {
@@ -9621,10 +10138,13 @@ function paintEnhancementRegion(node, runtime) {
     if (runtime.enhancementNotice) {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
         const status = String(enhancement.status || "idle");
+        const headState = String(enhancement.headState || "");
+        // An arrival that could not be verified and a declaration the server refused are
+        // named states of their own: their bounded line stays visible even while the review
+        // itself is stale, so the region never pretends the head was reached.
+        const headLine = headState === "declaration-rejected" || headState === "foreign";
         const showNotice = Boolean(message)
-            && status !== "error"
-            && status !== "changed"
-            && status !== "stale";
+            && (headLine || (status !== "error" && status !== "changed" && status !== "stale"));
         runtime.enhancementNotice.textContent = showNotice ? message : "";
         runtime.enhancementNotice.style.display = showNotice ? "block" : "none";
         if (showNotice && runtime.enhancementPanel) runtime.enhancementPanel.open = true;
@@ -9634,6 +10154,9 @@ function paintEnhancementRegion(node, runtime) {
     // card's own review block carries its entry text and label, and the Approve control
     // carries its own enabled state.
     paintEnhancementCardNodes(runtime);
+    // The model is the one authored fingerprint field no widget of this node reports a change
+    // for: it is observed at this read point, and only an actual change declares anything.
+    noteEnhancementModelObservation(owner, runtime);
 }
 
 // Write one executed proposal payload into the region (ready / done / stale / error).
@@ -9783,6 +10306,8 @@ function invalidatePendingEnhancement(node, runtime, reason = "change") {
         ENHANCEMENT_MESSAGE_LIMIT,
     );
     paintEnhancementRegion(node, runtime);
+    // Nothing is in flight any more, so a declaration the retired pass had deferred runs.
+    flushDeferredEnhancementDeclaration(runtime);
     return true;
 }
 
@@ -9802,6 +10327,8 @@ function releaseInFlight(runtime, promptId, outcome, detail) {
     enhancement.submission = "";
     if (outcome === "applied" || outcome === "released") {
         paintEnhancementRegion(null, runtime);
+        // A declaration the region deferred while this pass was in flight is released now.
+        flushDeferredEnhancementDeclaration(runtime);
         return true;
     }
     const proposal = normalizeEnhancementMode(enhancement.mode) === "review_first"
@@ -9824,6 +10351,8 @@ function releaseInFlight(runtime, promptId, outcome, detail) {
         enhancement.message = ENHANCEMENT_PROMPT_ONLY_MISSING_MESSAGE;
     }
     paintEnhancementRegion(null, runtime);
+    // The pass is terminal: a declaration it deferred is released exactly here.
+    flushDeferredEnhancementDeclaration(runtime);
     return true;
 }
 
@@ -10267,6 +10796,9 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
         if (enhancementReservation(runtime) === reservation) {
             releaseEnhancementReservation(runtime, reservation);
         }
+        // A pass that never bound a prompt id is terminal here: a declaration it deferred is
+        // released now (a bound one waits for its own terminal path).
+        if (!pendingInFlight(runtime).size) flushDeferredEnhancementDeclaration(runtime);
     }
     if (failure) {
         // Painted after the release above, so the controls are usable again in the same
