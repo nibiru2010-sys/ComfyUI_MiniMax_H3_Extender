@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import datetime as _datetime
 import hashlib
 import functools
@@ -170,8 +171,26 @@ MAX_RESOLUTION = 4096
 DEFAULT_SEED_MAX = (1 << 53) - 1  # exact integer range in browser JS
 
 PROJECT_FORMAT = "MiniMax H3 Extender Project"
+# Project-format compatibility is deliberately one-directional, and the format version is
+# NOT bumped for the modern guide container: this build reads every legacy project (a
+# pre-iteration project has no ``guide_schema`` and its rows carry no
+# ``timing_mode``/``guide_id``).  A pre-iteration build ignores the unknown member and may
+# rewrite the rows as legacy, so downgrading a modern project is unsupported - there is no
+# project migration to write, run or undo.
 PROJECT_FORMAT_VERSION = 4
 PROJECT_SUPPORTED_VERSIONS = {1, 2, 3, 4}
+
+# The persisted per-clip guide container (``guide_schema``) and the closed modern-row
+# contract.  ``GUIDE_SCHEMA_VERSION`` mirrors ``prompt_enhancement.GUIDE_SCHEMA_VERSION``,
+# which owns the single source of the value (a test asserts the two agree);
+# ``MODERN_GUIDE_KEYS`` is the exact member set of a modern row and ``GUIDE_TIMING_MODES``
+# the closed ownership pair.  ``_GUIDE_ID_MAX_CHARS`` bounds one opaque identity and
+# ``_GUIDE_ID_NAMESPACE`` is the fixed derivation namespace of the one-time legacy backfill.
+GUIDE_SCHEMA_VERSION = 2  # mirrors prompt_enhancement.GUIDE_SCHEMA_VERSION
+MODERN_GUIDE_KEYS = ("guide_id", "frame", "frame_idx", "timing_mode")
+GUIDE_TIMING_MODES = ("fixed", "pe")
+_GUIDE_ID_MAX_CHARS = 128
+_GUIDE_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "minimax-h3-extender/fl2va-guide-row")
 PROJECT_JSON_MAX_BYTES = 16 * 1024 * 1024
 PROJECT_DOWNLOAD_TTL_SECONDS = 2 * 60 * 60
 PROJECT_COPY_CHUNK = 8 * 1024 * 1024
@@ -3018,7 +3037,173 @@ def _default_clip(index: int = 0):
 
 
 
-def _normalize_fl2va_guides(raw_guides, legacy_frame=None, legacy_idx=0):
+def _clip_is_modern(clip_id, payload):
+    """Whether one persisted clip's guide container is modern, and the container value gate.
+
+    A clip is **modern** exactly when its payload carries a ``guide_schema`` member or any
+    row carries a ``timing_mode`` member; otherwise it is **legacy**.  ``guide_schema`` may
+    be absent (a legacy container) or exactly the integer :data:`GUIDE_SCHEMA_VERSION`; any
+    other value (``"2"``, ``2.0``, ``3``, ``null``) is refused with a message naming the clip
+    rather than silently classified legacy or coerced.
+    """
+    if not isinstance(payload, Mapping):
+        return False
+    has_container = "guide_schema" in payload
+    if has_container:
+        value = payload.get("guide_schema")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or int(value) != GUIDE_SCHEMA_VERSION
+        ):
+            raise pe.ValidationError(
+                "guides",
+                f"Clip {clip_id} carries guide_schema {value!r}; only the integer "
+                f"{GUIDE_SCHEMA_VERSION} is supported.",
+            )
+    rows = payload.get("guides")
+    has_mode = isinstance(rows, (list, tuple)) and any(
+        isinstance(row, Mapping) and "timing_mode" in row for row in rows
+    )
+    return bool(has_container or has_mode)
+
+
+def _validate_modern_guides(clip_id, payload):
+    """The strict raw-value contract of one modern clip's guide rows (no coercion at all).
+
+    The rows are returned exactly as persisted, so a save round-trips them.  The refusal
+    names the clip and the offending row (its ``guide_id`` when it has one, else its 1-based
+    position) and covers: a row that is not a mapping, an unknown member, a missing ``frame``
+    or one that is not a reference descriptor, a ``frame_idx`` that is not a JSON integer, a
+    missing/blank/duplicated/over-long ``guide_id``, a missing or unknown ``timing_mode``,
+    and more than :data:`MAX_FL2VA_GUIDES` rows.  A malformed row is never dropped, clamped,
+    zero-filled or converted into a Fixed row - there is nothing here that repairs one.
+    """
+    rows = payload.get("guides") if isinstance(payload, Mapping) else None
+    container = payload.get("guide_schema") if isinstance(payload, Mapping) else None
+    if not (
+        isinstance(container, int)
+        and not isinstance(container, bool)
+        and int(container) == GUIDE_SCHEMA_VERSION
+    ):
+        # A modern-by-rows clip must also carry the container: a ``timing_mode`` row with no
+        # ``guide_schema`` is a modern payload that cannot be interpreted as legacy.
+        raise pe.ValidationError(
+            "guides",
+            f"Clip {clip_id} is a modern guide clip but carries no guide_schema "
+            f"{GUIDE_SCHEMA_VERSION} container.",
+        )
+    if rows is None:
+        return ()
+    if not isinstance(rows, (list, tuple)):
+        raise pe.ValidationError(
+            "guides", f"Clip {clip_id} carries a guides value that is not a list of rows."
+        )
+    if len(rows) > MAX_FL2VA_GUIDES:
+        raise pe.ValidationError(
+            "guides",
+            f"Clip {clip_id} carries {len(rows)} guide rows; the maximum is "
+            f"{MAX_FL2VA_GUIDES}.",
+        )
+    validated = []
+    seen = set()
+    for position, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping):
+            raise pe.ValidationError(
+                "guides", f"Clip {clip_id} guide row {position} is not a guide row."
+            )
+        raw_id = row.get("guide_id")
+        label = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else f"row {position}"
+        )
+        unknown = [str(key) for key in row if key not in MODERN_GUIDE_KEYS]
+        if unknown:
+            raise pe.ValidationError(
+                "guides",
+                f"Clip {clip_id} guide {label} carries unknown member(s) {sorted(unknown)}.",
+            )
+        if _normalize_ref_descriptor(row.get("frame")) is None:
+            raise pe.ValidationError(
+                "guides", f"Clip {clip_id} guide {label} carries no reference frame."
+            )
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise pe.ValidationError(
+                "guides", f"Clip {clip_id} guide row {position} carries no stable guide id."
+            )
+        if len(raw_id) > _GUIDE_ID_MAX_CHARS:
+            raise pe.ValidationError(
+                "guides",
+                f"Clip {clip_id} guide {label} carries a guide id longer than "
+                f"{_GUIDE_ID_MAX_CHARS} characters.",
+            )
+        if raw_id in seen:
+            raise pe.ValidationError(
+                "guides", f"Clip {clip_id} repeats guide id {raw_id} in its card rows."
+            )
+        seen.add(raw_id)
+        frame_idx = row.get("frame_idx")
+        if isinstance(frame_idx, bool) or not isinstance(frame_idx, int):
+            raise pe.ValidationError(
+                "guides",
+                f"Clip {clip_id} guide {label} carries a frame_idx that is not an integer: "
+                f"{frame_idx!r}.",
+            )
+        timing_mode = row.get("timing_mode")
+        if timing_mode not in GUIDE_TIMING_MODES:
+            raise pe.ValidationError(
+                "guides",
+                f"Clip {clip_id} guide {label} carries timing_mode {timing_mode!r}; "
+                f"expected one of {list(GUIDE_TIMING_MODES)}.",
+            )
+        validated.append(dict(row))
+    return tuple(validated)
+
+
+def _guide_id_is_usable(value):
+    """Whether a persisted value is already a usable stable guide identity."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= _GUIDE_ID_MAX_CHARS
+    )
+
+
+def _backfilled_guide_id(clip_id, position, frame_idx, frame_identity):
+    """The one-time deterministic identity of one legacy row.
+
+    The derivation is stable for the same clip, card position, authored index and frame
+    identity, so re-reading a still-id-less legacy payload reproduces the same ids.  It is
+    used **only** by the one-time backfill of a clip whose rows carry no id at all; a row
+    added after that backfill gets a fresh opaque id instead (never a derivation from the
+    clip id and the row ordinal, which would recycle a deleted row's identity).
+    """
+    return str(
+        uuid.uuid5(
+            _GUIDE_ID_NAMESPACE,
+            f"{clip_id}|{int(position)}|{int(frame_idx)}|{frame_identity}",
+        )
+    )
+
+
+def _normalize_fl2va_guides(
+    raw_guides, legacy_frame=None, legacy_idx=0, *, clip_id="", payload=None
+):
+    """The one guide-row normalizer: strict for a modern clip, today's coercion for legacy.
+
+    The persisted shape is two-shape and closed.  A clip recognised as modern by
+    :func:`_clip_is_modern` (when its payload is supplied) is validated on its **raw**
+    persisted values by :func:`_validate_modern_guides`, and that refusal propagates.  A
+    legacy clip keeps exactly today's normalization and only that - cap at
+    :data:`MAX_FL2VA_GUIDES`, frameless rows dropped, the integer cast and the +-9999 clamp,
+    a missing mode meaning Fixed - and additionally gains the one-time deterministic
+    ``guide_id`` backfill in card order: a row that already carries an id keeps it, a row
+    added after the backfill gets a fresh opaque id, and a removed id is never reassigned.
+    """
+    if payload is not None and _clip_is_modern(clip_id, payload):
+        return _validate_modern_guides(clip_id, payload)
+
     guides = []
     source = raw_guides if isinstance(raw_guides, list) else None
     if source is None:
@@ -3028,6 +3213,7 @@ def _normalize_fl2va_guides(raw_guides, legacy_frame=None, legacy_idx=0):
         else:
             source = []
 
+    kept = []
     for raw in source[:MAX_FL2VA_GUIDES]:
         raw = raw if isinstance(raw, dict) else {}
         frame = _normalize_ref_descriptor(raw.get("frame", raw.get("guide_frame")))
@@ -3037,10 +3223,22 @@ def _normalize_fl2va_guides(raw_guides, legacy_frame=None, legacy_idx=0):
             frame_idx = int(raw.get("frame_idx", raw.get("guide_frame_idx", 0)) or 0)
         except Exception:
             frame_idx = 0
-        guides.append({
-            "frame": frame,
-            "frame_idx": max(-9999, min(9999, frame_idx)),
-        })
+        kept.append((raw, frame, max(-9999, min(9999, frame_idx))))
+
+    # A clip that already persists some ids is past the one-time backfill: an id-less row
+    # added after it is new material and gets a fresh opaque id, never a recycled one.
+    has_identity = any(_guide_id_is_usable(raw.get("guide_id")) for raw, _f, _i in kept)
+    for position, (raw, frame, frame_idx) in enumerate(kept):
+        persisted = raw.get("guide_id")
+        if _guide_id_is_usable(persisted):
+            guide_id = persisted
+        elif has_identity:
+            guide_id = str(uuid.uuid4())
+        else:
+            guide_id = _backfilled_guide_id(
+                clip_id, position, frame_idx, str(frame.get("id") or "")
+            )
+        guides.append({"guide_id": guide_id, "frame": frame, "frame_idx": frame_idx})
     return guides
 
 def _parse_clips_json(value: str, generation_mode="ref2va", motion_context=True):
@@ -3066,6 +3264,12 @@ def _parse_clips_json(value: str, generation_mode="ref2va", motion_context=True)
     out = []
     for i, raw in enumerate(clips):
         raw = raw if isinstance(raw, dict) else {}
+        clip_id = str(raw.get("id") or f"clip_{i + 1}")
+        # The guide container is classified (and a bad container value refused) before any
+        # clip member is built, so a malformed modern row can never leave this parser as a
+        # coerced clip.  A legacy clip keeps today's coercion; a modern clip's rows are
+        # validated on their raw persisted values and echoed unchanged.
+        modern_guides = _clip_is_modern(clip_id, raw)
         try:
             seed = int(raw.get("seed", 0))
         except Exception:
@@ -3082,32 +3286,37 @@ def _parse_clips_json(value: str, generation_mode="ref2va", motion_context=True)
         if seed_mode not in {"randomize", "fixed", "increment", "decrement"}:
             seed_mode = "randomize"
 
-        out.append(
-            {
-                "id": str(raw.get("id") or f"clip_{i + 1}"),
-                "name": str(raw.get("name", "")),
-                "prompt": str(raw.get("prompt", "")),
-                "seed": seed,
-                "seed_mode": seed_mode,
-                "duration": duration,
-                "validated": bool(raw.get("validated", False)),
-                "color_adjustment": _normalize_color_adjustment(raw.get("color_adjustment")),
-                "loras": _normalize_clip_loras(raw.get("loras"), legacy=raw.get("lora")),
-                "local_refs": _normalize_local_refs(raw.get("local_refs")),
-                "first_frame": _normalize_ref_descriptor(raw.get("first_frame")),
-                "last_frame": _normalize_ref_descriptor(raw.get("last_frame")),
-                "guides": _normalize_fl2va_guides(
-                    raw.get("guides"),
-                    legacy_frame=raw.get("guide_frame"),
-                    legacy_idx=raw.get("guide_frame_idx", 0),
-                ),
-                "first_source": (
-                    "previous_clip"
-                    if str(raw.get("first_source") or "manual").lower().strip() == "previous_clip" and i > 0
-                    else "manual"
-                ),
-            }
-        )
+        clip = {
+            "id": clip_id,
+            "name": str(raw.get("name", "")),
+            "prompt": str(raw.get("prompt", "")),
+            "seed": seed,
+            "seed_mode": seed_mode,
+            "duration": duration,
+            "validated": bool(raw.get("validated", False)),
+            "color_adjustment": _normalize_color_adjustment(raw.get("color_adjustment")),
+            "loras": _normalize_clip_loras(raw.get("loras"), legacy=raw.get("lora")),
+            "local_refs": _normalize_local_refs(raw.get("local_refs")),
+            "first_frame": _normalize_ref_descriptor(raw.get("first_frame")),
+            "last_frame": _normalize_ref_descriptor(raw.get("last_frame")),
+            "guides": _normalize_fl2va_guides(
+                raw.get("guides"),
+                legacy_frame=raw.get("guide_frame"),
+                legacy_idx=raw.get("guide_frame_idx", 0),
+                clip_id=clip_id,
+                payload=raw if modern_guides else None,
+            ),
+            "first_source": (
+                "previous_clip"
+                if str(raw.get("first_source") or "manual").lower().strip() == "previous_clip" and i > 0
+                else "manual"
+            ),
+        }
+        if modern_guides:
+            # The container is echoed so a save round-trips it; nothing else about the
+            # persisted payload changes.
+            clip["guide_schema"] = GUIDE_SCHEMA_VERSION
+        out.append(clip)
 
     # Ref2VA + Motion Context is causal, so validation must remain a continuous
     # prefix. FL2VA plans are independent and deliberately keep per-card
@@ -5746,7 +5955,7 @@ def _enhancement_no_work_message(*, status, categories, clips, nothing_to_do, ha
     )
 
 
-def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id=""):
+def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id="", fl2va=False, fingerprint=""):
     """The read-only payload merged into ``h3_extender_state[0]``.
 
     It carries no raw provider body, no credential, no path, no digest and no brief,
@@ -5755,6 +5964,12 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
     ``enhancement_request_id`` is the one-shot carrier nonce (or Automatic token) this
     execution answered, so the client can reject a late or foreign payload; it is the
     client's own transient value, never the raw carrier text and never a secret.
+
+    ``fl2va`` adds the typed display half as ``enhancement_clips``: per clip the aligned
+    ``frame_count``, the fixed ``fps`` and a ``review_state``, and per guide its ownership
+    plus the authored, proposed and committed (``applied_frame``) values and lifecycle.  The
+    rows are built by the nested ``build_clip_rows`` so the Ref2VA payload - which passes
+    nothing - stays byte-identical to before.
     """
     labels = _enhancement_clip_labels(clips)
     rows = []
@@ -5769,7 +5984,7 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
         )
     identity = str(getattr(proposal, "identity", "") or "") if proposal is not None else ""
     text = str(message or "")
-    return {
+    view = {
         "enhancement_mode": _enhancement_mode(mode),
         "enhancement_status": str(status),
         "enhancement_identity": identity,
@@ -5779,6 +5994,130 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
         "enhancement_request_id": str(request_id or ""),
         "status": text,
     }
+
+    def build_clip_rows(*, clips, proposal, status, fingerprint):
+        """The per-clip timing and per-guide values the FL2VA review display reads.
+
+        ``frame_count`` is the same aligned integer the run uses (``_duration_to_frames``),
+        ``fps`` is the fixed 24, and each guide row reports its **ownership** (fixed/pe) and its
+        authored, proposed and committed values **distinctly**: ``proposed_frame`` is the
+        accepted provider index, ``applied_frame`` is a committed frame taken from the record's
+        applied-frame mirror (written by the commit path; the pin itself always reads the
+        manifest descriptor) and is ``None`` when nothing is committed - it is never inferred
+        from the display and a proposed frame is never reported as applied.  ``resolved_seconds``
+        is presentation only.  The rows carry no path, digest, credential or provider text.
+        """
+        entries = {}
+        applied = {}
+        stored_fingerprint = ""
+        if proposal is not None:
+            entries = {
+                str(entry.clip_id): entry for entry in (getattr(proposal, "entries", ()) or ())
+            }
+            applied = dict(getattr(proposal, "applied", {}) or {})
+            stored_fingerprint = str(getattr(proposal, "fingerprint", "") or "")
+        out_of_date = bool(
+            stored_fingerprint and fingerprint and stored_fingerprint != str(fingerprint)
+        )
+        payload_clips = []
+        for index, clip in enumerate(clips or ()):
+            data = clip if isinstance(clip, Mapping) else {}
+            clip_id = str(data.get("id") or f"clip_{index + 1}")
+            frame_count = _duration_to_frames(
+                data.get("duration", DEFAULT_DURATION) or DEFAULT_DURATION
+            )
+            entry = entries.get(clip_id)
+            covered = entry is not None
+            proposed = (
+                {
+                    str(guide_id): int(resolved)
+                    for guide_id, resolved in (entry.guide_frames or ())
+                }
+                if covered
+                else {}
+            )
+            applied_rows = applied.get(clip_id)
+            applied_rows = applied_rows if isinstance(applied_rows, Mapping) else {}
+            rows = []
+            for position, row in enumerate(data.get("guides") or ()):
+                if not isinstance(row, Mapping):
+                    continue
+                guide_id = str(row.get("guide_id") or "").strip() or f"guide_{position + 1}"
+                ownership = "pe" if str(row.get("timing_mode") or "").strip() == "pe" else "fixed"
+                authored = row.get("frame_idx")
+                if isinstance(authored, bool) or not isinstance(authored, int):
+                    authored = None
+                proposed_frame = proposed.get(guide_id)
+                committed = applied_rows.get(guide_id)
+                applied_frame = None
+                if isinstance(committed, Mapping):
+                    value = committed.get("frame_idx")
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        applied_frame = int(value)
+                elif isinstance(committed, int) and not isinstance(committed, bool):
+                    applied_frame = int(committed)
+                if not covered:
+                    lifecycle = "authored"
+                elif out_of_date:
+                    lifecycle = "previous"
+                elif applied_frame is not None:
+                    lifecycle = "applied"
+                elif proposed_frame is not None:
+                    lifecycle = "proposed"
+                else:
+                    lifecycle = "authored"
+                displayed = (
+                    applied_frame
+                    if applied_frame is not None
+                    else (proposed_frame if proposed_frame is not None else authored)
+                )
+                seconds = None
+                if displayed is not None and frame_count > 0:
+                    seconds = round(
+                        pe.resolve_guide_index(displayed, frame_count) / float(FPS), 2
+                    )
+                rows.append(
+                    {
+                        "guide_id": guide_id,
+                        "guide_ownership": ownership,
+                        "authored_frame": authored,
+                        "proposed_frame": proposed_frame,
+                        "applied_frame": applied_frame,
+                        "resolved_seconds": seconds,
+                        "lifecycle": lifecycle,
+                    }
+                )
+            if not covered:
+                review_state = "authored"
+            elif status in ("error", "refused"):
+                review_state = "previous"
+            elif out_of_date:
+                review_state = "out_of_date"
+            elif any(row["applied_frame"] is not None for row in rows):
+                review_state = "applied"
+            else:
+                review_state = "proposed"
+            payload_clips.append(
+                {
+                    "clip_id": clip_id,
+                    "frame_count": frame_count,
+                    "fps": FPS,
+                    "review_state": review_state,
+                    "guides": rows,
+                }
+            )
+        return payload_clips
+
+    # The FL2VA typed display half: per-clip timing and the per-guide ownership/lifecycle
+    # rows.  The Ref2VA path passes nothing, so its payload stays byte-identical to before.
+    if fl2va:
+        view["enhancement_clips"] = build_clip_rows(
+            clips=clips,
+            proposal=proposal,
+            status=str(status),
+            fingerprint=str(fingerprint or ""),
+        )
+    return view
 
 
 def _enhancement_ui_state(base_state, payload):
@@ -5793,6 +6132,12 @@ def _enhancement_ui_state(base_state, payload):
         str(item) for item in (view.get("enhancement_change_categories") or ())
     ]
     state["enhancement_message"] = str(view.get("enhancement_message") or "")
+    # The FL2VA per-clip/per-guide rows travel with the state only when the payload carries
+    # them, so the Ref2VA state mapping is unchanged.
+    if "enhancement_clips" in view:
+        state["enhancement_clips"] = [
+            dict(row) for row in (view.get("enhancement_clips") or ())
+        ]
     # The submission's request identity travels with every payload (empty for an approval or
     # an ordinary submission), so a client can ignore a late or foreign delivery.
     state["enhancement_request_id"] = str(view.get("enhancement_request_id") or "")
@@ -6515,6 +6860,11 @@ def _resolve_fl2va_enhancement_execution(
             proposal=proposal,
             message=message,
             request_id=request_identity,
+            # The FL2VA typed display half: per-clip timing and per-guide rows, plus the
+            # current authored-input fingerprint so a stored-but-out-of-date proposal is
+            # published as out of date rather than as current.
+            fl2va=True,
+            fingerprint=fingerprint,
         )
 
     def stale(message):
@@ -7027,6 +7377,348 @@ def _fl2va_mirror_applied_guides(owner, clip_id, manifest):
                 pe.write_fl2va_record(cache_root, owner, updated)
     except Exception as exc:
         _LOG.warning("H3 FL2VA applied-frame mirror not updated: %s", exc)
+
+
+def _anchor_frame_set(anchors_present, frame_count):
+    """The clip-local frames an actual First/Last anchor occupies, or ``None`` if unreadable.
+
+    ``anchors_present`` may be a collection of frames, a ``{"first", "last"}`` mapping, or a
+    plain boolean (both endpoints).  ``None`` means the caller asserted something this rule
+    cannot read, and the pin conservatively preserves the authored value.
+    """
+    if anchors_present is None:
+        return frozenset()
+    if isinstance(anchors_present, bool):
+        return frozenset({0, frame_count - 1}) if anchors_present else frozenset()
+    if isinstance(anchors_present, Mapping):
+        frames = set()
+        if bool(anchors_present.get("first")):
+            frames.add(0)
+        if bool(anchors_present.get("last")):
+            frames.add(frame_count - 1)
+        return frozenset(frames)
+    if isinstance(anchors_present, (list, tuple, set, frozenset)):
+        return frozenset(
+            int(value)
+            for value in anchors_present
+            if isinstance(value, int) and not isinstance(value, bool)
+        )
+    return None
+
+
+def pin_fixed_frame(
+    *,
+    applied,
+    authored,
+    image_id,
+    row_image_id,
+    resolved_index,
+    frame_count,
+    order_index,
+    neighbour_indices,
+    anchors_present,
+):
+    """The one Fixed-pin rule: the last authoritative applied frame, or the authored value.
+
+    Switching a row to Fixed pins ``applied`` only when every Fixed constraint still holds
+    for the current timeline: an applied value exists for this exact row **and** its
+    recorded image identity equals the row's current one, the applied index resolves inside
+    ``1..frame_count-2``, it keeps ascending card order against its known neighbours, it is
+    at least :data:`prompt_enhancement.FL2VA_MIN_GUIDE_GAP_FRAMES` frames from every one of
+    them, and no actual First/Last anchor occupies that frame.  Otherwise it returns
+    ``authored`` unchanged - never a clamp, never zero, never a legal-looking substitute.
+
+    Nothing here can see a **proposed** value: it is not a parameter, so a provider value
+    can never become an authored Fixed index.  ``resolved_index`` is the applied value
+    resolved against the aligned length (the caller uses the conditioner's own rule) and a
+    pair that does not resolve consistently is refused.  ``neighbour_indices`` holds the
+    known resolved indices of the row's card-order neighbours, as ``(order_index, index)``
+    pairs (which also enforce the direction) or as bare integers (which enforce only the
+    gap).  Pure: no I/O, no environment read, no provider value.
+    """
+    if isinstance(applied, bool) or not isinstance(applied, int):
+        return authored
+    if isinstance(resolved_index, bool) or not isinstance(resolved_index, int):
+        return authored
+    if isinstance(frame_count, bool) or not isinstance(frame_count, int):
+        return authored
+    if resolved_index != pe.resolve_guide_index(applied, frame_count):
+        return authored
+    if not isinstance(image_id, str) or not isinstance(row_image_id, str):
+        return authored
+    if not image_id or image_id != row_image_id:
+        return authored
+    if not 1 <= resolved_index <= frame_count - 2:
+        return authored
+    for neighbour in neighbour_indices or ():
+        if isinstance(neighbour, bool):
+            return authored
+        if isinstance(neighbour, int):
+            if abs(resolved_index - neighbour) < pe.FL2VA_MIN_GUIDE_GAP_FRAMES:
+                return authored
+            continue
+        if not isinstance(neighbour, (tuple, list)) or len(neighbour) != 2:
+            return authored
+        neighbour_order, neighbour_index = neighbour
+        for value in (neighbour_order, neighbour_index, order_index):
+            if isinstance(value, bool) or not isinstance(value, int):
+                return authored
+        if neighbour_order < order_index:
+            if resolved_index <= neighbour_index:
+                return authored
+        elif neighbour_order > order_index:
+            if resolved_index >= neighbour_index:
+                return authored
+        else:
+            return authored
+        if abs(resolved_index - neighbour_index) < pe.FL2VA_MIN_GUIDE_GAP_FRAMES:
+            return authored
+    anchors = _anchor_frame_set(anchors_present, frame_count)
+    if anchors is None or resolved_index in anchors:
+        return authored
+    return resolved_index
+
+
+def _fl2va_manifest_descriptor(owner, clip_id):
+    """The committed FL2VA manifest descriptor of one clip (``None`` when absent)."""
+    state = fl2va_cache_state(owner) or {}
+    manifest = state.get("manifest") if isinstance(state, Mapping) else None
+    return next(
+        (
+            segment
+            for segment in (manifest or {}).get("segments", [])
+            if str(segment.get("clip_id") or "") == str(clip_id)
+        ),
+        None,
+    )
+
+
+def _fl2va_guide_toggle_context(context):
+    """Validate the one bounded toggle context; returns ``(values, error)``."""
+    if not isinstance(context, Mapping):
+        return None, "The guide toggle context is not a JSON object."
+    clip_id = str(context.get("clip_id") or "").strip()
+    guide_id = str(context.get("guide_id") or "").strip()
+    image_id = context.get("image_id")
+    authored = context.get("authored_frame")
+    frame_count = context.get("frame_count")
+    revision = context.get("revision")
+    fingerprint = context.get("fingerprint")
+    if not clip_id or len(clip_id) > 128:
+        return None, "The guide toggle context carries no valid clip id."
+    if not guide_id or len(guide_id) > _GUIDE_ID_MAX_CHARS:
+        return None, "The guide toggle context carries no valid guide id."
+    if not isinstance(image_id, str) or not image_id or len(image_id) > 512:
+        return None, "The guide toggle context carries no valid image identity."
+    if isinstance(authored, bool) or not isinstance(authored, int):
+        return None, "The guide toggle context authored frame is not an integer."
+    if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count < 3:
+        return None, "The guide toggle context frame count is not a usable integer."
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        return None, "The guide toggle context revision is not an integer."
+    if not pe.fl2va_fingerprint_is_canonical(fingerprint):
+        return None, "The guide toggle context fingerprint is not canonical."
+    return {
+        "clip_id": clip_id,
+        "guide_id": guide_id,
+        "image_id": image_id,
+        "authored": int(authored),
+        "frame_count": int(frame_count),
+        "revision": int(revision),
+        "fingerprint": str(fingerprint),
+    }, ""
+
+
+def _fl2va_guide_mode_toggle(cache_root, owner_id, context, *, project_token=None):
+    """One serialized guide-mode toggle: re-read, pin, one head advance, one bounded answer.
+
+    The whole operation runs inside the one non-evictable per-owner transaction (the same
+    transaction every other arrival uses): the record and the committed FL2VA manifest
+    descriptor are re-read, :func:`pin_fixed_frame` is recomputed for exactly that row and
+    image, the head is advanced at most once - never when the context fingerprint already
+    equals the stored one - and the answer carries ``guide_updates`` with the pinned
+    authored value **only** when the pin actually captured a frame different from the
+    authored one, so the browser adopts a value only when there is one.
+
+    A context whose ``revision`` is not the current head, or whose row, authored value or
+    image identity is no longer the stored one, writes nothing, answers ``changed: false``
+    and adopts nothing: a late reply from an earlier toggle can never overwrite a later
+    authored edit, because that edit already advanced the head the context was bound to.
+
+    The authoritative applied frames are the descriptor's ``guide_frames`` in the FL2VA
+    manifest; the record's ``applied`` member is a non-authoritative display mirror and is
+    deliberately never read here, so a lagging mirror cannot pin.
+    """
+    owner = str(owner_id or "").strip()
+    if not owner or len(owner) > 128:
+        return 400, {"ok": False, "error": "Missing or invalid Extender node id."}
+    values, error = _fl2va_guide_toggle_context(context)
+    if values is None:
+        return 400, {"ok": False, "error": error}
+    token = str(project_token or "")
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is None or str(record.mode) != "fl2va":
+                return 200, {
+                    "ok": True,
+                    "bound": False,
+                    "changed": False,
+                    "revision": 0,
+                    "record_identity": "",
+                    "guide_updates": [],
+                }
+            if token and not hmac.compare_digest(
+                str(record.project_token).encode("utf-8"), token.encode("utf-8")
+            ):
+                return 409, {"ok": False, "reason": "foreign_project"}
+
+            def answer(changed, revision, identity, updates):
+                return 200, {
+                    "ok": True,
+                    "bound": True,
+                    "changed": bool(changed),
+                    "revision": int(revision),
+                    "record_identity": str(identity),
+                    "guide_updates": list(updates),
+                }
+
+            if values["revision"] != int(record.head_revision):
+                # The context read a head that has since moved (a later authored edit or a
+                # newer toggle): write nothing and adopt nothing.
+                return answer(
+                    False, record.head_revision, record.record_identity, []
+                )
+            entry = next(
+                (
+                    item
+                    for item in record.entries
+                    if str(item.clip_id) == values["clip_id"]
+                ),
+                None,
+            )
+            position = None
+            row = None
+            if entry is not None:
+                for index, guide in enumerate(entry.guides):
+                    if str(guide.guide_id) == values["guide_id"]:
+                        position, row = index, guide
+                        break
+            if (
+                row is None
+                or str(row.frame_asset) != values["image_id"]
+                or isinstance(row.authored_frame_idx, bool)
+                or not isinstance(row.authored_frame_idx, int)
+                or int(row.authored_frame_idx) != values["authored"]
+            ):
+                return answer(
+                    False, record.head_revision, record.record_identity, []
+                )
+
+            provider = {
+                str(guide_id): resolved
+                for guide_id, resolved in (entry.guide_frames or ())
+            }
+            neighbours = []
+            for other_position, other in enumerate(entry.guides):
+                if other_position == position:
+                    continue
+                index = None
+                if str(other.timing_mode) == "fixed":
+                    index = pe.resolve_guide_index(
+                        other.authored_frame_idx, values["frame_count"]
+                    )
+                elif str(other.guide_id) in provider:
+                    index = provider[str(other.guide_id)]
+                if isinstance(index, int) and not isinstance(index, bool):
+                    neighbours.append((other_position, index))
+            descriptor = _fl2va_manifest_descriptor(owner, values["clip_id"]) or {}
+            committed = _fl2va_applied_mirror_rows(
+                {"segments": [descriptor]}, values["clip_id"]
+            ) or {}
+            applied_row = committed.get(values["guide_id"])
+            applied = applied_row.get("frame_idx") if isinstance(applied_row, Mapping) else None
+            row_image_id = applied_row.get("image_id") if isinstance(applied_row, Mapping) else None
+            resolved_index = (
+                pe.resolve_guide_index(applied, values["frame_count"])
+                if isinstance(applied, int) and not isinstance(applied, bool)
+                else None
+            )
+            anchors = frozenset(
+                frame
+                for frame, present in (
+                    (0, bool(descriptor.get("first_frame"))),
+                    (values["frame_count"] - 1, bool(descriptor.get("last_frame"))),
+                )
+                if present
+            )
+            pinned = pin_fixed_frame(
+                applied=applied,
+                authored=values["authored"],
+                image_id=values["image_id"],
+                row_image_id=row_image_id if isinstance(row_image_id, str) else "",
+                resolved_index=resolved_index,
+                frame_count=values["frame_count"],
+                order_index=position,
+                neighbour_indices=tuple(neighbours),
+                anchors_present=anchors,
+            )
+            updates = (
+                []
+                if pinned == values["authored"]
+                else [{"guide_id": values["guide_id"], "authored_frame": int(pinned)}]
+            )
+            if str(record.fingerprint) == values["fingerprint"]:
+                # An unchanged fingerprint is current in content: no write and no fence move.
+                return answer(False, record.head_revision, record.record_identity, updates)
+            if pinned != values["authored"]:
+                guides = tuple(
+                    pe.Fl2vaGuideEntry(
+                        guide_id=guide.guide_id,
+                        frame_asset=guide.frame_asset,
+                        authored_frame_idx=(
+                            int(pinned)
+                            if str(guide.guide_id) == values["guide_id"]
+                            else guide.authored_frame_idx
+                        ),
+                        timing_mode=guide.timing_mode,
+                    )
+                    for guide in entry.guides
+                )
+                replaced_entry = pe.Fl2vaEntry(
+                    clip_id=entry.clip_id,
+                    prompt=entry.prompt,
+                    guides=guides,
+                    frame_count=entry.frame_count,
+                    guide_frames=entry.guide_frames,
+                )
+                base = dataclasses.replace(
+                    record,
+                    entries=tuple(
+                        replaced_entry if str(item.clip_id) == values["clip_id"] else item
+                        for item in record.entries
+                    ),
+                )
+            else:
+                base = record
+            advanced = pe.advance_fl2va_head(
+                base,
+                mode=record.mode,
+                schema_id=record.schema_id,
+                fingerprint=values["fingerprint"],
+                coverage=record.coverage,
+                action_state=record.action_state,
+            )
+            if int(advanced.head_revision) == int(record.head_revision):
+                return answer(False, record.head_revision, record.record_identity, updates)
+            pe.write_fl2va_record(cache_root, owner, advanced)
+            return answer(
+                True, advanced.head_revision, advanced.record_identity, updates
+            )
+    except pe.Fl2vaHeadBusy:
+        return 409, {"ok": False, "reason": "busy"}
+    except pe.EnhancementError as exc:
+        return 500, {"ok": False, "error": exc.message}
 
 
 def _extend_enhanced(
@@ -9854,6 +10546,15 @@ def _fl2va_state_declaration(cache_root, body):
         return 400, {"ok": False, "error": "Missing or invalid Extender node id."}
     if not project_token or len(project_token) > pe.MAX_CARRIER_TOKEN_CHARS:
         return 400, {"ok": False, "error": "Missing or invalid project token."}
+    # A guide-mode toggle travels on this same internal route as one bounded context: the
+    # browser (step 10) builds it and the working-state sender transmits it, and the whole
+    # re-read/pin/advance operation runs inside the one per-owner transaction.  It is a
+    # distinct declaration shape, so it is resolved before the plain declaration's members.
+    guide_toggle = body.get("guide_toggle")
+    if guide_toggle is not None:
+        return _fl2va_guide_mode_toggle(
+            cache_root, owner_id, guide_toggle, project_token=project_token
+        )
     if not declaration_id or len(declaration_id) > pe.MAX_CARRIER_TOKEN_CHARS:
         return 400, {"ok": False, "error": "Missing or invalid declaration id."}
     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
