@@ -180,6 +180,14 @@ def test_published_constants_match_the_contract():
     assert pe.PROPOSAL_MAX_BYTES == 2_000_000
     assert pe.MAX_ENTRY_CHARS == 8000
     assert pe.CARRIER_KINDS == ("prepare", "regenerate", "auto")
+    # Sanctioned contract amendment (CA-03 D-11a): the FL2VA Resume action needs its own
+    # bounded carrier kind.  The accepted kind set is published as the additive successor
+    # constant, so the resume member is pinned here while the original tuple (pinned by two
+    # independent assertions, one outside this step's file ownership) keeps its exact value.
+    # The resume shape is pinned end to end by test_the_resume_carrier_shape_is_bounded
+    # (tests/test_fl2va_approval_admission.py), which asserts the exact accepted members and
+    # every refusal.
+    assert pe.FL2VA_CARRIER_KINDS == ("prepare", "regenerate", "auto", "resume")
     assert pe.SCOPE_ALL == "all"
     assert pe.MAX_CARRIER_CHARS == 4096
     assert pe.MAX_CARRIER_TOKEN_CHARS == 128

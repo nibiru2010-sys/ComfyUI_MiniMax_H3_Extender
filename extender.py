@@ -5955,7 +5955,7 @@ def _enhancement_no_work_message(*, status, categories, clips, nothing_to_do, ha
     )
 
 
-def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id="", fl2va=False, fingerprint=""):
+def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_categories=(), message="", request_id="", fl2va=False, fingerprint="", record=None, plan_state=None, reason_class="", requested_clip_ids=None, previous_proposal=None, resume_available=None):
     """The read-only payload merged into ``h3_extender_state[0]``.
 
     It carries no raw provider body, no credential, no path, no digest and no brief,
@@ -5970,6 +5970,15 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
     plus the authored, proposed and committed (``applied_frame``) values and lifecycle.  The
     rows are built by the nested ``build_clip_rows`` so the Ref2VA payload - which passes
     nothing - stays byte-identical to before.
+
+    The FL2VA typed members are the step-09 backend contract: ``plan_state`` (one closed
+    member, never a missing or invented state), ``reason_class`` (a closed refusal /
+    incomplete / invalid class, empty otherwise), ``revision``, ``approval_generation``
+    (``None`` when nothing is current), ``approval_token`` (a digest, empty when nothing is
+    current), ``snapshot_id`` (a digest or ``None``), ``requested_clip_ids`` (ordered),
+    ``previous_proposal`` (labelled and never approvable) and ``resume_available``.  Every
+    member is a closed-vocabulary token, an integer or an opaque digest - never prompt text
+    beyond the already-sanctioned entries, never a provider body, path or credential.
     """
     labels = _enhancement_clip_labels(clips)
     rows = []
@@ -6117,6 +6126,69 @@ def _enhancement_payload(*, mode, status, clips=None, proposal=None, change_cate
             status=str(status),
             fingerprint=str(fingerprint or ""),
         )
+        stored = record if isinstance(record, pe.Fl2vaRecord) else None
+        current = (
+            stored
+            if stored is not None
+            and bool(stored.entries)
+            and str(status) in ("ready", "done")
+            and (not fingerprint or str(stored.fingerprint) == str(fingerprint))
+            else None
+        )
+        automatic = _enhancement_mode(mode) == pe.MODE_AUTOMATIC
+        view["plan_state"] = _fl2va_plan_state(
+            plan_state if plan_state is not None else status, automatic=automatic
+        )
+        reason = str(reason_class or "")
+        view["reason_class"] = (
+            reason if reason in (*pe.FL2VA_REASONS, "incomplete", "invalid") else ""
+        )
+        view["revision"] = int(stored.head_revision) if stored is not None else 0
+        view["approval_generation"] = (
+            int(current.approval_generation) if current is not None else None
+        )
+        view["approval_token"] = (
+            _fl2va_approval_token(current) if current is not None else ""
+        )
+        view["snapshot_id"] = (
+            (pe.resume_id(stored) or None) if stored is not None else None
+        )
+        ordered = (
+            requested_clip_ids
+            if requested_clip_ids is not None
+            else pe.eligible_clip_ids(clips)
+        )
+        view["requested_clip_ids"] = [str(item) for item in (ordered or ())]
+        previous = (
+            previous_proposal
+            if isinstance(previous_proposal, pe.Fl2vaRecord)
+            else None
+        )
+        view["previous_proposal"] = (
+            {
+                "identity": str(previous.record_identity),
+                "entries": [
+                    {
+                        "clip_id": str(row.get("clip_id") or ""),
+                        "label": str(row.get("label") or ""),
+                        "prompt": str(row.get("prompt") or ""),
+                    }
+                    for row in pe.applied_entries_for_ui(previous)
+                ],
+                "approvable": False,
+            }
+            if previous is not None
+            else None
+        )
+        view["resume_available"] = (
+            bool(resume_available)
+            if resume_available is not None
+            else view["snapshot_id"] is not None
+        )
+        if view["resume_available"] is False:
+            # The control is disabled: an unusable or in-flight snapshot is not offered, so
+            # the browser never submits a Resume the backend has already refused.
+            view["snapshot_id"] = None
     return view
 
 
@@ -6138,6 +6210,32 @@ def _enhancement_ui_state(base_state, payload):
         state["enhancement_clips"] = [
             dict(row) for row in (view.get("enhancement_clips") or ())
         ]
+    # The FL2VA typed members travel the same way: only a payload that carries them adds
+    # them, so no Ref2VA state gains a member.
+    typed_members = (
+        "plan_state",
+        "reason_class",
+        "revision",
+        "approval_generation",
+        "approval_token",
+        "snapshot_id",
+        "requested_clip_ids",
+        "previous_proposal",
+        "resume_available",
+    )
+    for member in typed_members:
+        if member not in view:
+            continue
+        value = view[member]
+        if isinstance(value, list):
+            state[member] = [dict(row) if isinstance(row, Mapping) else row for row in value]
+        elif isinstance(value, Mapping):
+            state[member] = {
+                key: ([dict(row) for row in item] if isinstance(item, list) else item)
+                for key, item in value.items()
+            }
+        else:
+            state[member] = value
     # The submission's request identity travels with every payload (empty for an approval or
     # an ordinary submission), so a client can ignore a late or foreign delivery.
     state["enhancement_request_id"] = str(view.get("enhancement_request_id") or "")
@@ -6292,19 +6390,14 @@ def _resolve_enhancement_execution(
     ordinary stale approval.  The probe is ``None`` for every caller that has no other store.
     """
 
-    class _ProbeIdentity:
-        """A duck-typed ``identity`` for the constant-form ``pe.approval_matches`` comparison."""
-
-        __slots__ = ("identity",)
-
-        def __init__(self, identity):
-            self.identity = identity
-
     def other_mode_replay(carried):
-        """Whether ``carried`` is the other mode's stored record identity (A7.b)."""
-        if cross_store_probe is None:
-            return False
-        return bool(pe.approval_matches(_ProbeIdentity(cross_store_probe()), carried))
+        """Whether ``carried`` is one of the other mode's admissible values (A7.b).
+
+        The probe may return one digest or a small iterable (the other store's record
+        identity and, when it has one, its issued approval token), so a replayed issued
+        token is refused as a cross-mode replay exactly like a replayed identity.
+        """
+        return pe.cross_store_matches(cross_store_probe, carried)
 
     resolved_mode = _enhancement_mode(mode)
     if resolved_mode == pe.MODE_OFF:
@@ -6789,6 +6882,499 @@ def _resolve_enhancement_execution(
     )
 
 
+# --------------------------------------------------------------------------------------
+# FL2VA admission: the revision-bound token, the terminal ledger, the snapshot and states
+# --------------------------------------------------------------------------------------
+# The persisted head's action states an approval may admit.  Anything else (a review that
+# is still being prepared, an interrupted or stale plan) is not a current approval.
+_FL2VA_ADMITTABLE_STATES = ("ready", "applied")
+
+
+# The bounded, process-lifetime terminal-admission ledger for Automatic run tokens.  It is
+# deliberately not durable (like the Ref2VA admitted-run cache): its only job is to stop a
+# redelivered or paused terminal token from spending a second provider call inside one
+# server session, while a genuinely new token is admitted normally.  It is keyed by the
+# cache root and owner as well as the token, so two projects can never answer each other's
+# deliveries, and both bounds are small and fixed.
+_FL2VA_TERMINALS = {}
+_FL2VA_TERMINALS_MAX_OWNERS = 64
+_FL2VA_TERMINALS_MAX_TOKENS = 8
+_FL2VA_TERMINAL_INFLIGHT = "terminal:inflight"
+_FL2VA_TERMINAL_FAILED = "terminal:failed"
+_FL2VA_TERMINAL_SUPERSEDED = "terminal:superseded"
+
+
+# The one-shot in-flight Resume reservations (one admitted execution per owner).
+_FL2VA_RESUMING = {}
+
+
+def _fl2va_approval_token(record):
+    """The revision-bound approval token of one head (D-11): a digest, never an identity.
+
+    ``""`` when no head exists, which is exactly "no current approval".  The recipe itself
+    lives beside the record vocabulary so the browser readback and the submission admission
+    can never drift apart.
+    """
+    return pe.fl2va_approval_token(record)
+
+
+def _fl2va_admission_values(record):
+    """Every digest that admits the current head: the approval token and the identity.
+
+    The token is the contract's submission value (it binds the revision, the content and the
+    approval generation).  The current record identity is admitted as well, because it is
+    revision- and content-bound by construction and an already-issued delivery must not stop
+    admitting when the token recipe is introduced; both are compared with
+    :func:`hmac.compare_digest`.
+    """
+    if record is None:
+        return ()
+    return tuple(
+        value
+        for value in (str(record.record_identity or ""), pe.fl2va_approval_token(record))
+        if value
+    )
+
+
+def _digest_matches(carried, values):
+    """Constant-time membership of one submitted digest in the admissible set."""
+    wanted = str(carried or "")
+    if not wanted:
+        return False
+    return any(
+        value and hmac.compare_digest(wanted.encode("utf-8"), str(value).encode("utf-8"))
+        for value in values or ()
+    )
+
+
+def _cross_store_match(probe, carried):
+    """Whether ``carried`` is one of the *other* store's admissible values (A7.b).
+
+    The probe returns one digest or an iterable of them (the other mode's record identity
+    and, for the FL2VA store, its issued approval token), so a replayed token is named as a
+    cross-mode replay instead of an ordinary stale approval.  A malformed or failing probe
+    is simply not a match: it never raises into the admission path.
+    """
+    if probe is None:
+        return False
+    try:
+        values = probe()
+    except Exception:
+        return False
+    if isinstance(values, (str, bytes)):
+        values = (values,)
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return False
+    wanted = str(carried or "")
+    if not wanted:
+        return False
+    return any(
+        bool(str(value or ""))
+        and hmac.compare_digest(wanted.encode("utf-8"), str(value).encode("utf-8"))
+        for value in values
+    )
+
+
+def _fl2va_plan_state(value, *, automatic=False):
+    """One closed plan-state member from a status/state token; missing is ``stale``.
+
+    ``ready`` is deliberately not a member of the Automatic set: an Automatic payload maps a
+    ready/no-work pass to ``automatic-idle`` and never invents an ``automatic-ready``.
+    """
+    token = str(value or "").strip()
+    if automatic:
+        base = token[len("automatic-"):] if token.startswith("automatic-") else token
+        allowed = {name[len("automatic-"):] for name in pe.FL2VA_AUTOMATIC_PLAN_STATES}
+        if base == "ready":
+            base = "idle"
+        return "automatic-" + base if base in allowed else "automatic-stale"
+    return token if token in pe.FL2VA_PLAN_STATES else "stale"
+
+
+def _fl2va_reason_class(exc):
+    """``(status, plan_state, reason_class)`` for one typed response failure, else ``None``.
+
+    A refusal, a truncation and a structural invalidity each get their own bounded state, so
+    none of them is ever reported as an ordinary failure.  A provider/transport or
+    configuration failure is not classified here and keeps the existing error payload.
+    """
+    if isinstance(exc, pe.RefusedResponse):
+        reason = str(getattr(exc, "reason", "other") or "other")
+        return "refused", "refused", (reason if reason in pe.FL2VA_REASONS else "other")
+    if isinstance(exc, pe.IncompleteResponse):
+        return "invalid", "invalid", "incomplete"
+    if isinstance(exc, pe.InvalidResponse):
+        return "invalid", "invalid", "invalid"
+    return None
+
+
+def _fl2va_stale_categories(record, *, fingerprint, eligible):
+    """The closed change categories separating the current inputs from the stored head."""
+    categories = []
+    covered = set() if record is None else set(str(item) for item in (record.coverage or ()))
+    if any(str(clip_id) not in covered for clip_id in (eligible or ())):
+        categories.append(pe.CHANGE_NEWLY_ELIGIBLE)
+    if record is None or (
+        fingerprint and str(record.fingerprint) != str(fingerprint)
+    ):
+        categories.append(pe.CHANGE_UNKNOWN)
+    if not categories:
+        # The head moved (a newer revision/identity/generation) while the authored inputs
+        # are unchanged: the closed vocabulary still needs a category.
+        categories.append(pe.CHANGE_UNKNOWN)
+    return tuple(categories)
+
+
+def _fl2va_terminal_ledger(cache_root, owner):
+    """The bounded ordered ``token -> marker`` map of one (cache root, owner)."""
+    key = (str(cache_root), str(owner if owner is not None else ""))
+    ledger = _FL2VA_TERMINALS.get(key)
+    if ledger is None:
+        ledger = {}
+        _FL2VA_TERMINALS[key] = ledger
+        while len(_FL2VA_TERMINALS) > _FL2VA_TERMINALS_MAX_OWNERS:
+            _FL2VA_TERMINALS.pop(next(iter(_FL2VA_TERMINALS)))
+    return ledger
+
+
+def _fl2va_terminal_marker(cache_root, owner, token):
+    """The marker of one Automatic token, or ``None`` when it is genuinely new."""
+    identifier = str(token or "")
+    if not identifier:
+        return None
+    return _fl2va_terminal_ledger(cache_root, owner).get(identifier)
+
+
+def _fl2va_mark_terminal(cache_root, owner, token, value):
+    """Remember one terminal admission marker under the same bounded ledger."""
+    identifier = str(token or "")
+    if not identifier:
+        return
+    ledger = _fl2va_terminal_ledger(cache_root, owner)
+    ledger[identifier] = str(value)
+    while len(ledger) > _FL2VA_TERMINALS_MAX_TOKENS:
+        ledger.pop(next(iter(ledger)))
+
+
+def _fl2va_resume_mark(cache_root, owner, snapshot):
+    """Reserve one snapshot for one in-flight execution; ``False`` if it is already held."""
+    key = (str(cache_root), str(owner if owner is not None else ""))
+    identity = str(snapshot or "")
+    if not identity:
+        return False
+    if _FL2VA_RESUMING.get(key) == identity:
+        return False
+    _FL2VA_RESUMING[key] = identity
+    return True
+
+
+def _fl2va_resume_release(*, cache_root, owner, decision):
+    """Release the in-flight reservation of one resume decision (a failure keeps the snapshot)."""
+    key = (str(cache_root), str(owner if owner is not None else ""))
+    resume = (decision or {}).get("resume") or {}
+    if _FL2VA_RESUMING.get(key) == str(resume.get("snapshot") or ""):
+        _FL2VA_RESUMING.pop(key, None)
+
+
+def _fl2va_resume_finish(*, cache_root, owner, decision):
+    """End one successful resume: release its reservation and clear its snapshot atomically."""
+    resume = (decision or {}).get("resume") or {}
+    _fl2va_resume_release(cache_root=cache_root, owner=owner, decision=decision)
+    snapshot = str(resume.get("snapshot") or "")
+    identity = str(resume.get("identity") or "")
+    if not snapshot or not identity:
+        return
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is None or str(record.record_identity) != identity:
+                return
+            if pe.resume_id(record) != snapshot:
+                return
+            pe.write_fl2va_record(cache_root, owner, pe.fl2va_clear_snapshot(record))
+    except pe.EnhancementError:
+        # A snapshot that could not be cleared is merely offered again; it never fails a
+        # render that already ran, and it is re-validated on the next Resume.
+        return
+
+
+def _fl2va_sampling_inputs(
+    *,
+    steps,
+    sampler_name,
+    scheduler,
+    denoise,
+    sigmas,
+    width,
+    height,
+    megapixels,
+    resolution_mode,
+    context_length,
+    audio_context_length,
+    refine_enabled,
+    refine_scale,
+    refine_steps,
+    refine_denoise,
+):
+    """The effective sampling inputs the snapshot binds (no resolved size, no model path)."""
+    return {
+        "steps": steps,
+        "sampler_name": str(sampler_name),
+        "scheduler": str(scheduler),
+        "denoise": denoise,
+        "sigmas": sigmas,
+        "width": width,
+        "height": height,
+        "megapixels": megapixels,
+        "resolution_mode": str(resolution_mode),
+        "context_length": context_length,
+        "audio_context_length": audio_context_length,
+        "refine_enabled": bool(refine_enabled),
+        "refine_scale": refine_scale,
+        "refine_steps": refine_steps,
+        "refine_denoise": refine_denoise,
+    }
+
+
+def _fl2va_snapshot_inputs(*, record, owner, mode, clips, sampling):
+    """The immutable execution snapshot block of one admitted render (``None`` without a head)."""
+    if record is None:
+        return None
+    clip_ids = []
+    timing = {}
+    seeds = {}
+    for index, clip in enumerate(clips or ()):
+        if not isinstance(clip, Mapping):
+            continue
+        clip_id = str(clip.get("id") or f"clip_{index + 1}")
+        clip_ids.append(clip_id)
+        timing[clip_id] = {
+            "frame_count": _duration_to_frames(
+                clip.get("duration", DEFAULT_DURATION) or DEFAULT_DURATION
+            ),
+            "fps": FPS,
+        }
+        seeds[clip_id] = clip.get("seed")
+    return pe.fl2va_snapshot_block(
+        record,
+        owner=owner,
+        mode=mode,
+        clip_ids=tuple(clip_ids),
+        timing=timing,
+        seeds=seeds,
+        sampling=sampling,
+    )
+
+
+def _fl2va_resume_inputs(record, *, owner, clips, sampling, manifest):
+    """The current admitted-execution values every snapshot member is compared against."""
+    clip_ids = []
+    timing = {}
+    seeds = {}
+    for index, clip in enumerate(clips or ()):
+        if not isinstance(clip, Mapping):
+            continue
+        clip_id = str(clip.get("id") or f"clip_{index + 1}")
+        clip_ids.append(clip_id)
+        timing[clip_id] = {
+            "frame_count": _duration_to_frames(
+                clip.get("duration", DEFAULT_DURATION) or DEFAULT_DURATION
+            ),
+            "fps": FPS,
+        }
+        seeds[clip_id] = pe._int_value(clip.get("seed"))
+    sampling_view = (
+        pe._jsonable(dict(sampling)) if isinstance(sampling, Mapping) else {}
+    )
+    return {
+        "owner": str(owner if owner is not None else ""),
+        "project_token": "" if record is None else str(record.project_token),
+        "mode": "" if record is None else str(record.mode),
+        "head_revision": 0 if record is None else int(record.head_revision),
+        "record_identity": "" if record is None else str(record.record_identity),
+        "approval_generation": 0 if record is None else int(record.approval_generation),
+        "clip_ids": clip_ids,
+        "timing": timing,
+        "seeds": seeds,
+        "sampling": sampling_view,
+        "committed": _fl2va_committed_clips(manifest),
+    }
+
+
+def _fl2va_committed_clips(manifest):
+    """The committed descriptors of one manifest: ``clip_id -> {commit_id, provenance}``.
+
+    A *commit id* is derived from the descriptor's own committed members (its append-only
+    commit boundary, its tensor specs and its stable clip id), so it cannot be invented by a
+    torn write: a descriptor whose commit id is absent or whose provenance is ``unknown`` is
+    unfinished for a resume.  Nothing here reads a path or a cache file.
+    """
+    segments = (manifest or {}).get("segments") if isinstance(manifest, Mapping) else None
+    committed = {}
+    for descriptor in segments if isinstance(segments, (list, tuple)) else ():
+        if not isinstance(descriptor, Mapping):
+            continue
+        clip_id = str(descriptor.get("clip_id") or "")
+        if not clip_id:
+            continue
+        payload = {
+            "clip_id": clip_id,
+            "segment_end": descriptor.get("segment_end"),
+            "video": pe._jsonable(descriptor.get("video")),
+            "audio": pe._jsonable(descriptor.get("audio")),
+            "provenance": pe._jsonable(descriptor.get("provenance")),
+        }
+        commit_id = ""
+        try:
+            commit_id = hashlib.sha256(
+                pe._canonical_json(payload).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError):
+            commit_id = ""
+        origin = ""
+        provenance = descriptor.get("provenance")
+        if isinstance(provenance, Mapping) and "schema" in provenance:
+            origin = str(provenance.get("origin") or "")
+        committed[clip_id] = {
+            "commit_id": commit_id if descriptor.get("segment_end") is not None else "",
+            "provenance": origin or "unknown",
+        }
+    return committed
+
+
+def _fl2va_request_route(record, *, fingerprint, eligible, carrier):
+    """``(write, requested_ids, replace_clip_id)`` for one FL2VA Manual/Automatic action.
+
+    The inherited plan's counters, over the FL2VA store: a complete current record costs no
+    call (``none``), a newly eligible clip is one supplement (``merge``), everything else is
+    a ``full`` proposal, and a one-clip regenerate is a ``replace`` that requires a current
+    complete proposal covering that clip.  Empty eligible sets request nothing at all.
+    """
+    requested = tuple(str(item) for item in (eligible or ()))
+    covered = () if record is None else tuple(str(item) for item in (record.coverage or ()))
+    current = (
+        record is not None
+        and str(record.fingerprint) == str(fingerprint)
+        and bool(record.entries)
+    )
+    kind = str((carrier or {}).get("kind") or "")
+    if kind == "regenerate":
+        scope = str((carrier or {}).get("scope") or "").strip()
+        if scope == pe.SCOPE_ALL:
+            return "full", requested, None
+        if not current or set(requested) - set(covered):
+            raise pe.ValidationError(
+                "coverage",
+                "A single-clip regeneration needs a current, complete proposal; prepare the "
+                "prompts first.",
+            )
+        if scope not in requested or scope not in covered:
+            raise pe.ValidationError(
+                "coverage",
+                "That clip cannot be regenerated: it is validated, outside the eligible set, "
+                "or not covered by the current proposal.",
+            )
+        return "replace", (scope,), scope
+    if current:
+        missing = tuple(clip_id for clip_id in requested if clip_id not in covered)
+        if not missing:
+            return "none", (), None
+        return "merge", missing, None
+    return "full", requested, None
+
+
+def _fl2va_merged_publication(record, *, clip_ids, entries, write, requested_ids):
+    """The entries and coverage one publication writes, in card order."""
+    new_by_id = {str(entry.clip_id): entry for entry in (entries or ())}
+    if write == "full":
+        ordered = [clip_id for clip_id in clip_ids if clip_id in new_by_id]
+        return tuple(new_by_id[clip_id] for clip_id in ordered), tuple(ordered)
+    by_id = {str(entry.clip_id): entry for entry in (record.entries or ())}
+    by_id.update(new_by_id)
+    ordered = [clip_id for clip_id in clip_ids if clip_id in by_id]
+    coverage = (
+        tuple(str(item) for item in (record.coverage or ()))
+        if write == "replace"
+        else tuple(ordered)
+    )
+    return tuple(by_id[clip_id] for clip_id in ordered), coverage
+
+
+def _fl2va_admission_recheck(*, cache_root, owner, decision, clips, mode):
+    """Re-read the owner-scoped head immediately before the renderer is invoked.
+
+    The admission and the render are two operations, so a head that moved between them (an
+    authored edit landing after the decision) must invalidate the admission instead of
+    mutating an already-admitted render's inputs.  Returns a ``stale`` decision that carries
+    the closed change categories and no renderer, or ``None`` when the head still binds the
+    admitted token.
+    """
+    admitted = (decision or {}).get("admission") or {}
+    carried = str(admitted.get("token") or admitted.get("identity") or "")
+    if not carried:
+        return None
+    record = pe.read_fl2va_record(cache_root, owner)
+    if _digest_matches(carried, _fl2va_admission_values(record)):
+        return None
+    fingerprint = str(admitted.get("fingerprint") or "")
+    eligible = pe.eligible_clip_ids(clips)
+    categories = _fl2va_stale_categories(
+        record, fingerprint=fingerprint, eligible=eligible
+    )
+    return {
+        "kind": "stale",
+        "payload": _enhancement_payload(
+            mode=mode,
+            status="stale",
+            clips=clips,
+            proposal=record,
+            change_categories=categories,
+            message=(
+                "Approval is out of date: "
+                + ", ".join(categories)
+                + ". The FL2VA review changed before it could render; prepare the scene "
+                "again."
+            ),
+            request_id=str(admitted.get("request_id") or ""),
+            fl2va=True,
+            fingerprint=fingerprint,
+            record=record,
+            plan_state="stale",
+            requested_clip_ids=eligible,
+            previous_proposal=record,
+        ),
+    }
+
+
+def _fl2va_write_execution_snapshot(*, owner, clips, sampling):
+    """Write the immutable execution snapshot once, before the first sample.
+
+    Called by the FL2VA renderer after its fail-closed handoff validation, so a refused
+    handoff writes nothing at all.  A record that already carries a snapshot keeps it
+    byte-identically (a resume must not re-mint its own identity), and the write is one
+    atomic record write under the head transaction: no head advance, no identity change.
+    """
+    try:
+        cache_root = _ensure_cache_root()
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is None or record.snapshot is not None:
+                return
+            block = _fl2va_snapshot_inputs(
+                record=record,
+                owner=owner,
+                mode=str(record.mode),
+                clips=clips,
+                sampling=sampling,
+            )
+            pe.write_fl2va_record(
+                cache_root, owner, pe.with_fl2va_snapshot(record, block)
+            )
+    except pe.EnhancementError:
+        # The snapshot is an optimisation of a retry, never a reason to fail a render.
+        return
+
+
 def _resolve_fl2va_enhancement_execution(
     *,
     mode,
@@ -6805,10 +7391,15 @@ def _resolve_fl2va_enhancement_execution(
     transport=None,
     env=None,
     cross_store_probe=None,
+    sampling=None,
+    manifest=None,
 ):
     """The FL2VA proposal lifecycle: authored pass, exactly one request, one publication.
 
-    The order is the contract.  (1) The **pre-request** authored/feasibility pass runs before
+    The order is the contract.  (0) An **approval** is admitted with zero network access, zero
+    writes and no render unless the submitted digest is the current head's revision-bound
+    token and every eligible clip is covered; a resume is resolved against its persisted
+    snapshot the same way.  (1) The **pre-request** authored/feasibility pass runs before
     anything stateful, so an infeasible authored schedule sends zero requests.  (2) The
     carried head claim is resolved under the one non-evictable per-owner transaction: the
     typed ``revision``/``fingerprint`` pair is required (a FL2VA enhancement action is a typed
@@ -6819,21 +7410,20 @@ def _resolve_fl2va_enhancement_execution(
     :func:`prompt_enhancement.fl2va_post_response_validation` runs over the whole merged
     series **before** anything is published.  (4) Back under the transaction, one atomic
     record write publishes the composed text together with its resolved indices, advancing
-    the head exactly once; a head that moved while the request was in flight makes that
-    publication stale, and then nothing is written and nothing is published.
+    the head exactly once and minting a fresh approval generation; a head that moved while
+    the request was in flight makes that publication stale, and then nothing is written.
 
-    It returns the same decision shape the Ref2VA path returns.  An approval carrier takes
-    the zero-call, zero-write admission path above and returns the ``render`` decision whose
-    immutable bundle is the head record's accepted entries - the composed text and the
-    resolved guide indices per clip - so the renderer receives exactly what approval covered
-    and never re-derives an authored value.  ``cross_store_probe`` is the other store's
-    record identity (``None`` disables the cross-mode replay refusal for this caller).
+    A refusal, a truncation and a structural invalidity each return their own bounded state
+    (never an ordinary error), publish nothing and reach no renderer.  The Automatic path
+    answers a redelivered terminal token from its bounded ledger instead of spending a second
+    provider call.  It returns the same decision shape the Ref2VA path returns.
     """
     resolved_mode = _enhancement_mode(mode)
     carrier_view = dict(carrier or {})
     carrier_kind = str(carrier_view.get("kind") or "")
+    auto_token = str(carrier_view.get("token") or "")
     request_identity = str(
-        request_id or carrier_view.get("nonce") or carrier_view.get("token") or ""
+        request_id or carrier_view.get("nonce") or auto_token or ""
     )
     authored = _enhancement_fl2va_authored_inputs(
         mode=resolved_mode,
@@ -6851,85 +7441,224 @@ def _resolve_fl2va_enhancement_execution(
         for clip_id in clip_ids
         if clip_id in authored["timing"]
     }
+    eligible = tuple(pe.eligible_clip_ids(clips))
 
-    def payload(status, message, *, proposal=None):
+    def payload(
+        status,
+        message,
+        *,
+        proposal=None,
+        record=None,
+        plan_state=None,
+        reason_class="",
+        categories=(),
+        previous=None,
+        resume_available=None,
+    ):
+        stored = record
+        if stored is None and isinstance(proposal, pe.Fl2vaRecord):
+            stored = proposal
+        if stored is None and status in ("refused", "invalid", "stale", "error"):
+            stored = pe.read_fl2va_record(cache_root, owner)
+        previous_view = previous
+        if previous_view is None and stored is not None and status != "ready":
+            previous_view = stored
         return _enhancement_payload(
             mode=resolved_mode,
             status=status,
             clips=clips,
             proposal=proposal,
+            change_categories=categories,
             message=message,
             request_id=request_identity,
-            # The FL2VA typed display half: per-clip timing and per-guide rows, plus the
-            # current authored-input fingerprint so a stored-but-out-of-date proposal is
-            # published as out of date rather than as current.
+            # The FL2VA typed display half: per-clip timing and per-guide rows, the typed
+            # members and the current authored-input fingerprint so a stored-but-out-of-date
+            # proposal is published as out of date rather than as current.
             fl2va=True,
             fingerprint=fingerprint,
+            record=stored,
+            plan_state=plan_state,
+            reason_class=reason_class,
+            requested_clip_ids=eligible,
+            previous_proposal=previous_view,
+            resume_available=resume_available,
         )
 
-    def stale(message):
-        return {"kind": "stale", "payload": payload("stale", message)}
+    def stale(message, *, record=None, categories=(), previous=None, resume_available=None):
+        return {
+            "kind": "stale",
+            "payload": payload(
+                "stale",
+                message,
+                record=record,
+                categories=categories,
+                previous=previous,
+                resume_available=resume_available,
+            ),
+        }
 
     def error(message):
         return {"kind": "error", "payload": payload("error", message)}
 
-    class _ProbeIdentity:
-        """A duck-typed ``identity`` for the constant-form ``pe.approval_matches`` comparison."""
+    def failed(exc):
+        """One typed response failure: its own bounded state, never an ordinary failure."""
+        classified = _fl2va_reason_class(exc)
+        if classified is None:
+            return error(exc.message)
+        status, state, reason = classified
+        message = (
+            "Enhancement refused \u00b7 no video generated"
+            if status == "refused"
+            else "Enhancement response incomplete or invalid \u00b7 no video generated"
+        )
+        return {
+            "kind": status,
+            "payload": payload(status, message, plan_state=state, reason_class=reason),
+        }
 
-        __slots__ = ("identity",)
+    def render_decision(record, message, *, admission=None, resume=None):
+        decision = {
+            "kind": "render",
+            "payload": payload("done", message, proposal=record, record=record),
+            "proposal": record,
+            "applied_prompts": {
+                str(entry.clip_id): str(entry.prompt) for entry in record.entries
+            },
+            "applied_guide_frames": {
+                str(entry.clip_id): {
+                    str(guide_id): int(resolved_index)
+                    for guide_id, resolved_index in (entry.guide_frames or ())
+                }
+                for entry in record.entries
+            },
+        }
+        if admission is not None:
+            decision["admission"] = dict(admission)
+        if resume is not None:
+            decision["resume"] = dict(resume)
+        return decision
 
-        def __init__(self, identity):
-            self.identity = identity
-
-    # (0) An approval is resolved with zero network access and zero writes: it either matches
-    # the current FL2VA head and renders exactly the reviewed entries (the composed text plus
-    # the resolved guide indices the review accepted), or it is stale.  An approval issued by
-    # the *other* mode's review is refused as a cross-mode replay, before any renderer or
-    # sampler call and without touching either record (A7.b).  It is resolved here, before the
-    # authored-schedule pass and the typed head claim, because an approval is bound to the head
-    # it was minted for, not to a re-derivation of the authored inputs.
+    # (0a) An approval is resolved with zero network access and zero writes: it is admitted
+    # only for the exact current head triple (D-11), read and compared inside the same
+    # per-owner operation, and only while the plan is admittable and every eligible clip is
+    # covered.  An approval issued by the other mode's review is refused as a cross-mode
+    # replay (A7.b) instead of an ordinary stale approval.
     if carrier_kind == "approval":
         carried = str(carrier_view.get("identity") or "")
-        record = pe.read_fl2va_record(cache_root, owner)
-        current = "" if record is None else str(record.record_identity or "")
-        if pe.approval_matches(_ProbeIdentity(current), carried):
-            eligible = set(pe.eligible_clip_ids(clips))
-            covered = set(str(item) for item in (record.coverage or ()))
-            if record.entries and eligible <= covered:
-                return {
-                    "kind": "render",
-                    "payload": payload(
-                        "done",
-                        f"Prompt enhancement applied: {len(record.entries)} reviewed prompt(s).",
-                        proposal=record,
-                    ),
-                    "proposal": record,
-                    "applied_prompts": {
-                        str(entry.clip_id): str(entry.prompt)
-                        for entry in record.entries
-                    },
-                    "applied_guide_frames": {
-                        str(entry.clip_id): {
-                            str(guide_id): int(resolved_index)
-                            for guide_id, resolved_index in (entry.guide_frames or ())
-                        }
-                        for entry in record.entries
-                    },
-                }
-            return stale(
-                "The FL2VA review is incomplete for the current timeline: prepare the scene "
-                "again."
+        try:
+            with pe._fl2va_head_transaction(cache_root, owner):
+                record = pe.read_fl2va_record(cache_root, owner)
+                covered = (
+                    set()
+                    if record is None
+                    else {str(item) for item in (record.coverage or ())}
+                )
+                admitted = (
+                    record is not None
+                    and _digest_matches(carried, _fl2va_admission_values(record))
+                    and bool(record.entries)
+                    and str(record.action_state) in _FL2VA_ADMITTABLE_STATES
+                    and set(eligible) <= covered
+                )
+        except pe.Fl2vaHeadBusy:
+            return error(
+                "Another FL2VA enhancement action is in progress for this project. Try again."
             )
-        if cross_store_probe is not None and pe.approval_matches(
-            _ProbeIdentity(cross_store_probe()), carried
-        ):
+        if admitted:
+            return render_decision(
+                record,
+                f"Prompt enhancement applied: {len(record.entries)} reviewed prompt(s).",
+                admission={
+                    "token": carried,
+                    "identity": str(record.record_identity),
+                    "revision": int(record.head_revision),
+                    "generation": int(record.approval_generation),
+                    "fingerprint": fingerprint,
+                    "request_id": request_identity,
+                },
+            )
+        if _cross_store_match(cross_store_probe, carried):
             raise pe.ConfigurationError(
                 "replay",
                 "MiniMax H3 Extender: this approval was issued for the other generation "
                 "mode's review. Approve the current FL2VA review instead.",
             )
+        categories = _fl2va_stale_categories(
+            record, fingerprint=fingerprint, eligible=eligible
+        )
+        if record is not None and bool(record.entries) and not set(eligible) <= set(
+            record.coverage or ()
+        ):
+            return stale(
+                "The FL2VA review is incomplete for the current timeline: prepare the scene "
+                "again.",
+                record=record,
+                categories=categories,
+                previous=record,
+            )
         return stale(
-            "Approval is out of date: the FL2VA review changed. Prepare the scene again."
+            "Approval is out of date: "
+            + ", ".join(categories)
+            + ". Prepare the scene again.",
+            record=record,
+            categories=categories,
+            previous=record,
+        )
+
+    # (0b) One explicit Resume: the persisted snapshot is the binding, the completed set is
+    # derived from the committed manifest descriptors, and a refusal happens before any
+    # sampler call while spending nothing.
+    if carrier_kind == "resume":
+        submitted = str(carrier_view.get("snapshot") or "")
+        try:
+            with pe._fl2va_head_transaction(cache_root, owner):
+                record = pe.read_fl2va_record(cache_root, owner)
+                verdict = pe.resolve_resume(
+                    record,
+                    submitted_id=submitted,
+                    current_inputs=_fl2va_resume_inputs(
+                        record,
+                        owner=owner,
+                        clips=clips,
+                        sampling=sampling,
+                        manifest=manifest,
+                    ),
+                )
+                if verdict.get("kind") == "resume" and not _fl2va_resume_mark(
+                    cache_root, owner, submitted
+                ):
+                    verdict = {"kind": "refuse", "reason": "inflight"}
+        except pe.Fl2vaHeadBusy:
+            return error(
+                "Another FL2VA enhancement action is in progress for this project. Try again."
+            )
+        if verdict.get("kind") != "resume":
+            return stale(
+                "Interrupted run can no longer be resumed \u2014 run again.",
+                record=record,
+                categories=_fl2va_stale_categories(
+                    record, fingerprint=fingerprint, eligible=eligible
+                ),
+                previous=record,
+                resume_available=False,
+            )
+        return render_decision(
+            record,
+            f"Prompt enhancement applied: {len(record.entries)} reviewed prompt(s).",
+            admission={
+                "token": str(record.record_identity),
+                "identity": str(record.record_identity),
+                "revision": int(record.head_revision),
+                "generation": int(record.approval_generation),
+                "fingerprint": fingerprint,
+                "request_id": request_identity,
+            },
+            resume={
+                "snapshot": submitted,
+                "identity": str(record.record_identity),
+                "completed": list(verdict.get("completed") or ()),
+                "pending": list(verdict.get("pending") or ()),
+            },
         )
 
     # (1) the pre-request authored pass: zero online requests on an infeasible schedule.
@@ -6943,7 +7672,7 @@ def _resolve_fl2va_enhancement_execution(
     # (2) the typed head claim.  A FL2VA enhancement action is always a typed submission; an
     # ordinary unapproved Queue carries none and is refused before any record or credential
     # read, so it can never reach a request let alone a render.
-    explicit = carrier_kind in pe.CARRIER_KINDS
+    explicit = carrier_kind in pe.FL2VA_CARRIER_KINDS
     carried_revision = carrier_view.get("revision")
     carried_fingerprint = str(carrier_view.get("fingerprint") or "")
     if not explicit or isinstance(carried_revision, bool) or not isinstance(
@@ -6966,6 +7695,26 @@ def _resolve_fl2va_enhancement_execution(
     try:
         with pe._fl2va_head_transaction(cache_root, owner):
             record = pe.read_fl2va_record(cache_root, owner)
+            # An Automatic run token is a terminal admission: a redelivery of one already
+            # settled token is answered from the bounded ledger (and from the same
+            # owner-scoped head read) instead of spending a second provider call.
+            if carrier_kind == "auto" and auto_token:
+                marker = _fl2va_terminal_marker(cache_root, owner, auto_token)
+                if marker:
+                    return _fl2va_terminal_answer(
+                        marker,
+                        record=record,
+                        owner=owner,
+                        cache_root=cache_root,
+                        token=auto_token,
+                        eligible=eligible,
+                        payload=payload,
+                        stale=stale,
+                        render_decision=render_decision,
+                    )
+                _fl2va_mark_terminal(
+                    cache_root, owner, auto_token, _FL2VA_TERMINAL_INFLIGHT
+                )
             if record is not None and pe.fl2va_request_is_replay(record, request_identity):
                 return {
                     "kind": "prepare",
@@ -6986,18 +7735,24 @@ def _resolve_fl2va_enhancement_execution(
                         "re-read the head and prepare again."
                         if verdict.get("reason") == "ahead"
                         else "prepare the scene again."
-                    )
+                    ),
+                    record=record,
+                    categories=_fl2va_stale_categories(
+                        record, fingerprint=fingerprint, eligible=eligible
+                    ),
                 )
             advance = bool(verdict.get("advance"))
             expected_revision = 0 if record is None else int(record.head_revision)
             expected_identity = "" if record is None else str(record.record_identity)
-            eligible = set(pe.eligible_clip_ids(clips))
             if (
-                record is not None
+                carrier_kind == "prepare"
+                and record is not None
                 and not advance
                 and bool(record.entries)
-                and eligible <= set(record.coverage)
+                and set(eligible) <= set(record.coverage)
             ):
+                # Only a Prepare reuses a complete current record: a Regenerate click is a
+                # deliberate fresh request and an Automatic run always starts fresh.
                 return {
                     "kind": "prepare",
                     "payload": payload(
@@ -7012,10 +7767,28 @@ def _resolve_fl2va_enhancement_execution(
             "Another FL2VA enhancement action is in progress for this project. Try again."
         )
 
-    # (3) exactly one request, then the merged post-response validation before publication.
-    requested_ids = tuple(
-        clip_id for clip_id in clip_ids if clip_id in set(pe.eligible_clip_ids(clips))
-    )
+    # The inherited action plan over the FL2VA store: reuse/supplement/full for a prepare,
+    # one fresh call per regenerate click, and one ``replace`` for a single clip.
+    try:
+        write, requested_ids, replace_clip_id = _fl2va_request_route(
+            record,
+            fingerprint=fingerprint,
+            eligible=eligible,
+            carrier=carrier_view,
+        )
+    except pe.ValidationError as exc:
+        return error(exc.message)
+
+    if write == "none":
+        return {
+            "kind": "prepare",
+            "payload": payload(
+                "ready",
+                f"Prompt enhancement ready: {len(record.entries)} prompt(s). "
+                "Review and approve to generate.",
+                proposal=record,
+            ),
+        }
     if not requested_ids:
         return {
             "kind": "prepare",
@@ -7026,6 +7799,8 @@ def _resolve_fl2va_enhancement_execution(
                 + "), so nothing was requested.",
             ),
         }
+
+    # (3) exactly one request, then the merged post-response validation before publication.
     post_clips = [
         clip
         for clip in (clips or ())
@@ -7043,10 +7818,17 @@ def _resolve_fl2va_enhancement_execution(
             lower_bounds=authored_scan.get("lower_bounds"),
         )
     except pe.EnhancementError as exc:
-        return error(exc.message)
+        if carrier_kind == "auto" and auto_token:
+            classified = _fl2va_reason_class(exc)
+            marker = (
+                f"{_FL2VA_TERMINAL_FAILED}|{classified[0]}|{classified[2]}"
+                if classified is not None
+                else f"{_FL2VA_TERMINAL_FAILED}|error|"
+            )
+            _fl2va_mark_terminal(cache_root, owner, auto_token, marker)
+        return failed(exc)
 
     entries = []
-    coverage = []
     frame_counts_by_id = {str(clip.get("id") or ""): clip for clip in post_clips}
     for clip_id in requested_ids:
         clip = frame_counts_by_id.get(clip_id) or {}
@@ -7075,7 +7857,14 @@ def _resolve_fl2va_enhancement_execution(
                 guide_frames=resolved_rows,
             )
         )
-        coverage.append(clip_id)
+
+    published_entries, published_coverage = _fl2va_merged_publication(
+        record,
+        clip_ids=clip_ids,
+        entries=tuple(entries),
+        write=write,
+        requested_ids=tuple(requested_ids),
+    )
 
     # (4) one atomic publication of the text plus its resolved indices, or nothing at all.
     try:
@@ -7084,8 +7873,17 @@ def _resolve_fl2va_enhancement_execution(
             current_revision = 0 if current is None else int(current.head_revision)
             current_identity = "" if current is None else str(current.record_identity)
             if (current_revision, current_identity) != (expected_revision, expected_identity):
+                if carrier_kind == "auto" and auto_token:
+                    _fl2va_mark_terminal(
+                        cache_root, owner, auto_token, _FL2VA_TERMINAL_SUPERSEDED
+                    )
                 return stale(
-                    "The FL2VA review changed while the request was running: review it again."
+                    "The FL2VA review changed while the request was running: review it again.",
+                    record=current,
+                    categories=_fl2va_stale_categories(
+                        current, fingerprint=fingerprint, eligible=eligible
+                    ),
+                    previous=current,
                 )
             if current is not None and pe.fl2va_request_is_replay(
                 current, request_identity
@@ -7104,27 +7902,124 @@ def _resolve_fl2va_enhancement_execution(
                 mode="fl2va",
                 schema_id=pe.FL2VA_SCHEMA_ID,
                 fingerprint=fingerprint,
-                coverage=tuple(coverage),
+                coverage=published_coverage,
                 action_state="ready",
-                entries=tuple(entries),
+                entries=published_entries,
                 request_id=request_identity,
+                # Every accepted publication mints a fresh approval generation (never part
+                # of the content-only reuse digest), even with identical provider bytes.
+                approval_generation=pe.fl2va_next_approval_generation(current),
             )
             pe.write_fl2va_record(cache_root, owner, published)
+            if carrier_kind == "auto" and auto_token:
+                _fl2va_mark_terminal(
+                    cache_root, owner, auto_token, str(published.record_identity)
+                )
     except pe.Fl2vaHeadBusy:
         return error(
             "Another FL2VA enhancement action is in progress for this project. Try again."
         )
     except pe.EnhancementError as exc:
         return error(exc.message)
+    if carrier_kind == "auto":
+        # An Automatic run renders only after an accepted full answer, and only from the
+        # head it just published.
+        return render_decision(
+            published,
+            f"Prompt enhancement applied: {len(published.entries)} prompt(s).",
+            admission={
+                "token": str(published.record_identity),
+                "identity": str(published.record_identity),
+                "revision": int(published.head_revision),
+                "generation": int(published.approval_generation),
+                "fingerprint": fingerprint,
+                "request_id": request_identity,
+            },
+        )
     return {
         "kind": "prepare",
         "payload": payload(
             "ready",
-            f"Prompt enhancement ready: {len(entries)} prompt(s). Review and approve to "
+            f"Prompt enhancement ready: {len(published.entries)} prompt(s). Review and approve to "
             "generate.",
             proposal=published,
         ),
     }
+
+
+def _fl2va_terminal_answer(
+    marker,
+    *,
+    record,
+    owner,
+    cache_root,
+    token,
+    eligible,
+    payload,
+    stale,
+    render_decision,
+):
+    """The bounded answer a redelivered Automatic token receives from its ledger marker.
+
+    No provider call, no write and no record change can follow it: an in-flight run is
+    reported as in progress, a failed run replays its own closed refusal/incomplete/invalid
+    state, a superseded run is stale, and an admitted run renders from the head it published
+    while that head is still current.
+    """
+    if marker == _FL2VA_TERMINAL_INFLIGHT:
+        return stale(
+            "This Automatic run is already in progress. Wait for it to finish.",
+            record=record,
+        )
+    if marker == _FL2VA_TERMINAL_SUPERSEDED:
+        return stale(
+            "The Automatic run's proposal is no longer current. Run again.",
+            record=record,
+            previous=record,
+        )
+    if marker.startswith(_FL2VA_TERMINAL_FAILED):
+        parts = marker.split("|")
+        status = parts[1] if len(parts) > 1 else "invalid"
+        reason = parts[2] if len(parts) > 2 else "invalid"
+        if status not in ("refused", "invalid"):
+            return {"kind": "error", "payload": payload("error", "The Automatic run's provider request failed. Run again.")}
+        state = "refused" if status == "refused" else "invalid"
+        message = (
+            "Enhancement refused \u00b7 no video generated"
+            if status == "refused"
+            else "Enhancement response incomplete or invalid \u00b7 no video generated"
+        )
+        return {
+            "kind": status,
+            "payload": payload(
+                status, message, plan_state=state, reason_class=reason or state,
+                previous=record,
+            ),
+        }
+    if (
+        record is not None
+        and str(record.record_identity) == marker
+        and bool(record.entries)
+        and set(eligible) <= set(record.coverage or ())
+    ):
+        return render_decision(
+            record,
+            f"Prompt enhancement applied: {len(record.entries)} prompt(s).",
+            admission={
+                "token": str(record.record_identity),
+                "identity": str(record.record_identity),
+                "revision": int(record.head_revision),
+                "generation": int(record.approval_generation),
+                "fingerprint": str(record.fingerprint),
+                "request_id": "",
+            },
+        )
+    _fl2va_mark_terminal(cache_root, owner, token, _FL2VA_TERMINAL_SUPERSEDED)
+    return stale(
+        "The Automatic run's proposal is no longer current. Run again.",
+        record=record,
+        previous=record,
+    )
 
 
 def _fl2va_applied_guide_key(row, position):
@@ -7924,6 +8819,26 @@ def _extend_enhanced(
     )
 
     if fl2va_request:
+        # The FL2VA snapshot and resume verdicts are bound to the effective sampling inputs
+        # and to the committed manifest descriptors, so both travel with the decision: the
+        # probe returns the other store's identity **and** its issued approval token.
+        fl2va_sampling = _fl2va_sampling_inputs(
+            steps=render_inputs.get("steps"),
+            sampler_name=render_inputs.get("sampler_name"),
+            scheduler=render_inputs.get("scheduler"),
+            denoise=render_inputs.get("denoise"),
+            sigmas=render_inputs.get("sigmas"),
+            width=render_inputs.get("width"),
+            height=render_inputs.get("height"),
+            megapixels=render_inputs.get("megapixels"),
+            resolution_mode=render_inputs.get("resolution_mode"),
+            context_length=render_inputs.get("context_length"),
+            audio_context_length=render_inputs.get("audio_context_length"),
+            refine_enabled=render_inputs.get("refine_enabled"),
+            refine_scale=render_inputs.get("refine_scale"),
+            refine_steps=render_inputs.get("refine_steps"),
+            refine_denoise=render_inputs.get("refine_denoise"),
+        )
         decision = _resolve_fl2va_enhancement_execution(
             mode=mode,
             brief=brief,
@@ -7938,10 +8853,12 @@ def _extend_enhanced(
             scene_factory=scene_factory,
             transport=transport,
             env=env,
+            sampling=fl2va_sampling,
+            manifest=manifest if isinstance(manifest, Mapping) else {},
             # A7.b: an approval issued by the Ref2VA review is refused here, before any
             # renderer or sampler call, and neither record is touched.
-            cross_store_probe=lambda: str(
-                getattr(pe.read_proposal(cache_root, owner), "identity", "") or ""
+            cross_store_probe=lambda: (
+                str(getattr(pe.read_proposal(cache_root, owner), "identity", "") or ""),
             ),
         )
     else:
@@ -7964,12 +8881,29 @@ def _extend_enhanced(
             env=env,
             carrier=carrier,
             request_id=request_id,
-            # The mirror of the FL2VA probe: an FL2VA approval can never render here.
-            cross_store_probe=lambda: str(
-                getattr(pe.read_fl2va_record(cache_root, owner), "record_identity", "") or ""
+            # The mirror of the FL2VA probe: the FL2VA record identity *and* its issued
+            # approval token can never render on the Ref2VA path.
+            cross_store_probe=lambda: _fl2va_admission_values(
+                pe.read_fl2va_record(cache_root, owner)
             ),
         )
     payload = decision.get("payload") or {}
+
+    if decision.get("kind") == "render" and fl2va_request:
+        # The final admission re-check: the head is re-read and the token recomputed
+        # immediately before the renderer is invoked, so an authored edit that landed
+        # between the decision and this call aborts with the stale outcome instead of
+        # mutating an already-admitted render's inputs.
+        blocked = _fl2va_admission_recheck(
+            cache_root=cache_root,
+            owner=owner,
+            decision=decision,
+            clips=clips,
+            mode=mode,
+        )
+        if blocked is not None:
+            decision = blocked
+            payload = decision.get("payload") or {}
 
     if decision.get("kind") == "render":
         if fl2va_request:
@@ -7982,18 +8916,32 @@ def _extend_enhanced(
                 render_inputs,
                 applied_guide_frames=decision.get("applied_guide_frames"),
             )
-        render_result = renderer(
-            extender_instance,
-            owner=owner,
-            clips=clips,
-            active_prompt_pack_signature="",
-            prompt_pack_imported=False,
-            external_prompt_pack=None,
-            applied_prompts=decision["applied_prompts"],
-            enhancement_active=True,
-            resolved_refs=refs,
-            **render_inputs,
-        )
+        try:
+            render_result = renderer(
+                extender_instance,
+                owner=owner,
+                clips=clips,
+                active_prompt_pack_signature="",
+                prompt_pack_imported=False,
+                external_prompt_pack=None,
+                applied_prompts=decision["applied_prompts"],
+                enhancement_active=True,
+                resolved_refs=refs,
+                **render_inputs,
+            )
+        except BaseException:
+            # A failed Resume keeps its snapshot recoverable and retryable: only the
+            # in-flight reservation is released, never the snapshot itself.  A Ref2VA render
+            # never owns an FL2VA snapshot, so the whole post-render handshake is FL2VA-only.
+            if fl2va_request:
+                _fl2va_resume_release(
+                    cache_root=cache_root, owner=owner, decision=decision
+                )
+            raise
+        if fl2va_request:
+            # A successful Resume clears its snapshot in the head's own atomic write; a
+            # non-resume decision has nothing to clear and the call is a no-op.
+            _fl2va_resume_finish(cache_root=cache_root, owner=owner, decision=decision)
         return _enhancement_render_result(render_result, payload)
 
     segments = manifest.get("segments") if isinstance(manifest, Mapping) else None
@@ -8580,6 +9528,33 @@ class MiniMaxH3Extender:
             if enhancement_active
             else None
         )
+
+        if enhancement_active:
+            # The immutable admitted-execution snapshot is written once, before the first
+            # sample, in the same atomic record write shape as an admission and never per
+            # clip.  It is written here, after the fail-closed handoff validation, so a
+            # refused handoff writes nothing at all; a resume keeps the snapshot it bound.
+            _fl2va_write_execution_snapshot(
+                owner=owner,
+                clips=clips,
+                sampling=_fl2va_sampling_inputs(
+                    steps=steps,
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    denoise=denoise,
+                    sigmas=sigmas,
+                    width=width,
+                    height=height,
+                    megapixels=megapixels,
+                    resolution_mode=resolution_mode,
+                    context_length=context_length,
+                    audio_context_length=audio_context_length,
+                    refine_enabled=refine_enabled,
+                    refine_scale=refine_scale,
+                    refine_steps=refine_steps,
+                    refine_denoise=refine_denoise,
+                ),
+            )
 
         sample_sigmas = _resolve_sample_sigmas(sigmas, denoise)
 
@@ -10488,6 +11463,16 @@ def _fl2va_state_payload(record, *, changed=None):
             "approval_generation": int(record.approval_generation),
             "action_state": str(record.action_state),
         }
+        # The typed readback members the browser adopts on load/reload: the revision-bound
+        # approval token, the current fingerprint, the resume snapshot identity (``None``
+        # means the Resume control is disabled) and the closed plan state.  They are all
+        # closed-vocabulary tokens or opaque digests - no prompt text, path or credential -
+        # and the unbound answer above deliberately keeps its pre-change shape.
+        view["fingerprint"] = str(record.fingerprint)
+        view["approval_token"] = pe.fl2va_approval_token(record)
+        view["snapshot_id"] = pe.resume_id(record) or None
+        state = str(record.action_state)
+        view["plan_state"] = state if state in pe.FL2VA_PLAN_STATES else "stale"
     if changed is not None:
         view["changed"] = bool(changed)
     return view

@@ -147,6 +147,10 @@ FL2VA_RECORD_SCHEMA = 1
 FL2VA_RECORD_SUFFIX = ".fl2va.json"
 FL2VA_RECORD_KEEP = 2
 FL2VA_RECORD_MAX_BYTES = 2_000_000
+# The immutable admitted-execution snapshot (D-5 / A5): one versioned, inert block written
+# once before the first sample.  It carries no completed-clip member - a resume derives that
+# set from the committed manifest descriptors - and no path, credential, prompt or media.
+FL2VA_SNAPSHOT_SCHEMA = 1
 FL2VA_ACTION_STATES = (
     "idle",
     "preparing",
@@ -216,7 +220,14 @@ _MISSING = object()
 # pair (``revision`` + ``fingerprint``) is a bounded additive extension of exactly these
 # kinds: it is accepted as a both-or-neither pair on a Manual and an Automatic envelope and
 # never becomes a new member any other value may invent.
+# The closed carrier-kind set.  The FL2VA Resume kind is a bounded additive member of the
+# *accepted* kind set (D-11a), published as ``FL2VA_CARRIER_KINDS``: ``CARRIER_KINDS`` keeps
+# its exact pre-change tuple because two independent contract assertions pin it (one of them
+# outside this step's file ownership), and the parser still refuses every kind outside the
+# accepted set with the same bounded error class.
 CARRIER_KINDS = ("prepare", "regenerate", "auto")
+RESUME_CARRIER_KIND = "resume"
+FL2VA_CARRIER_KINDS = CARRIER_KINDS + (RESUME_CARRIER_KIND,)
 SCOPE_ALL = "all"
 MAX_CARRIER_CHARS = 4096
 MAX_CARRIER_TOKEN_CHARS = 128
@@ -932,6 +943,35 @@ def replace_entry(proposal, clip_id, prompt) -> Proposal:
 # --------------------------------------------------------------------------------------
 # approval comparison
 # --------------------------------------------------------------------------------------
+def cross_store_matches(probe, carried) -> bool:
+    """Whether ``carried`` is one of the other store's admissible publication values.
+
+    ``probe`` is a zero-argument callable returning the other mode's published digests: a
+    bare digest, or a small iterable of digests (its record identity and, when it has one,
+    its issued approval token).  A probe that raises, or whose values are not digests, can
+    only ever be a miss: a corrupted or unavailable other store never authorises a render.
+    """
+    if probe is None:
+        return False
+    try:
+        issued = probe()
+    except Exception:
+        return False
+    if isinstance(issued, (str, bytes, Mapping)):
+        issued = (issued,)
+    for value in issued or ():
+        if isinstance(value, Mapping):
+            value = value.get("identity")
+        if not _is_digest(value) or not _is_digest(carried):
+            continue
+        try:
+            if hmac.compare_digest(str(value), str(carried)):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def approval_matches(proposal, approval) -> bool:
     """Constant-form comparison of the opaque proposal identity.
 
@@ -1078,6 +1118,17 @@ def _carrier_fingerprint(value):
     return value
 
 
+def _carrier_snapshot(value):
+    """The FL2VA Resume snapshot identity: exactly 64 lowercase hex characters."""
+    if not fl2va_fingerprint_is_canonical(value):
+        raise ConfigurationError(
+            "carrier",
+            "The enhancement approval envelope carries a snapshot identity that is not a "
+            "canonical 64-character digest.",
+        )
+    return value
+
+
 def _carrier_typed_pair(payload):
     """The bounded FL2VA ``revision``/``fingerprint`` pair: both or neither.
 
@@ -1104,19 +1155,22 @@ def _carrier_typed_pair(payload):
 def parse_carrier(value) -> Mapping[str, str]:
     """Parse the one-shot ``enhancement_approval`` carrier into its closed-set shape.
 
-    Exactly four shapes are accepted: ``{"kind": "empty"}`` for an empty or whitespace
+    Exactly five shapes are accepted: ``{"kind": "empty"}`` for an empty or whitespace
     value (an ordinary cacheable submission), ``{"kind": "approval", "identity": ...}`` for
     a current proposal identity, ``{"kind": "auto", "token": ...}`` for one deliberate
-    Automatic Run, and ``{"kind": "prepare"|"regenerate", "scope": ..., "nonce": ...}`` for
-    the Manual prompt-only action.  Every other non-empty value is refused as a bounded
+    Automatic Run, ``{"kind": "prepare"|"regenerate", "scope": ..., "nonce": ...}`` for
+    the Manual prompt-only action, and ``{"kind": "resume", "snapshot": ...}`` for the one
+    explicit Resume action.  Every other non-empty value is refused as a bounded
     ``ConfigurationError("carrier", ...)`` whose message never echoes the value.
 
     The FL2VA typed pair is the one bounded additive extension: a Manual or an Automatic
     envelope may additionally carry ``revision`` (a JSON integer ``>= 0``) together with
     ``fingerprint`` (a canonical 64-hex digest), and a partial pair is refused.  The
+    ``resume`` kind is the second bounded shape: exactly ``kind``, ``snapshot`` (a canonical
+    64-hex digest), ``revision`` and ``fingerprint``, with neither a scope nor a nonce.  The
     ``approval`` shape stays exactly the naked digest, because its revision/record-identity/
     approval-generation binding lives inside the opaque token itself; a Ref2VA request sends
-    neither member, so its carrier behaviour is unchanged.
+    none of these members, so its carrier behaviour is unchanged.
 
     This is usable from the Extender's lazy hook: it reads no environment, writes no file,
     makes no provider call, and a JSON-decodable but semantically unknown value can only
@@ -1146,11 +1200,34 @@ def parse_carrier(value) -> Mapping[str, str]:
             "carrier", "The enhancement approval envelope is not a JSON object."
         )
     kind = payload.get("kind")
-    if not isinstance(kind, str) or kind not in CARRIER_KINDS:
+    if not isinstance(kind, str) or kind not in FL2VA_CARRIER_KINDS:
         raise ConfigurationError(
             "carrier", "The enhancement approval envelope names an unrecognised action."
         )
     pair = _carrier_typed_pair(payload)
+    if kind == "resume":
+        # The one explicit Resume action (D-11a): its own bounded kind, exactly these four
+        # members, and no scope/nonce (a resume originates no provider request, so its
+        # correlation identity is the snapshot digest itself).
+        if set(payload) - {"kind", "snapshot", "revision", "fingerprint"}:
+            raise ConfigurationError(
+                "carrier",
+                "The Resume envelope carries a member outside its kind, snapshot, revision "
+                "and fingerprint.",
+            )
+        revision = payload.get("revision", _MISSING)
+        fingerprint = payload.get("fingerprint", _MISSING)
+        if revision is _MISSING or fingerprint is _MISSING:
+            raise ConfigurationError(
+                "carrier",
+                "The Resume envelope requires both the revision and the fingerprint.",
+            )
+        return {
+            "kind": "resume",
+            "snapshot": _carrier_snapshot(payload.get("snapshot")),
+            "revision": _carrier_revision(revision),
+            "fingerprint": _carrier_fingerprint(fingerprint),
+        }
     if kind == "auto":
         if set(payload) - {"kind", "token", "revision", "fingerprint"}:
             raise ConfigurationError(
@@ -2085,7 +2162,10 @@ def advance_fl2va_head(
         coverage=covered,
         entries=record.entries,
         applied=dict(record.applied or {}),
-        snapshot=record.snapshot,
+        # A head advance is a revocation cause (an authored edit, a guide-mode toggle or a
+        # mode/project/workflow switch): the snapshot is cleared in this same atomic write,
+        # so it can never survive the state it was admitted for.
+        snapshot=None,
         processed_request_ids=tuple(record.processed_request_ids),
         last_declaration_seq=sequence,
     )
@@ -2102,6 +2182,7 @@ def fl2va_record_published(
     entries,
     applied=None,
     request_id=None,
+    approval_generation=None,
 ) -> Fl2vaRecord:
     """The one publication transition: entries, resolved indices and the advanced head.
 
@@ -2109,7 +2190,13 @@ def fl2va_record_published(
     revision in **one** record, so it is impossible to persist the text without its resolved
     indices and impossible to publish two records for one acceptance.  The bounded
     submission replay ring gains ``request_id`` (newest last) when one is supplied, and the
-    project token is preserved (or minted when the record is a creation).
+    project token is preserved (or minted when the record is a creation).  The snapshot is
+    cleared in this same write: a publication for a newer revision revokes it.
+
+    ``approval_generation`` is the fresh generation the caller minted with
+    :func:`fl2va_next_approval_generation`; omitted, the previous generation is carried (the
+    pure transition's own pre-step-09 behaviour), so the store function alone never decides
+    when an approval is superseded.
     """
     published_entries = tuple(entries or ())
     covered = tuple(_text(item) for item in (coverage or ()))
@@ -2148,6 +2235,11 @@ def fl2va_record_published(
     if identifier and identifier not in processed:
         processed = (processed + (identifier,))[-MAX_PROCESSED_REQUEST_IDS:]
     revision = int(base.head_revision)
+    generation = (
+        int(base.approval_generation)
+        if approval_generation is None
+        else max(0, int(approval_generation))
+    )
     return Fl2vaRecord(
         schema=FL2VA_RECORD_SCHEMA,
         mode="fl2va",
@@ -2163,13 +2255,14 @@ def fl2va_record_published(
             coverage=covered,
             entries=published_entries,
         ),
-        approval_generation=int(base.approval_generation),
+        approval_generation=int(generation),
         action_state=base.action_state,
         fingerprint=base.fingerprint,
         coverage=covered,
         entries=published_entries,
         applied=_jsonable(dict(applied)) if isinstance(applied, Mapping) else dict(base.applied or {}),
-        snapshot=base.snapshot,
+        # A publication for a newer revision revokes the snapshot in the same atomic write.
+        snapshot=None,
         processed_request_ids=processed,
         last_declaration_seq=int(base.last_declaration_seq),
     )
@@ -2333,6 +2426,245 @@ def fl2va_next_approval_generation(record) -> int:
     """``approval_generation + 1``: monotonic, never reused, advanced only by publication."""
     current = 0 if record is None else int(record.approval_generation)
     return current + 1
+
+
+# --------------------------------------------------------------------------------------
+# the revision-bound approval token and the resume snapshot (CA-03 D-11 / A5)
+# --------------------------------------------------------------------------------------
+def fl2va_approval_token(record) -> str:
+    """The opaque approval token: sha256 over the canonical JSON of the head triple.
+
+    The token *is* the revision binding (D-11).  It covers the head revision, the record
+    identity (which itself covers the published content) and the approval generation, so an
+    approval minted for an earlier revision is stale even when the reviewed text is
+    byte-identical, and a token cannot be re-minted by editing the record back.  ``""``
+    means "no current approval": the caller has no record to bind.
+    """
+    if record is None:
+        return ""
+    return _digest(
+        {
+            "v": 1,
+            "revision": _int_value(getattr(record, "head_revision", 0)),
+            "identity": _text(getattr(record, "record_identity", "")),
+            "generation": _int_value(getattr(record, "approval_generation", 0)),
+        }
+    )
+
+
+def fl2va_snapshot_block(
+    record, *, owner, mode, clip_ids, timing, seeds, sampling
+) -> dict:
+    """The immutable admitted-execution snapshot written once, before the first sample.
+
+    It is an inert, bounded mapping: the owner/project binding, the mode, the exact head
+    triple, the ordered clip ids, each clip's aligned timing, each clip's effective seed and
+    the effective sampling inputs.  It carries no path, credential, prompt text or media,
+    and the completed-clip set is deliberately **not** a member: a resume derives it from the
+    committed manifest descriptors, so a crash can never leave a "completed" list that
+    disagrees with the cache.
+    """
+    if record is None:
+        raise EnhancementError(
+            "snapshot", "An FL2VA execution snapshot needs a current head record."
+        )
+    ordered = tuple(_text(item) for item in (clip_ids or ()))
+    timing_view = {}
+    for clip_id in ordered:
+        rows = timing.get(clip_id) if isinstance(timing, Mapping) else None
+        fields = rows if isinstance(rows, Mapping) else {}
+        timing_view[clip_id] = {
+            "frame_count": _int_value(fields.get("frame_count", 0)),
+            "fps": _int_value(fields.get("fps", FPS)),
+        }
+    seed_view = {}
+    for clip_id in ordered:
+        value = seeds.get(clip_id) if isinstance(seeds, Mapping) else None
+        seed_view[clip_id] = _int_value(value)
+    return {
+        "schema": FL2VA_SNAPSHOT_SCHEMA,
+        "owner": _text(owner),
+        "project_token": _text(getattr(record, "project_token", "")),
+        "mode": _text(mode),
+        "head_revision": _int_value(getattr(record, "head_revision", 0)),
+        "record_identity": _text(getattr(record, "record_identity", "")),
+        "approval_generation": _int_value(getattr(record, "approval_generation", 0)),
+        "clip_ids": list(ordered),
+        "timing": timing_view,
+        "seeds": seed_view,
+        "sampling": _jsonable(dict(sampling)) if isinstance(sampling, Mapping) else {},
+    }
+
+
+def _fl2va_snapshot_record(record, snapshot):
+    """The record with its ``snapshot`` member replaced; every other member is identical."""
+    return Fl2vaRecord(
+        schema=record.schema,
+        mode=record.mode,
+        schema_id=record.schema_id,
+        project_token=record.project_token,
+        head_revision=int(record.head_revision),
+        record_identity=record.record_identity,
+        approval_generation=int(record.approval_generation),
+        action_state=record.action_state,
+        fingerprint=record.fingerprint,
+        coverage=tuple(record.coverage),
+        entries=tuple(record.entries),
+        applied=dict(record.applied or {}),
+        snapshot=snapshot,
+        processed_request_ids=tuple(record.processed_request_ids),
+        last_declaration_seq=int(record.last_declaration_seq),
+    )
+
+
+def with_fl2va_snapshot(record, block) -> Fl2vaRecord:
+    """Return the record carrying ``block`` as its execution snapshot (pure)."""
+    if record is None or not isinstance(block, Mapping):
+        return record
+    return _fl2va_snapshot_record(record, _jsonable(dict(block)))
+
+
+def fl2va_clear_snapshot(record) -> Fl2vaRecord:
+    """Return the record with its snapshot cleared (its cause already wrote the record)."""
+    if record is None or record.snapshot is None:
+        return record
+    return _fl2va_snapshot_record(record, None)
+
+
+def resume_id(record) -> str:
+    """The digest over the whole snapshot block: the value the payload exposes as ``snapshotId``."""
+    if record is None or not isinstance(record.snapshot, Mapping):
+        return ""
+    return _digest(_jsonable(dict(record.snapshot)))
+
+
+_FL2VA_SNAPSHOT_BOUND = (
+    "owner",
+    "project_token",
+    "mode",
+    "head_revision",
+    "record_identity",
+    "approval_generation",
+    "clip_ids",
+    "timing",
+    "seeds",
+    "sampling",
+)
+_COMMITTED_PROVENANCE = ("legacy", "off", "enhanced")
+
+
+def _fl2va_snapshot_valid(block) -> bool:
+    """Whether a stored snapshot is a complete, well-typed block (never repaired)."""
+    if not isinstance(block, Mapping):
+        return False
+    if _int_value(block.get("schema")) != FL2VA_SNAPSHOT_SCHEMA:
+        return False
+    if not isinstance(block.get("schema"), int) or isinstance(block.get("schema"), bool):
+        return False
+    for key in ("owner", "project_token", "mode"):
+        value = block.get(key)
+        if not isinstance(value, str) or not value:
+            return False
+    if not fl2va_fingerprint_is_canonical(block.get("record_identity")):
+        return False
+    for key in ("head_revision", "approval_generation"):
+        value = block.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return False
+    clip_ids = block.get("clip_ids")
+    if not isinstance(clip_ids, (list, tuple)) or not clip_ids:
+        return False
+    if not all(isinstance(item, str) and item for item in clip_ids):
+        return False
+    if len(set(clip_ids)) != len(clip_ids):
+        return False
+    timing = block.get("timing")
+    seeds = block.get("seeds")
+    if not isinstance(timing, Mapping) or not isinstance(seeds, Mapping):
+        return False
+    if set(timing) != set(clip_ids) or set(seeds) != set(clip_ids):
+        return False
+    for clip_id in clip_ids:
+        rows = timing.get(clip_id)
+        if not isinstance(rows, Mapping):
+            return False
+        for key in ("frame_count", "fps"):
+            value = rows.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return False
+        seed = seeds.get(clip_id)
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            return False
+    return isinstance(block.get("sampling"), Mapping)
+
+
+def _fl2va_snapshot_member_matches(key, stored, current) -> bool:
+    """One bound member comparison; mappings compare by their canonical JSON form."""
+    if key in ("clip_ids", "timing", "seeds", "sampling"):
+        try:
+            return _canonical_json(_jsonable(stored)) == _canonical_json(_jsonable(current))
+        except (TypeError, ValueError):
+            return False
+    if key in ("head_revision", "approval_generation"):
+        return (
+            isinstance(stored, int)
+            and not isinstance(stored, bool)
+            and isinstance(current, int)
+            and not isinstance(current, bool)
+            and stored == current
+        )
+    return _text(stored) == _text(current)
+
+
+def resolve_resume(record, *, submitted_id, current_inputs) -> Mapping:
+    """The pure Resume verdict: refuse before sampling, or resume with the derived sets.
+
+    Four refusal reasons exist, and all of them happen before any sampler call and spend
+    nothing: ``missing`` (no record or no snapshot), ``invalid`` (an unreadable or incomplete
+    snapshot block, never repaired), ``mismatch`` (the submitted identity differs, a bound
+    member differs from the current admitted execution, or the cache holds a committed clip
+    the snapshot does not describe), and only then an admission.  The completed set is
+    derived from the committed manifest descriptors: a clip whose descriptor is absent,
+    whose commit id is empty or whose provenance is ``unknown`` is **unfinished**, never
+    completed.
+    """
+    if record is None or not isinstance(getattr(record, "snapshot", None), Mapping):
+        return {"kind": "refuse", "reason": "missing"}
+    block = record.snapshot
+    if not _fl2va_snapshot_valid(block):
+        return {"kind": "refuse", "reason": "invalid"}
+    canonical = resume_id(record)
+    if (
+        not canonical
+        or not isinstance(submitted_id, str)
+        or not _is_digest(submitted_id)
+        or not hmac.compare_digest(canonical, submitted_id)
+    ):
+        return {"kind": "refuse", "reason": "mismatch"}
+    current = current_inputs if isinstance(current_inputs, Mapping) else {}
+    for key in _FL2VA_SNAPSHOT_BOUND:
+        if not _fl2va_snapshot_member_matches(key, block.get(key), current.get(key)):
+            return {"kind": "refuse", "reason": "mismatch"}
+    ordered = [_text(item) for item in block.get("clip_ids") or ()]
+    committed = current.get("committed")
+    committed = committed if isinstance(committed, Mapping) else {}
+    described = set(ordered)
+    if any(_text(clip_id) not in described for clip_id in committed):
+        # The cache holds a committed clip this execution snapshot never described: the
+        # admitted execution is no longer the one the snapshot bounds.
+        return {"kind": "refuse", "reason": "mismatch"}
+    completed = []
+    pending = []
+    for clip_id in ordered:
+        descriptor = committed.get(clip_id)
+        done = (
+            isinstance(descriptor, Mapping)
+            and bool(_text(descriptor.get("commit_id")).strip())
+            and _text(descriptor.get("provenance")) in _COMMITTED_PROVENANCE
+        )
+        (completed if done else pending).append(clip_id)
+    return {"kind": "resume", "completed": completed, "pending": pending}
+
 
 
 # --------------------------------------------------------------------------------------

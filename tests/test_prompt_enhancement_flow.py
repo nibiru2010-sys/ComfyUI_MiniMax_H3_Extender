@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import builtins
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -192,6 +193,8 @@ EXTRACTED_FUNCTIONS = (
     "_require_execution_blocker",
     "_enhancement_mode",
     "_enhancement_generation_is_fl2va",
+    "_enhanced_mode",
+    "_enhanced_mode_renderer",
     "_enhancement_scope_error",
     "_enhancement_submitted_link",
     "_enhancement_ref_identity",
@@ -218,6 +221,27 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_render_result",
     "_enhancement_render_decision",
     "_auto_admitted",
+    "_fl2va_approval_token",
+    "_fl2va_admission_values",
+    "_digest_matches",
+    "_fl2va_resume_inputs",
+    "_fl2va_plan_state",
+    "_fl2va_reason_class",
+    "_fl2va_stale_categories",
+    "_fl2va_terminal_ledger",
+    "_fl2va_terminal_marker",
+    "_fl2va_mark_terminal",
+    "_fl2va_resume_mark",
+    "_fl2va_resume_release",
+    "_fl2va_resume_finish",
+    "_fl2va_admission_recheck",
+    "_fl2va_snapshot_inputs",
+    "_fl2va_sampling_inputs",
+    "_fl2va_committed_clips",
+    "_fl2va_request_route",
+    "_fl2va_merged_publication",
+    "_fl2va_terminal_answer",
+    "_cross_store_match",
     "_resolve_enhancement_execution",
     "_resolve_fl2va_enhancement_execution",
     "_extend_enhanced",
@@ -234,6 +258,14 @@ EXTRACTED_ASSIGNMENTS = (
     "_AUTO_TERMINAL_FAILED",
     "_AUTO_TERMINAL_SUPERSEDED",
     "_AUTO_TERMINAL_MARKERS",
+    "_FL2VA_TERMINALS",
+    "_FL2VA_TERMINALS_MAX_OWNERS",
+    "_FL2VA_TERMINALS_MAX_TOKENS",
+    "_FL2VA_TERMINAL_INFLIGHT",
+    "_FL2VA_TERMINAL_FAILED",
+    "_FL2VA_TERMINAL_SUPERSEDED",
+    "_FL2VA_ADMITTABLE_STATES",
+    "_FL2VA_RESUMING",
 )
 
 
@@ -317,6 +349,7 @@ def build_namespace():
     namespace = {
         "__builtins__": builtins,
         "Mapping": Mapping,
+        "hmac": hmac,
         "json": json,
         "math": math,
         "re": re,
@@ -2863,3 +2896,327 @@ def test_fl2va_stale_publication_changes_nothing(tmp_path):
     assert stored.action_state == "preparing", "the stale publication never owned the head"
     assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == racing.head_bytes
     assert scene.renderer.calls == []
+
+
+
+# --------------------------------------------------------------------------------------
+# scenario 24 / A3: the inherited action plan, counted over the FL2VA store
+# --------------------------------------------------------------------------------------
+class Fl2vaEnhancedRenderSpy:
+    """The FL2VA render boundary: records the admission and returns a render result."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, extender_instance, **kwargs):
+        self.calls.append((extender_instance, dict(kwargs)))
+        state = {
+            "generation_mode": "fl2va",
+            "clips_json": json.dumps(
+                {"version": 2, "clips": kwargs.get("clips") or []}, sort_keys=True
+            ),
+            "clip_count": len(kwargs.get("clips") or ()),
+            "status": "FL2VA enhanced full_batch | synthetic render",
+        }
+        return {
+            "ui": {"h3_extender_state": [state]},
+            "result": ("cache-handle", len(kwargs.get("clips") or ()), 0, "", 0.0, BUILD),
+        }
+
+
+class RequestingFl2vaTransport(Fl2vaTransport):
+    """Answers exactly the requested clip ids, in the requested order.
+
+    The canonical answer carries both clips; an action plan that requests only one of them
+    must receive a one-entry answer (the decoder refuses extra or missing ids), so this fake
+    filters the canonical entries by the ids the request actually names.
+    """
+
+    def __call__(self, url, headers, body, timeout):
+        ids = requested_ids_from_body(body)
+        entries = tuple(
+            dict(entry)
+            for entry in fl2va_answer_entries()
+            if str(entry.get("clip_id")) in set(ids)
+        )
+        match = re.search(r'Request marker: request_id=([^\\"\s]+)', bytes(body).decode("utf-8"))
+        marker = match.group(1) if match else ""
+        payload = fx.fl2va_answer(entries, request_id=marker)
+        self.calls.append(
+            {
+                "url": str(url),
+                "headers": dict(headers),
+                "body": bytes(body),
+                "timeout": float(timeout),
+            }
+        )
+        return self.status, payload
+
+
+def fl2va_record(scene):
+    return pe.read_fl2va_record(scene.cache, OWNER)
+
+
+def fl2va_record_bytes(scene):
+    return pe.fl2va_record_path(scene.cache, OWNER).read_bytes()
+
+
+def fl2va_regenerate_carrier(revision, fingerprint, scope, *, nonce):
+    return json.dumps(
+        {
+            "kind": "regenerate",
+            "scope": str(scope),
+            "nonce": str(nonce),
+            "revision": int(revision),
+            "fingerprint": str(fingerprint),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def test_action_plan_counters(tmp_path, monkeypatch):
+    """Every action-plan row: provider-call, publication, admission and status counters."""
+    source = fx.fl2va_clips()
+    source[1]["validated"] = True  # clip_2 locked: only clip_1 is eligible at first
+    scene = fl2va_scene(tmp_path, source)
+    roster = scene.clips  # the exact list the production call site receives
+    transport = RequestingFl2vaTransport()
+    renderer = Fl2vaEnhancedRenderSpy()
+    monkeypatch.setitem(NS, "_render_fl2va_enhanced", renderer)
+    fingerprint = fl2va_fingerprint(roster)
+
+    # Row: Prepare over a fresh record -> one call, one publication, ready, 0 admissions.
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 1
+    assert renderer.calls == []
+    published = fl2va_record(scene)
+    assert published.head_revision == 0
+    assert published.coverage == ("clip_1",)
+    assert published.approval_generation == 1, "every accepted publication mints a generation"
+    clip_1_entry = published.entries[0]
+    after_first = fl2va_record_bytes(scene)
+
+    # Row: Prepare with one newly eligible clip -> 1 supplement call, peers byte-identical.
+    roster[1]["validated"] = False
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(
+            published.head_revision, fingerprint, nonce=FL2VA_NONCE + "-supplement"
+        ),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 2, "a supplement requests only the uncovered clip"
+    assert requested_ids_from_body(transport.calls[1]["body"]) == ["clip_2"]
+    supplemented = fl2va_record(scene)
+    assert supplemented.head_revision == 1
+    assert supplemented.coverage == ("clip_1", "clip_2")
+    assert [entry.clip_id for entry in supplemented.entries] == ["clip_1", "clip_2"]
+    assert supplemented.entries[0] == clip_1_entry, "the covered peer is byte-identical"
+    assert supplemented.approval_generation == 2
+    after_supplement = fl2va_record_bytes(scene)
+    assert after_supplement != after_first
+
+    # Row: repeated Prepare while complete -> 0 calls, no write, idempotent, ready.
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(
+            supplemented.head_revision, fingerprint, nonce=FL2VA_NONCE + "-repeat"
+        ),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 2
+    assert fl2va_record_bytes(scene) == after_supplement, "a complete prepare writes nothing"
+
+    # Row: an empty eligible set -> 0 calls and nothing published.
+    roster[0]["validated"] = True
+    roster[1]["validated"] = True
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(
+            supplemented.head_revision, fingerprint, nonce=FL2VA_NONCE + "-empty"
+        ),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 2
+    assert fl2va_record_bytes(scene) == after_supplement
+    roster[0]["validated"] = False
+    roster[1]["validated"] = False
+
+    # Row: Regenerate all -> one deliberate fresh call per click.
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_regenerate_carrier(
+            supplemented.head_revision, fingerprint, "all", nonce=FL2VA_NONCE + "-regen-all"
+        ),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 3
+    regenerated = fl2va_record(scene)
+    assert regenerated.head_revision == 2
+    assert regenerated.approval_generation == 3
+    assert [entry.clip_id for entry in regenerated.entries] == ["clip_1", "clip_2"]
+
+    # Row: one-clip Regenerate -> 1 call, peers byte-identical, a fresh generation, and
+    # the pre-regeneration token is stale.
+    old_token = pe.fl2va_approval_token(regenerated)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_regenerate_carrier(
+            regenerated.head_revision, fingerprint, "clip_1", nonce=FL2VA_NONCE + "-regen-one"
+        ),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 4, "one-clip regenerate is exactly one call"
+    assert requested_ids_from_body(transport.calls[3]["body"]) == ["clip_1"]
+    replaced = fl2va_record(scene)
+    assert replaced.head_revision == 3
+    assert replaced.approval_generation == 4
+    assert replaced.record_identity != regenerated.record_identity
+    assert replaced.entries[1] == regenerated.entries[1], "the peer entry is retained"
+    assert replaced.coverage == regenerated.coverage
+    before_approve = fl2va_record_bytes(scene)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=old_token,
+    )
+    assert scene.state(result)["enhancement_status"] == "stale"
+    assert len(transport.calls) == 4, "a stale approval spends nothing"
+    assert renderer.calls == [], "a stale approval admits nothing"
+    assert fl2va_record_bytes(scene) == before_approve
+
+    # Row: Approve -> 0 calls and exactly one admission (the render handoff).
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=pe.fl2va_approval_token(replaced),
+    )
+    assert len(transport.calls) == 4
+    assert len(renderer.calls) == 1, "one Approve is exactly one admission"
+    assert scene.state(result)["enhancement_status"] == "done"
+    assert fl2va_record_bytes(scene) == before_approve, "an admission writes no record"
+
+    # Row: a Validated clip whose checkpoint is missing -> 0 provider calls, then the
+    # renderer's own existing hard error on the render path (its full oracle is the render
+    # suite; here the accounting is asserted).
+    roster[0]["validated"] = True
+
+    def hard_error(instance, **kwargs):
+        raise RuntimeError(
+            "MiniMax H3 Extender: FL2VA clip 1 is marked Validated but its plan cache is "
+            "missing. Refusing to rerender a validated clip."
+        )
+
+    monkeypatch.setitem(NS, "_render_fl2va_enhanced", hard_error)
+    with pytest.raises(RuntimeError) as info:
+        scene.call(
+            mode="review_first",
+            generation_mode="fl2va",
+            transport=transport,
+            approval=pe.fl2va_approval_token(replaced),
+        )
+    assert "marked Validated" in str(info.value)
+    assert len(transport.calls) == 4, "a validated request never spends a provider call"
+    roster[0]["validated"] = False
+
+    # Row: Off performs no enhancement admission at all.  The one guarded call site skips
+    # the whole enabled path when the mode is Off (its own oracle:
+    # ``test_extend_takes_the_off_branch_only_when_the_mode_is_off``), and the Off+FL2VA
+    # combination is admitted by the scope gate rather than refused, so no admission, no
+    # provider request and no render can originate from an Off queue.
+    monkeypatch.setitem(NS, "_render_fl2va_enhanced", renderer)
+    admissions = len(renderer.calls)
+    calls = len(transport.calls)
+    assert (
+        _enhancement_scope_error(
+            mode="off",
+            generation_mode="fl2va",
+            motion_context=False,
+            run_mode="full_batch",
+            prompt_pack_connected=False,
+        )
+        is None
+    )
+    assert len(renderer.calls) == admissions
+    assert len(transport.calls) == calls
+
+
+def test_unlock_keeps_covered_approval_admittable(tmp_path, monkeypatch):
+    """Both lock/unlock branches: the toggle is free, a covered approval stays admittable."""
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    renderer = Fl2vaEnhancedRenderSpy()
+    monkeypatch.setitem(NS, "_render_fl2va_enhanced", renderer)
+    fingerprint = fl2va_fingerprint(clips)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    stored = fl2va_record(scene)
+    token = scene.state(result)["approval_token"]
+    assert token and stored.coverage == ("clip_1", "clip_2")
+    after_prepare = fl2va_record_bytes(scene)
+
+    # Lock a covered clip: the toggle alone costs 0 calls and 0 admissions.
+    clips[0]["validated"] = True
+    assert len(transport.calls) == 1
+    assert renderer.calls == []
+    assert fl2va_record_bytes(scene) == after_prepare
+
+    # A later Queue admits once and the entry is still covered.
+    result = scene.call(
+        mode="review_first", generation_mode="fl2va", transport=transport, approval=token
+    )
+    assert len(renderer.calls) == 1, "the locked clip's proposal still admits"
+    assert len(transport.calls) == 1, "an admission never spends a provider call"
+    assert fl2va_record_bytes(scene) == after_prepare
+
+    # Unlock: the clip is eligible again but the proposal still covers it, so the very
+    # same approval is still valid and admittable (1 admission, 0 provider calls).
+    clips[0]["validated"] = False
+    result = scene.call(
+        mode="review_first", generation_mode="fl2va", transport=transport, approval=token
+    )
+    assert len(renderer.calls) == 2
+    assert len(transport.calls) == 1
+    assert fl2va_record_bytes(scene) == after_prepare
+
+    # Only once the proposal no longer covers the eligible set does the approval refuse as
+    # incomplete: 0 admissions, 0 provider calls, and Prepare is required.  A third eligible
+    # clip appears on the timeline, which the stored record never covered.
+    scene.clips.append(
+        fx.jsonable_clips([fl2va_clip("clip_3", duration=4.75)])[0]
+    )
+    result = scene.call(
+        mode="review_first", generation_mode="fl2va", transport=transport, approval=token
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] in ("stale", "refused")
+    assert "incomplete" in state["enhancement_message"].lower()
+    assert "prepare" in state["enhancement_message"].lower()
+    assert len(renderer.calls) == 2, "an uncovered approval admits nothing"
+    assert len(transport.calls) == 1, "an uncovered approval spends nothing"
+    assert fl2va_record_bytes(scene) == after_prepare

@@ -42,6 +42,7 @@ import ast
 import builtins
 import functools
 import hashlib
+import hmac
 import http.server
 import inspect
 import json
@@ -150,6 +151,27 @@ ENHANCEMENT_FUNCTIONS = (
     "_enhancement_render_result",
     "_enhancement_render_decision",
     "_auto_admitted",
+    "_fl2va_approval_token",
+    "_fl2va_admission_values",
+    "_digest_matches",
+    "_fl2va_resume_inputs",
+    "_fl2va_plan_state",
+    "_fl2va_reason_class",
+    "_fl2va_stale_categories",
+    "_fl2va_terminal_ledger",
+    "_fl2va_terminal_marker",
+    "_fl2va_mark_terminal",
+    "_fl2va_resume_mark",
+    "_fl2va_resume_release",
+    "_fl2va_resume_finish",
+    "_fl2va_admission_recheck",
+    "_fl2va_snapshot_inputs",
+    "_fl2va_sampling_inputs",
+    "_fl2va_committed_clips",
+    "_fl2va_request_route",
+    "_fl2va_merged_publication",
+    "_fl2va_terminal_answer",
+    "_cross_store_match",
     "_resolve_enhancement_execution",
     "_resolve_fl2va_enhancement_execution",
     "_extend_enhanced",
@@ -167,6 +189,14 @@ ENHANCEMENT_ASSIGNMENTS = (
     "_AUTO_TERMINAL_FAILED",
     "_AUTO_TERMINAL_SUPERSEDED",
     "_AUTO_TERMINAL_MARKERS",
+    "_FL2VA_TERMINALS",
+    "_FL2VA_TERMINALS_MAX_OWNERS",
+    "_FL2VA_TERMINALS_MAX_TOKENS",
+    "_FL2VA_TERMINAL_INFLIGHT",
+    "_FL2VA_TERMINAL_FAILED",
+    "_FL2VA_TERMINAL_SUPERSEDED",
+    "_FL2VA_ADMITTABLE_STATES",
+    "_FL2VA_RESUMING",
 )
 
 #: The real module-level definitions the FL2VA renderer itself uses for timing.
@@ -182,6 +212,11 @@ FL2VA_RENDER_FUNCTIONS = (
     "_fl2va_expected_digest",
     "_fl2va_applied_mirror_rows",
     "_fl2va_mirror_applied_guides",
+    # CA-03 step 09: the immutable execution snapshot is written once, by the renderer,
+    # before the first sample; the same two pure helpers build the block and the view.
+    "_fl2va_write_execution_snapshot",
+    "_fl2va_snapshot_inputs",
+    "_fl2va_sampling_inputs",
 )
 
 #: The pure ``fl2va_engine`` names the renderer's reuse decision reads (step 07).  They are
@@ -1092,6 +1127,7 @@ class HostStandin:
         namespace = {
             "__builtins__": builtins,
             "Mapping": Mapping,
+            "hmac": hmac,
             "json": json,
             "re": re,
             "math": __import__("math"),
