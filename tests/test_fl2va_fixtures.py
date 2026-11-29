@@ -29,9 +29,11 @@ media, prompts, workflows or credentials.  Filesystem work uses ``tmp_path`` onl
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -297,6 +299,443 @@ def test_reuse_fixture_is_the_362_frame_clip_with_the_a5_rows():
     # The clone is detached from the shared roster.
     clip["guides"][0]["frame_idx"] = 1
     assert fx.fl2va_clips("both")[0]["guides"][0]["frame_idx"] == 114
+
+
+# --------------------------------------------------------------------------------------
+# 2b. the FL2VA attachment roster: request-level oracles (A1 / R1-B1)
+# --------------------------------------------------------------------------------------
+# The clip card's First/Last/guide images live on the clip payload and never in
+# ``local_refs`` or the shared reference strip, so before this fix a real Prepare composed a
+# *text-only* request: every fact's picture list came from the Ref2VA slots, which are empty
+# when no shared ref is set, and the provider authored the timed prompt blind to the very
+# images that pin the composition.
+#
+# Every assertion below is made at the request level - the production producer
+# (``_enhancement_fl2va_facts``), the production picture loader
+# (``_enhancement_request_images``) and the production request builder
+# (``pe.build_request_body``) - never on fixture arithmetic.
+def _fl2va_facts(host, clips):
+    """The production FL2VA facts for one roster (the producer under test)."""
+    return host.enhancement["_enhancement_fl2va_facts"](
+        clips=clips,
+        refs=(),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+        assignments=[],
+    )
+
+
+def _fl2va_request(host, clips, *, images=None):
+    """One production FL2VA request: facts -> payloads -> scene -> canonical body."""
+    facts = _fl2va_facts(host, clips)
+    loader = fx.LoaderSpy.from_images(
+        fx.SYNTHETIC_IMAGES if images is None else images
+    )
+    request_images = host.enhancement["_enhancement_request_images"](facts, loader=loader)
+    scene = host.enhancement["_enhancement_scene_request"](
+        brief="A synthetic attachment brief.",
+        system_prompt="Synthetic attachment system prompt.",
+        model="synthetic/attachment-model",
+        facts=facts,
+        images=request_images,
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        request_id="pe-fl2va-attachment-1",
+    )
+    requested = tuple(str(fact.get("id") or "") for fact in facts)
+    body = pe.build_request_body(scene, requested)
+    return facts, loader, scene, body
+
+
+def _request_parts(body):
+    """The user message's ordered parts (the request's one content list)."""
+    payload = json.loads(bytes(body).decode("utf-8"))
+    return payload["messages"][1]["content"]
+
+
+def _attached_images(body):
+    """``(label, data URL)`` per attached image, in attachment order."""
+    found = []
+    pending = None
+    for part in _request_parts(body):
+        kind = part.get("type")
+        if kind == "text":
+            match = re.fullmatch(r"Attached image (\S+):", str(part.get("text") or ""))
+            if match:
+                pending = match.group(1)
+        elif kind == "image_url":
+            found.append((pending, part["image_url"]["url"]))
+            pending = None
+    return found
+
+
+def _clip_lines(body):
+    """``clip id -> manifest line`` from the request's own main text part."""
+    text = next(
+        part["text"] for part in _request_parts(body) if part.get("type") == "text"
+    )
+    lines = {}
+    for line in str(text).splitlines():
+        if line.startswith("- clip_id="):
+            clip_id = line.split("clip_id=", 1)[1].split(" ", 1)[0]
+            lines[clip_id] = line
+    return lines
+
+
+def _field(line, name):
+    """One scalar ``name=value`` manifest field (``""`` when absent)."""
+    marker = " " + name + "="
+    if marker not in line:
+        return ""
+    return line.split(marker, 1)[1].split(" ", 1)[0]
+
+
+def _picture_image_map(line):
+    """``{picture ordinal: attached-image label}`` from one FL2VA manifest line."""
+    field = line.split(" picture_images=", 1)[1].split(" audio_slots_fixed=", 1)[0]
+    return {
+        int(slot): label for slot, label in re.findall(r"Picture (\d+)=(\S+?)(?:,|$)", field)
+    }
+
+
+def _guide_terms(line):
+    """The declared guide terms of one manifest line, in card order."""
+    value = line.split(" guides=", 1)[1] if " guides=" in line else ""
+    value = value.split(" guide_images=", 1)[0]
+    return [] if value in ("", "none") else value.split("; ")
+
+
+def _guide_image_terms(line):
+    """``[G<n>]=<label>`` pairs of one manifest line, from its ``guide_images`` member."""
+    if " guide_images=" not in line:
+        return []
+    value = line.split(" guide_images=", 1)[1]
+    return [term.strip() for term in value.split(",") if term.strip()]
+
+
+
+def _data_url(descriptor):
+    return "data:image/png;base64," + base64.b64encode(descriptor.data).decode("ascii")
+
+
+def _five_role_images():
+    """Five distinct synthetic descriptors, one per FL2VA role (First, Last, [G1..G3])."""
+    return {
+        name: fx.image_descriptor(
+            name, b"\x89PNG\r\n\x1a\nFL2VA-ROLE-" + name.encode("ascii")
+        )
+        for name in ("first", "last", "g1", "g2", "g3")
+    }
+
+
+def _five_role_clips(images):
+    """Clip 1 with a distinct First, Last and three distinct guide images; clip 2 text-only."""
+    clips = fx.fl2va_clips("both")
+    first = clips[0]
+    first["first_frame"] = images["first"]
+    first["last_frame"] = images["last"]
+    for row, name in zip(first["guides"], ("g1", "g2", "g3")):
+        row["frame"] = images[name]
+    second = clips[1]
+    second["first_frame"] = None
+    second["last_frame"] = None
+    second["guides"] = []
+    return clips
+
+
+def test_fl2va_facts_carry_the_card_roles_at_native_picture_ordinals(tmp_path):
+    with host_module.HostStandin(tmp_path) as host:
+        clips = fx.fl2va_clips("both")
+        facts = _fl2va_facts(host, clips)
+        image_a = fx.SYNTHETIC_IMAGES["A"].asset_id
+        # A is clip 1's First, its Last and its Fixed guide; clip 2's Last.
+        assert facts[0]["first"] is True and facts[0]["last"] is True
+        assert facts[0]["first_frame_asset"] == image_a
+        assert facts[0]["last_frame_asset"] == image_a
+        # The renderer tokenizes First then Last (fl2va_engine.py:1295-1307), so the native
+        # ordinals are 1 and 2.
+        assert facts[0]["pictures"] == [[1, image_a], [2, image_a]]
+        # Clip 2 is Last-only: a lone Last is the renderer's first token image, Picture 1.
+        assert facts[1]["first"] is False and facts[1]["last"] is True
+        assert facts[1]["first_frame_asset"] == ""
+        assert facts[1]["last_frame_asset"] == image_a
+        assert facts[1]["pictures"] == [[1, image_a]]
+        # The card imagery is never a Ref2VA slot: no shared ref was passed to the producer.
+        assert facts[0]["pictures"] != []
+
+
+def test_a_prepared_fl2va_scene_attaches_five_labelled_role_images(tmp_path):
+    images = _five_role_images()
+    clips = _five_role_clips(images)
+    with host_module.HostStandin(tmp_path) as host:
+        facts, loader, scene, body = _fl2va_request(host, clips, images=images)
+
+        attached = _attached_images(body)
+        assert [label for label, _url in attached] == [
+            "first_1",
+            "last_1",
+            "guide_1_1",
+            "guide_1_2",
+            "guide_1_3",
+        ]
+        # Exactly five image parts, one per distinct role image, each payload once.
+        assert len([part for part in _request_parts(body) if part.get("type") == "image_url"]) == 5
+        assert [url for _label, url in attached] == [
+            _data_url(images[name]) for name in ("first", "last", "g1", "g2", "g3")
+        ]
+        assert len({url for _label, url in attached}) == 5
+        # Each image is read once, by content identity, from its own role.
+        assert loader.calls == [
+            images[name].asset_id for name in ("first", "last", "g1", "g2", "g3")
+        ]
+        # The label immediately precedes its own image part.
+        parts = _request_parts(body)
+        for position, part in enumerate(parts):
+            if part.get("type") != "image_url":
+                continue
+            assert parts[position - 1]["type"] == "text"
+            assert parts[position - 1]["text"].startswith("Attached image ")
+
+        line = _clip_lines(body)["clip_1"]
+        # First and Last keep the clip's native picture ordinals ...
+        assert _field(line, "picture_slots") == "1,2"
+        assert _picture_image_map(line) == {1: "first_1", 2: "last_1"}
+        # ... the declared beats are unchanged ...
+        assert _guide_terms(line) == [
+            "id=g1 token=[G1] mode=fixed",
+            "id=g2 token=[G2] mode=pe",
+            "id=g3 token=[G3] mode=pe",
+        ]
+        # ... and every guide names its own attached image, never a picture ordinal.
+        assert _guide_image_terms(line) == [
+            "[G1]=guide_1_1",
+            "[G2]=guide_1_2",
+            "[G3]=guide_1_3",
+        ]
+        assert "Picture 3" not in line
+
+        # The second clip conditions on no image at all: a text-only clip line.
+        second = _clip_lines(body)["clip_2"]
+        assert _field(second, "picture_slots") == "none"
+        assert _field(second, "guides") == "none"
+        assert _guide_image_terms(second) == []
+        # The scene's own slot sets are the native ordinals only; a guide is not a slot.
+        assert [clip.picture_slots for clip in scene.clips] == [(1, 2), ()]
+
+
+def test_a_shared_identity_across_roles_and_clips_attaches_exactly_once(tmp_path):
+    with host_module.HostStandin(tmp_path) as host:
+        clips = fx.fl2va_clips("both")
+        facts, loader, scene, body = _fl2va_request(host, clips)
+
+        # A is clip 1's First, Last and g1, and clip 2's Last; B and C are guides.
+        attached = _attached_images(body)
+        assert [label for label, _url in attached] == ["first_1", "guide_1_2", "guide_1_3"]
+        assert [url for _label, url in attached] == [
+            _data_url(fx.SYNTHETIC_IMAGES[name]) for name in ("A", "B", "C")
+        ]
+        assert len(loader.calls) == 3
+
+        lines = _clip_lines(body)
+        # Both clips keep their own native ordinals even though the bytes are shared.
+        assert _picture_image_map(lines["clip_1"]) == {1: "first_1", 2: "first_1"}
+        assert _picture_image_map(lines["clip_2"]) == {1: "first_1"}
+        # Every guide of both clips names the one attachment its bytes resolve to.
+        assert _guide_image_terms(lines["clip_1"]) == [
+            "[G1]=first_1",
+            "[G2]=guide_1_2",
+            "[G3]=guide_1_3",
+        ]
+        assert _guide_image_terms(lines["clip_2"]) == [
+            "[G1]=guide_1_2",
+            "[G2]=guide_1_3",
+        ]
+        # The declared beats themselves stay byte-identical.
+        assert _guide_terms(lines["clip_1"]) == [
+            "id=g1 token=[G1] mode=fixed",
+            "id=g2 token=[G2] mode=pe",
+            "id=g3 token=[G3] mode=pe",
+        ]
+        # Four authored occurrences of A, one attachment.
+        assert [label for label, _url in attached].count("first_1") == 1
+        assert [clip.picture_slots for clip in scene.clips] == [(1, 2), (1,)]
+
+
+def test_the_composed_prompt_tags_name_only_attached_reference_pictures(tmp_path):
+    with host_module.HostStandin(tmp_path) as host:
+        _facts, _loader, scene, body = _fl2va_request(host, fx.fl2va_clips("both"))
+        text = bytes(body).decode("utf-8")
+        for label in {label for label, _url in _attached_images(body)}:
+            assert label in text
+
+        def answer(texts):
+            return pe.FL2VAAnswer(
+                entries=tuple(
+                    pe.FL2VAEntry(
+                        clip_id=clip.clip_id,
+                        integrated_multimodal_description=texts[clip.clip_id],
+                        overall_soundscape="",
+                        non_diegetic_music="",
+                        guide_frames=(),
+                    )
+                    for clip in scene.clips
+                ),
+                status="ok",
+                request_id=scene.request_id,
+            )
+
+        accepted = pe.validate_entries(
+            answer(
+                {
+                    "clip_1": "A synthetic beat. <Picture 1> then <Picture 2>.",
+                    "clip_2": "Close on <Picture 1>.",
+                }
+            ),
+            scene=scene,
+            requested_ids=("clip_1", "clip_2"),
+        )
+        assert [entry.clip_id for entry in accepted.entries] == ["clip_1", "clip_2"]
+        # No guide carries a picture ordinal, so <Picture 3> names no attached reference.
+        with pytest.raises(pe.ValidationError) as refused:
+            pe.validate_entries(
+                answer(
+                    {
+                        "clip_1": "A synthetic beat. <Picture 3>.",
+                        "clip_2": "Close on <Picture 1>.",
+                    }
+                ),
+                scene=scene,
+                requested_ids=("clip_1", "clip_2"),
+            )
+        assert refused.value.category == "tags"
+        assert "<Picture 3>" in refused.value.message
+
+
+def test_the_request_union_is_bounded_before_a_single_byte_is_read(tmp_path):
+    with host_module.HostStandin(tmp_path) as host:
+        clips = fx.fl2va_clips("both")[:1]
+        # The anchor and guide rows stay as authored; only the picture slots are widened, so
+        # the union under test is the guide images plus the picture slots.
+        clips[0]["first_frame"] = None
+        clips[0]["last_frame"] = None
+        facts = _fl2va_facts(host, clips)
+        limit = pe.max_request_images(len(facts))
+        assert limit == 9
+        guide_ids = [str(row.get("frame").asset_id) for row in facts[0]["guides"]]
+        assert len(guide_ids) == 3
+
+        # Seven picture slots plus the clip's three guide images: a ten-identity union.
+        over_pictures = ["asset-%02d" % index for index in range(1, 8)]
+        over_union = guide_ids + over_pictures
+        assert len(over_union) == len(set(over_union)) == 10
+        facts[0]["pictures"] = [
+            [index, identity] for index, identity in enumerate(over_pictures, start=1)
+        ]
+
+        loader = fx.LoaderSpy({identity: b"synthetic-image" for identity in over_union})
+        with pytest.raises(pe.PreflightError) as refused:
+            host.enhancement["_enhancement_request_images"](facts, loader=loader)
+        assert loader.calls == [], "the over-bound request read image bytes before refusing"
+        assert refused.value.category == "payload"
+        assert "at most 9" in refused.value.message
+        assert "distinct images" in refused.value.message
+
+        # The boundary itself is accepted, and every identity is read exactly once.
+        at_bound_pictures = over_pictures[:6]
+        at_bound_union = guide_ids + at_bound_pictures
+        assert len(at_bound_union) == limit
+        facts[0]["pictures"] = [
+            [index, identity] for index, identity in enumerate(at_bound_pictures, start=1)
+        ]
+        at_bound = fx.LoaderSpy({identity: b"synthetic-image" for identity in at_bound_union})
+        payloads = host.enhancement["_enhancement_request_images"](
+            facts, loader=at_bound
+        )
+        assert len(payloads) == limit
+        # The union is scene-ordered: the clip card's guide images, then the picture slots.
+        assert [payload.asset_id for payload in payloads] == at_bound_union
+        assert at_bound.calls == at_bound_union
+
+
+def test_an_image_with_no_identity_is_refused_instead_of_silently_dropped(tmp_path):
+    with host_module.HostStandin(tmp_path) as host:
+        # (a) A First source with no content identity: the anchor must never vanish.
+        anonymous_first = fx.fl2va_clips("both")
+        anonymous_first[0]["first_frame"] = {"original_name": "opaque-first.png"}
+        facts = _fl2va_facts(host, anonymous_first)
+        assert facts[0]["first"] is True
+        with pytest.raises(pe.EnhancementError) as refused:
+            host.enhancement["_enhancement_request_images"](
+                facts, loader=fx.LoaderSpy.from_images(fx.SYNTHETIC_IMAGES)
+            )
+        assert refused.value.category == "media"
+        assert "clip 1" in refused.value.message
+        assert "First" in refused.value.message
+
+        # (b) A guide image with no content identity: the guide beat loses its image.
+        anonymous_guide = fx.fl2va_clips("both")
+        anonymous_guide[0]["first_frame"] = None
+        anonymous_guide[0]["last_frame"] = None
+        anonymous_guide[0]["guides"][1]["frame"] = {"original_name": "opaque-guide.png"}
+        facts = _fl2va_facts(host, anonymous_guide)
+        with pytest.raises(pe.EnhancementError) as refused:
+            host.enhancement["_enhancement_request_images"](
+                facts, loader=fx.LoaderSpy.from_images(fx.SYNTHETIC_IMAGES)
+            )
+        assert refused.value.category == "media"
+        assert "clip 1" in refused.value.message
+        assert "g2" in refused.value.message
+
+
+def test_the_a3_host_prepare_sends_the_clip_card_attachments(tmp_path):
+    """The A3 host's real Prepare (the lane's Python half) carries the card imagery."""
+    import fl2va_a3_host
+
+    with fl2va_a3_host.A3Host(tmp_path) as host:
+        view = host.authored()
+        payload = {
+            "prompt": {
+                str(view["owner"]): {
+                    "class_type": "MiniMaxH3Extender",
+                    "inputs": {
+                        "generation_mode": "fl2va",
+                        "enhancement_mode": "review_first",
+                        "motion_context": False,
+                        "run_mode": "full_batch",
+                        "clips_json": str(view["clips_json"]),
+                        "scene_brief": str(view["brief"]),
+                        "enhancement_system_prompt": str(view["system_prompt"]),
+                        "enhancement_model": str(view["model"]),
+                        "enhancement_approval": json.dumps(
+                            host.carrier("prepare"), sort_keys=True
+                        ),
+                    },
+                },
+            },
+            "client_id": "fl2va-attachment-roster",
+        }
+        row = host.submit(payload)
+        assert row["status"] == "ready", row["error"]
+        assert row["provider_calls"] == 1
+        body = json.loads(row["request"]["body_text"])
+        parts = body["messages"][1]["content"]
+        images = [part for part in parts if part["type"] == "image_url"]
+        labels = [
+            part["text"]
+            for part in parts
+            if part["type"] == "text" and part["text"].startswith("Attached image ")
+        ]
+        # The canonical roster's card imagery: A (First/Last/guide g1), B and C (guides).
+        assert len(images) == 3, "the A3 Prepare sent no clip card imagery"
+        assert labels == [
+            "Attached image first_1:",
+            "Attached image guide_1_2:",
+            "Attached image guide_1_3:",
+        ]
+        text = body["messages"][1]["content"][0]["text"]
+        assert "picture_images=Picture 1=first_1, Picture 2=first_1" in text
+        assert "guide_images=[G1]=first_1, [G2]=guide_1_2, [G3]=guide_1_3" in text
 
 
 # --------------------------------------------------------------------------------------

@@ -33,7 +33,6 @@ import shutil
 import subprocess
 import time
 import uuid
-import weakref
 import zipfile
 from collections.abc import Mapping
 import numpy as np
@@ -5608,13 +5607,18 @@ def _enhancement_fl2va_facts(
     standalone_audio_plan,
     assignments,
 ):
-    """The FL2VA facts: the shared slot facts plus timing, raw guide rows and anchor presence.
+    """The FL2VA facts: the shared slot facts plus timing, guide rows and the card imagery.
 
     Per clip it adds ``frame_count`` - the **same** ``_duration_to_frames`` call the run uses
     (``extender.py:7162``), never a re-derived arithmetic - the persisted guide rows in card
     order **without coercion** (shape validation belongs to the guide-row step; the producer
-    never repairs a row into a legal-looking one) and the First/Last presence facts the
-    schedule pass needs.  It decodes nothing and reads no media byte.
+    never repairs a row into a legal-looking one), the First/Last presence facts the schedule
+    pass needs, and the **attachment roster**: each clip's First/Last content identity and its
+    guide-frame identities beside the native picture ordinals those anchors own.  That is what
+    puts the clip card's own imagery in the request; before it, an FL2VA Prepare attached only
+    the Ref2VA shared/local reference pictures - which the FL2VA conditioner never receives -
+    and a shipped graph with no shared ref sent a text-only request.  It decodes nothing and
+    reads no media byte.
     """
     facts = _enhancement_slot_facts(
         clips=clips,
@@ -5637,8 +5641,33 @@ def _enhancement_fl2va_facts(
         fact["guides"] = [
             dict(row) for row in (data.get("guides") or ()) if isinstance(row, Mapping)
         ]
-        fact["first"] = data.get("first_frame") is not None
-        fact["last"] = data.get("last_frame") is not None
+        first_frame = data.get("first_frame")
+        last_frame = data.get("last_frame")
+        fact["first"] = first_frame is not None
+        fact["last"] = last_frame is not None
+        fact["first_frame_asset"] = (
+            (_enhancement_ref_identity(first_frame) or _enhancement_media_identity(first_frame) or "")
+            if fact["first"]
+            else ""
+        )
+        fact["last_frame_asset"] = (
+            (_enhancement_ref_identity(last_frame) or _enhancement_media_identity(last_frame) or "")
+            if fact["last"]
+            else ""
+        )
+        # The picture slots an FL2VA clip conditions on are exactly its card anchors, at the
+        # **native** ordinals the renderer itself uses: ``fl2va_engine.py:1295-1307`` appends
+        # First then Last to ``clip.tokenize(..., images=...)``, so First is <Picture 1>, Last
+        # is <Picture 2>, and a lone Last is <Picture 1>.  A guide is appended as a keyframe
+        # after tokenizing, so it never gets an ordinal.  Ref2VA reference pictures are not
+        # carried: the FL2VA conditioner receives none, so naming their slots would authorize
+        # <Picture N> tags the renderer can never honour.
+        pictures = []
+        if fact["first_frame_asset"]:
+            pictures.append([1, fact["first_frame_asset"]])
+        if fact["last_frame_asset"]:
+            pictures.append([2 if fact["first"] else 1, fact["last_frame_asset"]])
+        fact["pictures"] = pictures
     return facts
 
 
@@ -5683,21 +5712,65 @@ def _enhancement_fl2va_authored_inputs(*, mode, brief, system_prompt, model, cli
 def _enhancement_request_images(facts, *, loader):
     """The bounded, deduplicated picture payloads for one request.
 
-    Only picture slots at least one clip actually conditions on are loaded, each distinct
-    content identity once, in scene order, capped at ``pe.max_request_images(len(facts))``
-    (nine logical picture slots per generation, not per request).  No video or audio byte is
-    ever read or transmitted.
+    The union covers **every** image the request will send, in scene order: each clip's card
+    First and Last sources at their native picture ordinals, the FL2VA guide images in card
+    order, and the Ref2VA picture slots.  Every distinct content identity is read once, so an
+    image shared across roles or clips still attaches exactly once.
+
+    Two refusal rules replace the old silent behaviour: a declared image whose descriptor
+    carries no content identity is a named ``media`` refusal (it can never quietly vanish
+    from the request), and a union beyond ``pe.max_request_images(len(facts))`` is a named
+    ``payload`` refusal raised **before a single byte is read** - the request is never
+    truncated to fit.  No video or audio byte is ever read or transmitted.
     """
     identities = []
     seen = set()
-    for fact in facts or ():
-        for _slot, identity in (fact.get("pictures") or ()):
-            key = str(identity or "")
-            if key and key not in seen:
-                seen.add(key)
-                identities.append(key)
+
+    def _remember(identity):
+        key = str(identity or "")
+        if key and key not in seen:
+            seen.add(key)
+            identities.append(key)
+
+    for index, fact in enumerate(facts or ()):
+        data = fact if isinstance(fact, Mapping) else {}
+        first_asset = str(data.get("first_frame_asset") or "")
+        last_asset = str(data.get("last_frame_asset") or "")
+        if data.get("first") and not first_asset:
+            raise pe.EnhancementError(
+                "media",
+                f"MiniMax H3 Extender: clip {index + 1}'s First frame has no reference "
+                "identity, so prompt enhancement cannot attach it.",
+            )
+        if data.get("last") and not last_asset:
+            raise pe.EnhancementError(
+                "media",
+                f"MiniMax H3 Extender: clip {index + 1}'s Last frame has no reference "
+                "identity, so prompt enhancement cannot attach it.",
+            )
+        _remember(first_asset)
+        _remember(last_asset)
+        for position, row in enumerate(data.get("guides") or (), start=1):
+            if not isinstance(row, Mapping) or row.get("frame") is None:
+                continue
+            identity = _enhancement_fl2va_frame_identity(row)
+            if not identity:
+                guide = str(row.get("guide_id") or "").strip() or f"row {position}"
+                raise pe.EnhancementError(
+                    "media",
+                    f"MiniMax H3 Extender: clip {index + 1}'s guide {guide} has no reference "
+                    "identity, so prompt enhancement cannot attach it.",
+                )
+            _remember(identity)
+        for _slot, identity in (data.get("pictures") or ()):
+            _remember(identity)
+
+    limit = pe.max_request_images(len(facts or ()))
+    if len(identities) > limit:
+        raise pe.image_bound_error(len(identities), len(facts or ()))
+
     images = []
-    for index, identity in enumerate(identities[: pe.max_request_images(len(facts or ()))]):
+    for index, identity in enumerate(identities):
         try:
             data = loader(identity)
         except Exception:
@@ -5739,11 +5812,15 @@ def _enhancement_scene_request(
     never reaches the wire: the payload builder turns it into an opaque ordinal label.
 
     ``schema_id``/``request_id`` are the FL2VA declarations and stay empty on the Ref2VA path;
-    a FL2VA fact list additionally populates each clip's aligned ``frame_count`` and its
-    ordered ``GuideRow`` values, while a Ref2VA fact list passes nothing (a zero count and no
-    rows), so every Ref2VA fingerprint, proposal identity and request body is unchanged.
+    a FL2VA fact list additionally populates each clip's aligned ``frame_count``, its ordered
+    ``GuideRow`` values and the card First/Last content identities (the guideline for the
+    request's attachment roster), while a Ref2VA fact list passes nothing (a zero count, no
+    rows and no anchors), so every Ref2VA fingerprint, proposal identity and request body is
+    unchanged.
     """
     clips = []
+    fl2va = str(schema_id or "") == pe.FL2VA_SCHEMA_ID
+    clip_type = pe.Fl2vaRequestClip if fl2va else pe.RequestClip
     for fact in facts or ():
         data = fact if isinstance(fact, Mapping) else {}
         clip_id = str(data.get("id") or "")
@@ -5758,8 +5835,16 @@ def _enhancement_scene_request(
             for row in (data.get("guides") or ())
             if isinstance(row, Mapping)
         )
+        extra = (
+            {
+                "first_frame_asset": str(data.get("first_frame_asset") or ""),
+                "last_frame_asset": str(data.get("last_frame_asset") or ""),
+            }
+            if fl2va
+            else {}
+        )
         clips.append(
-            pe.RequestClip(
+            clip_type(
                 clip_id=clip_id,
                 label=str(data.get("name") or "") or clip_id,
                 duration_seconds=float(data.get("duration") or 0.0),
@@ -5769,6 +5854,7 @@ def _enhancement_scene_request(
                 picture_assets=tuple(str(identity or "") for _slot, identity in pictures),
                 frame_count=int(data.get("frame_count") or 0),
                 guides=guides,
+                **extra,
             )
         )
     return pe.SceneRequest(
@@ -7417,8 +7503,9 @@ def _resolve_fl2va_enhancement_execution(
 
     The order is the contract.  (0) An **approval** is admitted with zero network access, zero
     writes and no render unless the submitted digest is the current head's revision-bound
-    token and every eligible clip is covered; a resume is resolved against its persisted
-    snapshot the same way.  (1) The **pre-request** authored/feasibility pass runs before
+    token, the head's authored fingerprint is the one these inputs recompute, and every
+    eligible clip is covered; a resume is resolved against its persisted snapshot the same way.
+    (1) The **pre-request** authored/feasibility pass runs before
     anything stateful, so an infeasible authored schedule sends zero requests.  (2) The
     carried head claim is resolved under the one non-evictable per-owner transaction: the
     typed ``revision``/``fingerprint`` pair is required (a FL2VA enhancement action is a typed
@@ -7536,6 +7623,19 @@ def _resolve_fl2va_enhancement_execution(
         }
 
     def render_decision(record, message, *, admission=None, resume=None):
+        # The approved indices carry the image identity each one was approved with: the
+        # handoff's ``_fl2va_enhanced_bundle`` refuses an index approved for a different
+        # guide image, so a replaced image can never inherit the old index.
+        applied_frames = {}
+        for entry in record.entries:
+            assets = {str(row.guide_id): str(row.frame_asset) for row in entry.guides}
+            applied_frames[str(entry.clip_id)] = {
+                str(guide_id): {
+                    "frame_idx": int(resolved_index),
+                    "image_id": assets.get(str(guide_id), ""),
+                }
+                for guide_id, resolved_index in (entry.guide_frames or ())
+            }
         decision = {
             "kind": "render",
             "payload": payload("done", message, proposal=record, record=record),
@@ -7543,13 +7643,7 @@ def _resolve_fl2va_enhancement_execution(
             "applied_prompts": {
                 str(entry.clip_id): str(entry.prompt) for entry in record.entries
             },
-            "applied_guide_frames": {
-                str(entry.clip_id): {
-                    str(guide_id): int(resolved_index)
-                    for guide_id, resolved_index in (entry.guide_frames or ())
-                }
-                for entry in record.entries
-            },
+            "applied_guide_frames": applied_frames,
         }
         if admission is not None:
             decision["admission"] = dict(admission)
@@ -7559,9 +7653,12 @@ def _resolve_fl2va_enhancement_execution(
 
     # (0a) An approval is resolved with zero network access and zero writes: it is admitted
     # only for the exact current head triple (D-11), read and compared inside the same
-    # per-owner operation, and only while the plan is admittable and every eligible clip is
-    # covered.  An approval issued by the other mode's review is refused as a cross-mode
-    # replay (A7.b) instead of an ordinary stale approval.
+    # per-owner operation, and only while the plan is admittable, every eligible clip is
+    # covered, and the head's authored fingerprint is the one these authored inputs
+    # recompute.  The fingerprint term is not implied by the token: a guide image replaced
+    # or a duration changed under the same ids leaves the head triple intact (nothing
+    # advances it) while the review's text and indices were authored for the old inputs, so
+    # without this comparison that approval would render against changed inputs.
     if carrier_kind == "approval":
         carried = str(carrier_view.get("identity") or "")
         try:
@@ -7575,6 +7672,7 @@ def _resolve_fl2va_enhancement_execution(
                 admitted = (
                     record is not None
                     and _digest_matches(carried, _fl2va_admission_values(record))
+                    and str(record.fingerprint) == fingerprint
                     and bool(record.entries)
                     and str(record.action_state) in _FL2VA_ADMITTABLE_STATES
                     and set(eligible) <= covered
@@ -8061,10 +8159,19 @@ def _fl2va_enhanced_bundle(*, clips, applied_prompts, applied_guide_frames):
     ``{clip_id: {"prompt": <approved text>, "guides": {<guide key>: <resolved index>}}}`` in
     card order.  It is a refusal - never a fallback - when an admitted clip the render must
     condition on has no approved prompt, when a declared movable guide row has no applied
-    index, or when two rows of one clip resolve to the same guide key (an ambiguous bundle
-    could silently render a different schedule).  A Validated clip is a hard reuse, so it is
-    never conditioned and needs no entry.  The authored prompt, guide rows and saved workflow
-    are only read here, never written.
+    index, when an applied index belongs to a guide image other than the one the review was
+    published with, or when two rows of one clip resolve to the same guide key (an ambiguous
+    bundle could silently render a different schedule).  A Validated clip is a hard reuse, so
+    it is never conditioned and needs no entry.  The authored prompt, guide rows and saved
+    workflow are only read here, never written.
+
+    An applied index is keyed to the row's **current ownership**: a row that is Fixed is its
+    authored index by construction (the authored value was pinned when it was switched), so a
+    Fixed row never inherits a value approved for the movable ownership it had when the review
+    was published - that value was the provider's choice and may never become a Fixed frame.
+    A movable row's approved value carries the image identity it was approved with; when the
+    handoff supplies one, an index approved for a different image can never condition on the
+    replaced one.
     """
     prompts = applied_prompts if isinstance(applied_prompts, Mapping) else {}
     frames = applied_guide_frames if isinstance(applied_guide_frames, Mapping) else {}
@@ -8096,65 +8203,106 @@ def _fl2va_enhanced_bundle(*, clips, applied_prompts, applied_guide_frames):
                     f"'{clip_id}' share the guide identity '{key}', so the approved indices "
                     "cannot be attributed; refusing to render an ambiguous schedule.",
                 )
-            fixed = str(row.get("timing_mode") or "").strip() == "fixed"
+            authored = int(row.get("frame_idx", 0) or 0)
+            if str(row.get("timing_mode") or "").strip() == "fixed":
+                # A Fixed row is pinned to its authored index by construction, so the
+                # approved schedule and the card agree; only a movable row is refused.
+                resolved[key] = authored
+                continue
             value = applied_rows.get(key)
             if value is None:
-                if fixed:
-                    # A Fixed row is pinned to its authored index by construction, so the
-                    # approved schedule and the card agree; only a movable row is refused.
-                    resolved[key] = int(row.get("frame_idx", 0) or 0)
-                    continue
                 raise pe.ConfigurationError(
                     "configuration",
                     "MiniMax H3 Extender: the approved FL2VA enhancement carries no applied "
                     f"frame index for guide '{key}' of clip '{clip_id}', so this render would "
                     "fall back to the authored frame index.",
                 )
-            if isinstance(value, bool) or not isinstance(value, int):
+            approved_image = None
+            if isinstance(value, Mapping):
+                index_value = value.get("frame_idx")
+                identity = value.get("image_id")
+                if isinstance(identity, str) and identity:
+                    approved_image = identity
+            else:
+                index_value = value
+            if isinstance(index_value, bool) or not isinstance(index_value, int):
                 raise pe.ConfigurationError(
                     "configuration",
                     "MiniMax H3 Extender: the approved FL2VA enhancement carries a non-integer "
                     f"applied frame index for guide '{key}' of clip '{clip_id}'.",
                 )
-            resolved[key] = int(value)
+            if approved_image is not None:
+                current_image = _fl2va_frame_asset_identity(row.get("frame"))
+                if approved_image.strip().lower() != str(current_image or "").strip().lower():
+                    raise pe.ConfigurationError(
+                        "configuration",
+                        "MiniMax H3 Extender: the approved FL2VA enhancement carries a frame "
+                        f"index for guide '{key}' of clip '{clip_id}' that was approved with a "
+                        "different guide image; prepare the scene again.",
+                    )
+            resolved[key] = int(index_value)
         bundle[clip_id] = {"prompt": prompt, "guides": resolved}
     return bundle
 
 
-# The process-wide registry that makes a host object's identity stable while it keeps
-# participating.  ``id()`` is deliberately not used: an address can be reused by a later
-# object, which a shared token would turn into a false match.
-_FL2VA_PARTICIPANT_IDENTITIES = weakref.WeakKeyDictionary()
-_FL2VA_PARTICIPANT_SEQUENCE = [0]
+#: The documented stable identity markers one participating MODEL/CLIP/VAE may carry, in
+#: precedence order.  The only identity that both survives a process restart *and* still
+#: describes the weights is a content identity the loader computed for the exact checkpoint it
+#: read, so this build reads that value back instead of inventing one.  A marker holds the
+#: value (a content digest, a digest-prefixed name, an integer) and is never a property that
+#: computes it on read: the identity is probed once per clip per render.
+_FL2VA_PARTICIPANT_IDENTITY_MARKERS = (
+    "fl2va_identity",
+    "content_identity",
+    "content_hash",
+    "checkpoint_hash",
+    "file_hash",
+    "sha256",
+)
+
+
+def _fl2va_participant_marker_identity(value):
+    """The first documented content marker one participant carries, or ``None``."""
+    for marker in _FL2VA_PARTICIPANT_IDENTITY_MARKERS:
+        try:
+            found = getattr(value, marker)
+        except Exception:
+            continue
+        if isinstance(found, bool):
+            continue
+        if isinstance(found, str):
+            text = found.strip()
+            if text:
+                return f"{marker}:{text}"
+        elif isinstance(found, int):
+            return f"{marker}:{found}"
+    return None
 
 
 def _fl2va_participant_identity(value):
     """A stable identity for one participating MODEL/CLIP/VAE, or ``None`` when unknown.
 
-    A plain JSON value is its own identity.  A host object is keyed by an opaque token
-    minted the first time this process sees *that object* and held weakly, so the token is
-    stable for as long as the object participates and is never handed to a different
-    object.  An object this process cannot key (unhashable, not weak-referenceable) is
-    ``None``: the digest then mints a per-call sentinel, so unknown identity is a miss.
-    A restart mints fresh tokens, so a digest stored by an earlier process mismatches - a
-    conservative miss, never a false reuse.
+    A plain JSON value is its own identity: ``"standin-h3-model"`` means the same thing in
+    every process, so a digest stored by an earlier process still describes that participant.
+
+    A host object is identified only by a content marker it carries
+    (:data:`_FL2VA_PARTICIPANT_IDENTITY_MARKERS` - the identity its loader computed for the
+    checkpoint it read), so the same checkpoint keeps the same identity across a restart while
+    a replaced checkpoint gets a different one.  A content marker is injective by contract:
+    two different checkpoints that share one marker have the same content identity.
+
+    An object that carries no such marker is **unknown** and returns ``None``: the digest then
+    mints a per-call sentinel, so the clip is a miss in this process and after a restart.  A
+    per-process token is deliberately never minted here.  The previous scheme numbered the
+    first objects each process saw (``object:1``, ``object:2``, ...), so a restarted process
+    minted the same tokens for *different* weights, and a stored digest matched a checkpoint
+    that no longer described them.
     """
     if value is None:
         return None
     if isinstance(value, (str, int, float, bool)):
         return json.dumps(value, sort_keys=True)
-    try:
-        token = _FL2VA_PARTICIPANT_IDENTITIES.get(value)
-    except TypeError:
-        return None
-    if token is None:
-        _FL2VA_PARTICIPANT_SEQUENCE[0] += 1
-        token = f"object:{_FL2VA_PARTICIPANT_SEQUENCE[0]}"
-        try:
-            _FL2VA_PARTICIPANT_IDENTITIES[value] = token
-        except TypeError:
-            return None
-    return token
+    return _fl2va_participant_marker_identity(value)
 
 
 def _fl2va_frame_asset_identity(descriptor):
@@ -8219,8 +8367,9 @@ def _fl2va_expected_digest(
     It is computed from the exact inputs the render itself will use (the approved text and
     resolved indices when an enhanced handoff supplies them, the authored ones otherwise)
     and is deliberately total: a term the renderer cannot vouch for - an unreadable index,
-    an uncoercible seed - yields ``None``, which can only ever be a miss.  It never raises,
-    so it can never abort a render to avoid sampling.
+    an uncoercible seed, a participating model/encoder/VAE with no stable content identity -
+    yields ``None``, which can only ever be a miss.  It never raises, so it can never abort a
+    render to avoid sampling.
     """
     try:
         cfg = clip_cfg if isinstance(clip_cfg, Mapping) else {}
@@ -8454,6 +8603,15 @@ def _fl2va_guide_mode_toggle(cache_root, owner_id, context, *, project_token=Non
     authored value **only** when the pin actually captured a frame different from the
     authored one, so the browser adopts a value only when there is one.
 
+    A changed fingerprint is an ownership change of the clip that would be conditioned on, so
+    it also **invalidates** the reviewed proposal: the affected clip's entry and its coverage
+    are dropped in the same atomic advance and the head is stamped ``stale`` (unless it was
+    already ``idle``/``stale``).  Carrying the pre-toggle entry would let a later Prepare
+    report it ``ready`` for zero calls, and a later approval condition a now-Fixed row on the
+    index the provider chose while the row was PE - a proposed value becoming a Fixed frame.
+    The pinned value reaches the published review through the browser's adopted authored
+    index, never by rewriting the entry that belongs to the other ownership.
+
     A context whose ``revision`` is not the current head, or whose row, authored value or
     image identity is no longer the stored one, writes nothing, answers ``changed: false``
     and adopts nothing: a late reply from an earlier toggle can never overwrite a later
@@ -8585,43 +8743,34 @@ def _fl2va_guide_mode_toggle(cache_root, owner_id, context, *, project_token=Non
             if str(record.fingerprint) == values["fingerprint"]:
                 # An unchanged fingerprint is current in content: no write and no fence move.
                 return answer(False, record.head_revision, record.record_identity, updates)
-            if pinned != values["authored"]:
-                guides = tuple(
-                    pe.Fl2vaGuideEntry(
-                        guide_id=guide.guide_id,
-                        frame_asset=guide.frame_asset,
-                        authored_frame_idx=(
-                            int(pinned)
-                            if str(guide.guide_id) == values["guide_id"]
-                            else guide.authored_frame_idx
-                        ),
-                        timing_mode=guide.timing_mode,
-                    )
-                    for guide in entry.guides
-                )
-                replaced_entry = pe.Fl2vaEntry(
-                    clip_id=entry.clip_id,
-                    prompt=entry.prompt,
-                    guides=guides,
-                    frame_count=entry.frame_count,
-                    guide_frames=entry.guide_frames,
-                )
-                base = dataclasses.replace(
-                    record,
-                    entries=tuple(
-                        replaced_entry if str(item.clip_id) == values["clip_id"] else item
-                        for item in record.entries
-                    ),
-                )
-            else:
-                base = record
+            # A guide-ownership toggle changes what the clip would condition on, so the
+            # reviewed proposal stops being the review of the authored state.  The affected
+            # clip's entry **and** its coverage are dropped in the same atomic advance, and a
+            # head that still described a current proposal is stamped ``stale``: a later
+            # Prepare must re-resolve that clip through one request (merge) instead of
+            # reporting the pre-toggle review ready for zero calls, and an approval taken for
+            # the pre-toggle review is refused as out of date with its change categories.  The
+            # pinned value (if any) is adopted by the browser as the row's authored index; it
+            # is never written back into the entry that belongs to the other ownership.
+            invalidated = tuple(
+                item for item in record.entries if str(item.clip_id) != values["clip_id"]
+            )
+            remaining_coverage = tuple(
+                item for item in record.coverage if str(item) != values["clip_id"]
+            )
             advanced = pe.advance_fl2va_head(
-                base,
+                dataclasses.replace(
+                    record, entries=invalidated, coverage=remaining_coverage
+                ),
                 mode=record.mode,
                 schema_id=record.schema_id,
                 fingerprint=values["fingerprint"],
-                coverage=record.coverage,
-                action_state=record.action_state,
+                coverage=remaining_coverage,
+                action_state=(
+                    "stale"
+                    if str(record.action_state) not in ("idle", "stale")
+                    else str(record.action_state)
+                ),
             )
             if int(advanced.head_revision) == int(record.head_revision):
                 return answer(False, record.head_revision, record.record_identity, updates)
@@ -11653,13 +11802,29 @@ def _fl2va_state_declaration(cache_root, body):
             if str(record.fingerprint) == str(fingerprint):
                 # An unchanged fingerprint is current in content: no write and no fence move.
                 return 200, _fl2va_state_payload(record, changed=False)
+            # A declaration is the only arrival an authored edit has, and its body carries no
+            # clip attribution (the seven declared members are owner, project, declaration id,
+            # sequence, revision, fingerprint and action state).  The change it describes
+            # therefore covers the whole fingerprint - every clip it names - so the advance
+            # drops **every** entry and the coverage together with the old fingerprint.  A
+            # Prepare can then never report a review authored for the previous inputs as ready
+            # for zero calls: it must re-resolve the scene through one request.  A head that
+            # still described a current proposal is stamped ``stale`` in the same atomic write,
+            # so it is not admittable either, and an approval taken for those entries is stale
+            # (the record identity moved with the advance).  The committed applied frames are
+            # untouched: they live in the manifest and describe pixels a previous render really
+            # conditioned on.
+            presented = (
+                str(record.action_state) in pe.FL2VA_ADMITTABLE_STATES
+                or action_state in pe.FL2VA_ADMITTABLE_STATES
+            )
             advanced = pe.advance_fl2va_head(
-                record,
+                pe.fl2va_record_invalidated(record),
                 mode="fl2va",
                 schema_id=pe.FL2VA_SCHEMA_ID,
                 fingerprint=fingerprint,
-                coverage=record.coverage,
-                action_state=action_state,
+                coverage=(),
+                action_state="stale" if presented else action_state,
                 last_declaration_seq=sequence,
             )
             pe.write_fl2va_record(cache_root, owner_id, advanced)

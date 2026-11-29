@@ -53,6 +53,18 @@ The failures were behavioural, not only missing names:
   per-clip/per-guide payload rows did not exist;
 * the guide-toggle route answered ``400 Missing or invalid declaration id`` because no toggle
   declaration shape was carried on the internal state route.
+
+**CA-03 code-review repair R1-B3 - RED recorded before the fix** (``python -m pytest
+tests/test_fl2va_guide_rows.py -q -k "toggle or bundle or conditions"``): 4 failed, on three
+distinct concrete assertions, and every one of them is the render this repair forbids:
+
+* ``assert 'ready' == 'stale'`` (twice - PE -> Fixed and Fixed -> PE): the toggle advanced the
+  head but left the pre-toggle review ``ready`` and its entry/coverage in place, so the head
+  stayed admittable over entries authored for the other ownership;
+* ``assert {'g1': 114, 'g2': 130, 'g3': 264} == {'g1': 114, 'g2': 131, 'g3': 264}``: the
+  approved bundle preferred the pre-toggle applied PE index for a row that is now Fixed;
+* ``assert (114, 130, 264) == (114, 131, 264)`` at the conditioner spy: the real renderer
+  conditioned the now-Fixed row on the provider's 130 instead of the authored 131.
 """
 
 from __future__ import annotations
@@ -806,7 +818,10 @@ def test_pin_uses_applied_frame_only(tmp_path):
     stored = pe.read_fl2va_record(tmp_path, OWNER)
     assert stored.head_revision == 1
     assert stored.fingerprint == FP_B
-    assert _authored_value(tmp_path) == 130
+    # R1-B3: the captured 130 is handed to the browser (which makes it the row's authored
+    # index) - it is never written back into the reviewed pre-toggle entry, because that
+    # entry belongs to the other ownership and is invalidated by the same advance.
+    assert stored.entries == () and stored.action_state == "stale"
 
     # With no applied value the authored 131 is preserved and nothing is adopted.
     _store(tmp_path, _record(entries=(entry,)))
@@ -814,7 +829,7 @@ def test_pin_uses_applied_frame_only(tmp_path):
     status, response = toggle(tmp_path, OWNER, _context())
     assert status == 200
     assert response["guide_updates"] == []
-    assert _authored_value(tmp_path) == 131
+    assert pe.read_fl2va_record(tmp_path, OWNER).entries == ()
 
     # An interrupted batch (no committed descriptor for that clip) writes no pin.
     _store(tmp_path, _record(entries=(entry,)))
@@ -824,7 +839,7 @@ def test_pin_uses_applied_frame_only(tmp_path):
     )
     status, response = toggle(tmp_path, OWNER, _context())
     assert status == 200 and response["guide_updates"] == []
-    assert _authored_value(tmp_path) == 131
+    assert pe.read_fl2va_record(tmp_path, OWNER).entries == ()
 
     # A different image on a reused row writes no pin.
     _store(tmp_path, _record(entries=(entry,)))
@@ -856,6 +871,158 @@ def test_pin_uses_applied_frame_only(tmp_path):
     assert response["changed"] is False
     assert response["guide_updates"] == [], "a late reply handed the browser a value to adopt"
     assert pe.fl2va_record_path(tmp_path, OWNER).read_bytes() == before
+
+
+# --------------------------------------------------------------------------------------
+# scenario 4a: a toggle that changes the render invalidates the review it precedes (R1-B3)
+# --------------------------------------------------------------------------------------
+def test_a_guide_toggle_invalidates_the_review_it_changes(tmp_path):
+    """R1-B3 failure A: PE -> Fixed may not leave a `ready` head over pre-toggle entries.
+
+    The row is PE with the committed applied 130 and a Fixed neighbour at 114: 16 frames
+    apart at the 17-frame minimum, so the pin correctly refuses and preserves the authored
+    131.  The same atomic advance that moves the head must drop the toggled clip's entry
+    and coverage and stamp the head ``stale`` - otherwise the next Prepare reports the
+    pre-toggle proposal ``ready`` for zero calls and a later approval conditions the row
+    that is now Fixed on the provider's 130 instead of the authored 131.
+    """
+    entry = _guide_entry(fixed=114)
+    _store(tmp_path, _record(entries=(entry,)))
+    before = pe.read_fl2va_record(tmp_path, OWNER)
+    toggle = _require(_namespace(manifest=_manifest(rows=_applied(frame_idx=130))), "_fl2va_guide_mode_toggle")
+    status, response = toggle(tmp_path, OWNER, _context(authored=131))
+    assert status == 200, response
+    assert response["changed"] is True
+    assert response["guide_updates"] == [], "the pin captured a frame 16 from its neighbour"
+
+    after = pe.read_fl2va_record(tmp_path, OWNER)
+    assert after.action_state == "stale", (
+        "a guide-ownership toggle left the head admittable, so an approval written for the "
+        "other ownership stays renderable"
+    )
+    assert after.entries == (), "the pre-toggle entry survived the ownership change"
+    assert after.coverage == (), "the pre-toggle coverage still claims the toggled clip"
+    assert after.head_revision == before.head_revision + 1
+    assert after.fingerprint == FP_B
+    assert after.project_token == before.project_token
+
+
+def test_a_toggle_away_from_fixed_invalidates_instead_of_a_configuration_refusal(tmp_path):
+    """R1-B3 failure B: Fixed -> PE invalidates rather than carrying a Fixed-shaped entry.
+
+    A Fixed row's index is never transmitted or requested, so the published entry carries
+    no applied index for it.  Carrying that entry across the ownership change makes a later
+    approval raise the "no applied frame index" configuration refusal; invalidating it makes
+    the next Prepare re-resolve the row as movable.
+    """
+    fixed_entry = pe.Fl2vaEntry(
+        clip_id=CLIP_1,
+        prompt="Synthetic reviewed prompt for clip_1.",
+        guides=(
+            _guide(CLIP_1, "g1", "A", 114, "fixed"),
+            _guide(CLIP_1, "g2", "B", 131, "fixed"),
+            _guide(CLIP_1, "g3", "C", 264, "fixed"),
+        ),
+        frame_count=FRAME_COUNT_362,
+        guide_frames=(),
+    )
+    _store(tmp_path, _record(entries=(fixed_entry,)))
+    before = pe.read_fl2va_record(tmp_path, OWNER)
+    toggle = _require(_namespace(manifest=_manifest(rows=_applied(frame_idx=130))), "_fl2va_guide_mode_toggle")
+    status, response = toggle(tmp_path, OWNER, _context(authored=131))
+    assert status == 200, response
+    assert response["changed"] is True
+    # The pin is the Fixed-pin rule: a row that is already Fixed keeps its authored value.
+    assert response["guide_updates"] == []
+
+    after = pe.read_fl2va_record(tmp_path, OWNER)
+    assert after.action_state == "stale"
+    assert after.entries == () and after.coverage == ()
+    assert after.head_revision == before.head_revision + 1
+
+
+def test_the_approved_bundle_keys_an_index_to_the_rows_ownership_and_image(tmp_path):
+    """R1-B3: a Fixed row renders its authored index, not a previously applied one.
+
+    ``_fl2va_enhanced_bundle`` is the render's fail-closed handoff: the approved index map
+    is keyed by guide id only, so a row whose ownership changed after the review was
+    published would otherwise condition on the index approved for the *other* ownership.
+    A Fixed row is its authored index by construction, and a movable row's approved index
+    belongs to the image the review approved.
+    """
+    clips = _fixture_clips()[:1]
+    clips[0]["guides"][1]["timing_mode"] = "fixed"
+    clips[0]["guides"][1]["frame_idx"] = 131
+    prompts = {CLIP_1: "Synthetic reviewed text for clip_1."}
+    with host_standin.HostStandin(tmp_path) as host:
+        bundle_for = _require(host.fl2va_namespace, "_fl2va_enhanced_bundle")
+        # g1 is Fixed at 114, g2 is now Fixed at 131, g3 is movable.  The approved map still
+        # carries the pre-toggle PE index 130 for g2; it must not become the Fixed frame.
+        bundle = bundle_for(
+            clips=clips,
+            applied_prompts=prompts,
+            applied_guide_frames={CLIP_1: {"g1": 114, "g2": 130, "g3": 264}},
+        )
+        assert bundle[CLIP_1]["guides"] == {"g1": 114, "g2": 131, "g3": 264}
+        assert 130 not in bundle[CLIP_1]["guides"].values()
+
+        # A movable row's approved index carries the identity of the image it was approved
+        # with, and a replaced guide image can never inherit it.
+        approved_with_image = {
+            CLIP_1: {
+                "g1": 114,
+                "g2": 131,
+                "g3": {"frame_idx": 264, "image_id": _image_id("C")},
+            }
+        }
+        bundle = bundle_for(
+            clips=clips, applied_prompts=prompts, applied_guide_frames=approved_with_image
+        )
+        assert bundle[CLIP_1]["guides"]["g3"] == 264
+
+        replaced = copy.deepcopy(clips)
+        replaced[0]["guides"][2]["frame"] = {"id": _image_id("B")}
+        with pytest.raises(pe.ConfigurationError) as refused:
+            bundle_for(
+                clips=replaced,
+                applied_prompts=prompts,
+                applied_guide_frames=approved_with_image,
+            )
+        assert "g3" in refused.value.message
+
+
+def test_a_fixed_row_conditions_at_its_authored_index(tmp_path):
+    """R1-B3 at the conditioner: the pre-toggle applied 130 never becomes the Fixed frame.
+
+    The real ``_extend_fl2va`` runs the real bundle over the map an approval carries; the
+    conditioner spy records the indices it was actually handed.  g2's row is Fixed at 131
+    while the approved map still carries the PE index 130, so the render must condition on
+    114/131/264 and never on 130.
+    """
+    clips = _fixture_clips()[:1]
+    clips[0]["guides"][1]["timing_mode"] = "fixed"
+    clips[0]["guides"][1]["frame_idx"] = 131
+    with host_standin.HostStandin(tmp_path) as host:
+        kwargs = host.render_inputs()
+        kwargs.update(
+            {
+                "owner": host.owner,
+                "clips": copy.deepcopy(clips),
+                "active_prompt_pack_signature": "",
+                "prompt_pack_imported": False,
+                "external_prompt_pack": None,
+                "applied_prompts": {CLIP_1: "Approved synthetic text for clip_1."},
+                "applied_guide_frames": {CLIP_1: {"g1": 114, "g2": 130, "g3": 264}},
+                "enhancement_active": True,
+                "resolved_refs": (),
+            }
+        )
+        host.fl2va_renderer(host.instance, **host.adapt_fl2va_render_kwargs(kwargs))
+        assert host.conditioner.calls, "the enhanced render never conditioned"
+        assert host.conditioner.calls[0].guide_indices == (114, 131, 264), (
+            "a Fixed row conditioned on a previously applied index"
+        )
+        assert 130 not in host.conditioner.calls[0].guide_indices
 
 
 # --------------------------------------------------------------------------------------

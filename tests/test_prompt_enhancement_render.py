@@ -20,6 +20,7 @@ GPU, no provider call, no filesystem write.
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import dataclasses
 import hashlib
@@ -35,6 +36,7 @@ import time
 import types
 import unittest
 import uuid
+import weakref
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -2972,9 +2974,34 @@ def seed_fl2va_record(
 
     The record carries exactly what an admitted review covers: the approved text per clip
     and the resolved guide indices for each movable (``timing_mode == "pe"``) row.
+
+    R1-B4 binds approval admission to the head's **authored fingerprint**, so the seeded
+    head is bound to the host's own authored inputs: the fingerprint is the production
+    recipe (the same facts and the same authored-input function the execution uses) over
+    that host state, never a literal.  A review published here is therefore exactly one a
+    real authored state can produce, and the admission path recomputes the same value
+    instead of being told to trust this one.
     """
     overrides = dict(prompts or {})
     omitted_rows = {tuple(item) for item in omit_guide_rows}
+    facts = host.enhancement["_enhancement_fl2va_facts"](
+        clips=host.clips,
+        assignments=[],
+        refs=(),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+    )
+    authored = host.enhancement["_enhancement_fl2va_authored_inputs"](
+        mode=host.mode,
+        brief=host.brief,
+        system_prompt=host.system_prompt,
+        model=host.model,
+        clips=host.clips,
+        facts=facts,
+    )
+    fingerprint = pe.fl2va_input_fingerprint(**authored)
     entries = []
     for clip in host.clips:
         clip_id = str(clip["id"])
@@ -3006,7 +3033,7 @@ def seed_fl2va_record(
         None,
         mode="fl2va",
         schema_id=pe.FL2VA_SCHEMA_ID,
-        fingerprint=hashlib.sha256(b"ca03-step06-authoring").hexdigest(),
+        fingerprint=fingerprint,
         coverage=tuple(coverage if coverage is not None else (clip["id"] for clip in host.clips)),
         action_state="ready",
         entries=tuple(entries),
@@ -3271,6 +3298,115 @@ class Fl2vaDispatchTests(unittest.TestCase):
         self.assertEqual(second.guide_indices, (60, 96))
         # The shared image is never re-read by the render itself: no reference byte load.
         self.assertEqual(outcome.image_loads, ())
+
+    # -- R1-B1: the prepared request carries the clip card imagery -------------------
+    def test_a_prepared_fl2va_scene_attaches_first_last_and_three_guides(self):
+        """A real Prepare sends the five role images once each, each labelled by role.
+
+        The clip card's First/Last/guide images live on the clip payload and never in the
+        shared reference strip, so the reproduction this oracle closes is a Prepare whose
+        request carried zero ``image_url`` parts while the review text asked the provider to
+        place images it had never been shown.
+        """
+        images = {
+            name: fx.image_descriptor(
+                name, b"\x89PNG\r\n\x1a\nFL2VA-ATTACH-" + name.encode("ascii")
+            )
+            for name in ("first", "last", "g1", "g2", "g3")
+        }
+        clips = fx.fl2va_clips("both")[:1]
+        clips[0]["first_frame"] = images["first"]
+        clips[0]["last_frame"] = images["last"]
+        for row, name in zip(clips[0]["guides"], ("g1", "g2", "g3")):
+            row["frame"] = images[name]
+
+        def responder(url, headers, body, timeout):
+            match = re.search(
+                r'Request marker: request_id=([^\\"\s]+)', bytes(body).decode("utf-8")
+            )
+            if match is None:
+                raise AssertionError("the FL2VA request carried no request marker")
+            return 200, fx.fl2va_answer(
+                (
+                    {
+                        "clip_id": "clip_1",
+                        "description": A5II_CLIP_1_TEXT,
+                        "soundscape": "",
+                        "music": "",
+                        "guide_frames": {"g2": 131, "g3": 264},
+                    },
+                ),
+                request_id=match.group(1),
+            )
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        transport = fx.FakeTransport(responder=responder)
+        host = host_standin.standin_host(
+            directory.name, clips=clips, transport=transport
+        )
+        self.addCleanup(host.close)
+        host.instance._extend_fl2va = lambda **kwargs: host.fl2va_renderer(
+            host.instance, **kwargs
+        )
+        carrier = fl2va_action_carrier(
+            host, host.clips, kind="prepare", nonce="attach-prepare-1", revision=0
+        )
+        outcome = host.run(
+            action="prepare",
+            approval=carrier,
+            generation_mode="fl2va",
+            clips=host.clips,
+            transport=transport,
+            image_loader=fx.LoaderSpy.from_images(images),
+        )
+        self.assertEqual(outcome.kind, "blocked", outcome.error)
+        self.assertIn("Prompt enhancement ready", outcome.status)
+        self.assertEqual(len(transport.calls), 1, "the Prepare did not spend its one call")
+
+        payload = json.loads(transport.calls[0].body.decode("utf-8"))
+        parts = payload["messages"][1]["content"]
+        image_parts = [part for part in parts if part["type"] == "image_url"]
+        self.assertEqual(len(image_parts), 5, "the clip card imagery never reached the wire")
+        self.assertEqual(
+            [
+                part["text"]
+                for part in parts
+                if part["type"] == "text" and part["text"].startswith("Attached image ")
+            ],
+            [
+                "Attached image first_1:",
+                "Attached image last_1:",
+                "Attached image guide_1_1:",
+                "Attached image guide_1_2:",
+                "Attached image guide_1_3:",
+            ],
+        )
+        urls = [part["image_url"]["url"] for part in image_parts]
+        self.assertEqual(
+            urls,
+            [
+                "data:image/png;base64,"
+                + base64.b64encode(images[name].data).decode("ascii")
+                for name in ("first", "last", "g1", "g2", "g3")
+            ],
+        )
+        self.assertEqual(len(set(urls)), 5, "an image was attached more than once")
+
+        text = parts[0]["text"]
+        # First/Last keep the clip's native picture ordinals; each guide names its own image.
+        self.assertIn("picture_slots=1,2", text)
+        self.assertIn("picture_images=Picture 1=first_1, Picture 2=last_1", text)
+        self.assertIn(
+            "guides=id=g1 token=[G1] mode=fixed; id=g2 token=[G2] mode=pe; "
+            "id=g3 token=[G3] mode=pe",
+            text,
+        )
+        self.assertIn(
+            "guide_images=[G1]=guide_1_1, [G2]=guide_1_2, [G3]=guide_1_3", text
+        )
+        # A guide never invents a picture ordinal the provider could write as a tag.
+        self.assertNotIn("Picture 3", text)
 
     # -- scenario 2: the withdrawn fallback ----------------------------------------
     def test_the_enhanced_handoff_is_fail_closed(self):
@@ -4020,6 +4156,258 @@ class Fl2vaReuseDigestTests(Fl2vaReuseDecisionCase):
         )
         self.assertFalse(self.engine.reusable(self.engine.segment("clip_1"), first))
         self.assertTrue(self.engine.reusable(self.engine.segment("clip_1"), known))
+
+
+# R1-B5 - a participant identity must never alias a different participant across a restart
+# ---------------------------------------------------------------------------------------
+#
+# The reuse digest hashes the three participant identity strings, and a digest is persisted
+# and compared by a *later* process.  An identity minted from process-local state therefore
+# aliases: the second process numbers its first model ``object:1`` exactly like the first
+# process did, so a stored digest matches a checkpoint that has since been replaced and the
+# computed-reuse branch serves pixels sampled with weights the review never described.
+#
+# One "process lifetime" here is a fresh globals dict holding the real helper plus every
+# module-level assignment it reads, extracted from ``extender.py``: a second lifetime shares
+# no object, no counter and no registry entry with the first, exactly like a restart.  The
+# digest itself is the product's own ``fl2va_clip_reuse_digest``.
+PARTICIPANT_IDENTITY_NAME = "_fl2va_participant_identity"
+PARTICIPANT_FUNCTION_NAMES = (
+    "_fl2va_participant_marker_identity",
+    PARTICIPANT_IDENTITY_NAME,
+)
+PARTICIPANT_STATE_PREFIX = "_FL2VA_PARTICIPANT_"
+
+
+class ParticipantLifetime:
+    """One simulated process lifetime of the participant-identity helper."""
+
+    def __init__(self):
+        tree = host_tree()
+        nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in PARTICIPANT_FUNCTION_NAMES
+        ]
+        if not any(node.name == PARTICIPANT_IDENTITY_NAME for node in nodes):
+            raise AssertionError(
+                f"extender.py does not define {PARTICIPANT_IDENTITY_NAME}()"
+            )
+        state = [
+            item
+            for item in tree.body
+            if isinstance(item, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id.startswith(PARTICIPANT_STATE_PREFIX)
+                for target in item.targets
+            )
+        ]
+        self.namespace = {"json": json, "weakref": weakref}
+        exec(
+            compile(
+                ast.Module(body=list(state) + nodes, type_ignores=[]),
+                "extender.py",
+                "exec",
+            ),
+            self.namespace,
+        )
+
+    def identity(self, value):
+        return self.namespace[PARTICIPANT_IDENTITY_NAME](value)
+
+
+class OpaqueParticipant:
+    """A host object that carries no stable content identity of any kind."""
+
+    def __init__(self, label):
+        self.label = str(label)
+
+
+class MarkedParticipant:
+    """A host object whose loader attached the identity of the checkpoint it read."""
+
+    def __init__(self, identity):
+        self.content_identity = str(identity)
+
+
+class Fl2vaParticipantRestartTests(Fl2vaReuseDecisionCase):
+    """R1-B5: a participant identity must not alias a different participant after a restart."""
+
+    def digest_for(self, lifetime, model, clip, vae):
+        """The digest a process computes for these three participants and one fixed clip."""
+        return self.engine.digest(
+            **digest_terms(
+                model_identity=lifetime.identity(model),
+                encoder_identity=lifetime.identity(clip),
+                vae_identity=lifetime.identity(vae),
+            )
+        )
+
+    def test_a_replaced_participant_misses_after_a_process_restart(self):
+        """R1-B5: two processes, two different participants, one digest.
+
+        All other digest terms are byte-identical, so only the participant identities can tell
+        the two executions apart.  A second process that numbers its first model ``object:1``
+        again makes the two digests equal, and the stored checkpoint is reused through weights
+        it never described.
+        """
+        before, after = ParticipantLifetime(), ParticipantLifetime()
+        stored = self.digest_for(
+            before,
+            OpaqueParticipant("h3-model-A"),
+            OpaqueParticipant("h3-clip-A"),
+            OpaqueParticipant("h3-vae-A"),
+        )
+        restarted = self.digest_for(
+            after,
+            OpaqueParticipant("h3-model-B"),
+            OpaqueParticipant("h3-clip-B"),
+            OpaqueParticipant("h3-vae-B"),
+        )
+        self.assertNotEqual(
+            restarted,
+            stored,
+            "a different model/encoder/VAE in a restarted process produced the stored "
+            "digest, so the computed-reuse branch serves a checkpoint that no longer "
+            "describes the weights",
+        )
+
+    def test_a_participant_with_a_content_identity_keeps_its_digest_across_a_restart(self):
+        """The genuinely knowable case: the same content identity digests the same.
+
+        The two lifetimes hold two distinct objects (a restart reloads the checkpoint), and
+        each object carries the identity its loader computed for the file it read.  The
+        identity must be *derived from that value*, not from a per-process counter, and the
+        digest must therefore match so the checkpoint stays reusable.
+        """
+        before, after = ParticipantLifetime(), ParticipantLifetime()
+        model = MarkedParticipant("sha256:h3-model-a")
+        model_reloaded = MarkedParticipant("sha256:h3-model-a")
+        first_identity = before.identity(model)
+        self.assertEqual(first_identity, after.identity(model_reloaded))
+        self.assertIn(
+            "sha256:h3-model-a",
+            str(first_identity),
+            "the participant identity is not derived from the identity its loader supplied",
+        )
+        self.assertEqual(
+            self.digest_for(
+                before,
+                model,
+                MarkedParticipant("sha256:h3-clip-a"),
+                MarkedParticipant("sha256:h3-vae-a"),
+            ),
+            self.digest_for(
+                after,
+                model_reloaded,
+                MarkedParticipant("sha256:h3-clip-a"),
+                MarkedParticipant("sha256:h3-vae-a"),
+            ),
+            "the same checkpoint lost its checkpoint reuse across a restart",
+        )
+
+    def test_different_knowable_participants_never_share_a_digest(self):
+        """Two different checkpoints, each with a content identity, stay distinguishable."""
+        before, after = ParticipantLifetime(), ParticipantLifetime()
+        self.assertNotEqual(
+            self.digest_for(
+                before,
+                MarkedParticipant("sha256:h3-model-a"),
+                MarkedParticipant("sha256:h3-clip-a"),
+                MarkedParticipant("sha256:h3-vae-a"),
+            ),
+            self.digest_for(
+                after,
+                MarkedParticipant("sha256:h3-model-b"),
+                MarkedParticipant("sha256:h3-clip-b"),
+                MarkedParticipant("sha256:h3-vae-b"),
+            ),
+            "two different content identities produced one digest across a restart",
+        )
+
+    def test_an_unknowable_identity_is_unknown_rather_than_a_process_token(self):
+        """An object with no stable identity is unknown: it can only ever be a miss.
+
+        This is the classification the finding requires: minting a per-process token would
+        make two runs of the same unidentifiable participant compare equal, which is exactly
+        the false reuse; returning unknown makes the clip a miss in every process.
+        """
+        before, after = ParticipantLifetime(), ParticipantLifetime()
+        opaque = OpaqueParticipant("h3-model-A")
+        self.assertIsNone(
+            before.identity(opaque),
+            "an object with no stable content identity was given an identity instead of "
+            "being classified unknown",
+        )
+        self.assertNotEqual(
+            self.digest_for(
+                before,
+                opaque,
+                OpaqueParticipant("h3-clip-A"),
+                OpaqueParticipant("h3-vae-A"),
+            ),
+            self.digest_for(
+                after,
+                OpaqueParticipant("h3-model-A"),
+                OpaqueParticipant("h3-clip-A"),
+                OpaqueParticipant("h3-vae-A"),
+            ),
+            "an unknown participant produced a matching digest across a restart",
+        )
+
+    def test_the_enhanced_render_digest_covers_the_three_participant_identities(self):
+        """The renderer's own digest is what carries the identities (end-to-end seam).
+
+        The stand-in's participants are plain values, so this is the stable-identity path:
+        an unchanged participant reuses its checkpoint and each changed one misses.
+        """
+        clips = self.clips()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 2, "the bootstrap sampled both clips")
+
+        self.clear()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(
+            len(self.host.sampler.calls), 0, "an unchanged participant missed its checkpoint"
+        )
+
+        original_render_inputs = self.host.render_inputs
+
+        def with_participant(key, value):
+            """The render inputs with one participating value replaced."""
+
+            def build():
+                inputs = dict(original_render_inputs())
+                if key == "fl2va_model":
+                    inputs["kwargs"] = {
+                        **dict(inputs.get("kwargs") or {}),
+                        "fl2va_model": value,
+                    }
+                else:
+                    inputs[key] = value
+                return inputs
+
+            return build
+
+        for key, changed in (
+            ("fl2va_model", "standin-h3-fl2va-model-B"),
+            ("clip", "standin-h3-clip-B"),
+            ("vae", "standin-h3-vae-B"),
+        ):
+            with self.subTest(participant=key):
+                self.clear()
+                try:
+                    self.host.render_inputs = with_participant(key, changed)
+                    self.render(clips, texts=self.texts())
+                finally:
+                    self.host.render_inputs = original_render_inputs
+                self.assertEqual(
+                    len(self.host.sampler.calls),
+                    2,
+                    f"a changed {key} reused the stored checkpoint",
+                )
 
 
 def expect_seed(label):

@@ -160,6 +160,10 @@ FL2VA_ACTION_STATES = (
     "interrupted",
     "stale",
 )
+#: The persisted action states that claim a **current, approvable** proposal.  The extender's
+#: admission branch reads the same pair (``_FL2VA_ADMITTABLE_STATES``); a head whose reviewed
+#: entries are being invalidated may not keep either of them.
+FL2VA_ADMITTABLE_STATES = ("ready", "applied")
 FL2VA_PLAN_STATES = (
     "idle",
     "preparing",
@@ -409,6 +413,22 @@ class RequestClip:
     picture_assets: tuple[str, ...] = ()
     frame_count: int = 0
     guides: tuple[GuideRow, ...] = ()
+
+
+@dataclass(frozen=True)
+class Fl2vaRequestClip(RequestClip):
+    """One FL2VA clip: a :class:`RequestClip` plus the card First/Last content identities.
+
+    It **is** a :class:`RequestClip`, so the pinned nine-field contract, every positional
+    construction and every Ref2VA behaviour stay exactly as they were; it adds only the two
+    anchor identities the FL2VA attachment roster is derived from.  Those identities are what
+    put the clip's own First/Last images on the wire - a shipped review-first graph keeps them
+    on the clip card and never in the shared reference strip, so before them the provider
+    authored the timed prompt blind to the images the clip is conditioned on.
+    """
+
+    first_frame_asset: str = ""
+    last_frame_asset: str = ""
 
 
 @dataclass(frozen=True)
@@ -2103,6 +2123,48 @@ def new_fl2va_record(
     )
 
 
+def fl2va_record_invalidated(record) -> Fl2vaRecord | None:
+    """The same head with every reviewed entry and its coverage dropped.
+
+    An arrival that reports an authored change this process cannot attribute costs the whole
+    published proposal: the entries were authored for the previous inputs and the coverage
+    described them, so neither may outlive the fingerprint they were reviewed with.  The
+    revision, the project token, the approval generation, the applied-frame mirror and the
+    snapshot are carried over unchanged - it is one pure content transition, and the caller
+    that advances the head passes the result to :func:`advance_fl2va_head`, which stamps the
+    new revision, fingerprint and action state in the one atomic write.  ``record_identity``
+    is recomputed over the emptied content, so a token or identity taken for the dropped
+    entries can never admit again.
+    """
+    if record is None:
+        return None
+    return Fl2vaRecord(
+        schema=record.schema,
+        mode=record.mode,
+        schema_id=record.schema_id,
+        project_token=record.project_token,
+        head_revision=int(record.head_revision),
+        record_identity=fl2va_record_identity(
+            schema=record.schema,
+            mode=record.mode,
+            schema_id=record.schema_id,
+            head_revision=int(record.head_revision),
+            fingerprint=record.fingerprint,
+            coverage=(),
+            entries=(),
+        ),
+        approval_generation=int(record.approval_generation),
+        action_state=record.action_state,
+        fingerprint=record.fingerprint,
+        coverage=(),
+        entries=(),
+        applied=dict(record.applied or {}),
+        snapshot=record.snapshot,
+        processed_request_ids=tuple(record.processed_request_ids or ()),
+        last_declaration_seq=int(record.last_declaration_seq),
+    )
+
+
 def advance_fl2va_head(
     record,
     *,
@@ -2731,6 +2793,30 @@ def max_request_images(clip_count) -> int:
     return MAX_IMAGES_PER_GENERATION * max(1, count)
 
 
+def image_bound_error(count, clip_count) -> PreflightError:
+    """The one named bounded error for a scene whose deduplicated union exceeds the bound.
+
+    Both the scene builder (:func:`build_request_body`) and the producer that reads the image
+    bytes (``extender._enhancement_request_images``) raise this exact value, so a scene that
+    would need more images than one request can carry is refused rather than silently
+    truncated: no image is ever dropped from a request.
+    """
+    try:
+        needed = int(count)
+    except (TypeError, ValueError):
+        needed = 0
+    try:
+        clips = int(clip_count)
+    except (TypeError, ValueError):
+        clips = 0
+    limit = max_request_images(clips)
+    return PreflightError(
+        "payload",
+        f"The scene needs {needed} distinct images, but one request can carry at most "
+        f"{limit} ({MAX_IMAGES_PER_GENERATION} per clip for {clips} clips).",
+    )
+
+
 def resolve_provider_config(model: str, *, env: Mapping[str, str]) -> tuple[str, str]:
     """``(api_key, url)`` for the fixed destination, or a readable configuration error.
 
@@ -2987,6 +3073,8 @@ def _clip_fields(clip) -> dict:
             "audio": tuple(clip.get("audio_slots") or ()),
             "frame_count": clip.get("frame_count", 0),
             "guides": tuple(clip.get("guides") or ()),
+            "first_frame_asset": clip.get("first_frame_asset", ""),
+            "last_frame_asset": clip.get("last_frame_asset", ""),
             "validated": bool(clip.get("validated", False)),
         }
     return {
@@ -2999,8 +3087,65 @@ def _clip_fields(clip) -> dict:
         "audio": tuple(getattr(clip, "audio_slots", ()) or ()),
         "frame_count": getattr(clip, "frame_count", 0),
         "guides": tuple(getattr(clip, "guides", ()) or ()),
+        "first_frame_asset": getattr(clip, "first_frame_asset", ""),
+        "last_frame_asset": getattr(clip, "last_frame_asset", ""),
         "validated": bool(getattr(clip, "validated", False)),
     }
+
+
+def _fl2va_attachment_roster(clips) -> list:
+    """The ordered ``(role label, picture asset identity)`` roster of one FL2VA scene.
+
+    Role order per clip - First, Last, guides in card order - because that is the order the
+    renderer itself builds its token images and appends its guide beats.  The label names the
+    role and never a picture ordinal: ``first_<N>``/``last_<N>`` for clip N's sources (whose
+    native ``<Picture N>`` ordinals the clip keeps through ``picture_slots``) and
+    ``guide_<N>_<K>`` for the image of clip N's ``[GK]`` beat.  A guide therefore has a
+    label but no ordinal, which is exactly the A1 rule.
+    """
+    roster = []
+    for position, clip in enumerate(clips or (), start=1):
+        fields = _clip_fields(clip)
+        for role, asset in (
+            ("first", fields["first_frame_asset"]),
+            ("last", fields["last_frame_asset"]),
+        ):
+            identity = _text(asset)
+            if identity:
+                roster.append((f"{role}_{position}", identity))
+        for index, row in enumerate(_guide_rows(fields["guides"]), start=1):
+            identity = _text(row.frame_asset)
+            if identity:
+                roster.append((f"guide_{position}_{index}", identity))
+    return roster
+
+
+def _fl2va_role_labels(clips) -> dict:
+    """``picture asset identity -> the role label that first names it``, in role order."""
+    labels = {}
+    for label, identity in _fl2va_attachment_roster(clips):
+        if identity not in labels:
+            labels[identity] = label
+    return labels
+
+
+def _fl2va_attachment_order(images, labels) -> list:
+    """The attached payloads in role order, each distinct identity once, then the rest.
+
+    A payload whose identity the roster names is emitted in roster order (First, Last, the
+    guides), so two clips sharing one content identity still attach it once while each clip
+    keeps its own ordinals.  A payload the roster does not name (a hand-built scene, or a
+    picture slot that resolves to no role) keeps payload order after the role-bound ones.
+    """
+    remaining = list(images or ())
+    ordered = []
+    for identity in labels or ():
+        for index, image in enumerate(remaining):
+            if _text(getattr(image, "asset_id", "")) == identity:
+                ordered.append(remaining.pop(index))
+                break
+    ordered.extend(remaining)
+    return ordered
 
 
 def _picture_pairs(fields) -> list:
@@ -3052,6 +3197,23 @@ def _fl2va_guide_terms(value) -> str:
     )
 
 
+def _fl2va_guide_image_terms(value, labels) -> str:
+    """``[G<n>]=<label>`` for every declared guide whose image is attached, or ``""``.
+
+    This is the guide's association with its attachment: the beat token names the row in card
+    order and the label names the one image attached for it.  It is a separate member so the
+    declared ``guides=`` value stays exactly what it was, and it never expresses a picture
+    ordinal - a guide's image is identified by its label, never by ``<Picture N>``.
+    """
+    mapping = labels if isinstance(labels, Mapping) else {}
+    terms = []
+    for position, row in enumerate(_guide_rows(value), start=1):
+        label = mapping.get(_text(row.frame_asset))
+        if label:
+            terms.append(f"[G{position}]={label}")
+    return ", ".join(terms)
+
+
 def _fl2va_manifest_line(clip, labels) -> str:
     """One FL2VA clip line: the aligned integer timing rails and the declared guide beats."""
     fields = _clip_fields(clip)
@@ -3060,6 +3222,7 @@ def _fl2va_manifest_line(clip, labels) -> str:
         for slot, asset in _picture_pairs(fields)
     )
     frame_count = _int_value(fields["frame_count"])
+    guide_images = _fl2va_guide_image_terms(fields["guides"], labels)
     return (
         f"- clip_id={fields['clip_id']}"
         f" label={_display_label(fields['label'] or fields['clip_id'])}"
@@ -3073,6 +3236,7 @@ def _fl2va_manifest_line(clip, labels) -> str:
         f" picture_images={pictures or 'none'}"
         f" audio_slots_fixed={_slot_list(fields['audio'])}"
         f" guides={_fl2va_guide_terms(fields['guides'])}"
+        + (f" guide_images={guide_images}" if guide_images else "")
     )
 
 
@@ -3191,10 +3355,21 @@ def _fl2va_request_text(scene, clips, requested, labelled_images) -> str:
     if labelled_images:
         lines.append("")
         lines.append(
-            f"Attached images: {len(labelled_images)} (one per distinct picture reference, in"
-            " this order): "
-            + ", ".join(label for label, _image in labelled_images)
+            f"Attached images: {len(labelled_images)} (one per distinct image identity, in role"
+            " order): " + ", ".join(label for label, _image in labelled_images)
             + ". Each label appears immediately before its image."
+        )
+        lines.extend(
+            [
+                "",
+                "An attached image's label names the role it fills in its clip: first_<N> is clip",
+                "N's First source, last_<N> is clip N's Last source, and guide_<N>_<K> is the image",
+                "of clip N's [GK] guide beat (card order). One label is attached once even when",
+                "several roles share its bytes, and each clip line's guide_images member pairs",
+                "every declared beat token with the label of its attached image. A guide label",
+                "never adds a <Picture N> ordinal: <Picture N> still names only a clip's own",
+                "picture_slots, First then Last in role order.",
+            ]
         )
     return "\n".join(lines)
 
@@ -3218,12 +3393,21 @@ def _distinct_images(images) -> list:
     return distinct
 
 
-def _labelled_images(images) -> list:
-    """``(opaque label, image)`` pairs in payload order; the label is a plain ordinal."""
-    return [
-        (f"{_IMAGE_LABEL_PREFIX}{index}", image)
-        for index, image in enumerate(images or (), start=1)
-    ]
+def _labelled_images(images, labels=None) -> list:
+    """``(opaque label, image)`` pairs in payload order.
+
+    A FL2VA scene supplies the role labels its own clips declare (``first_<N>``,
+    ``last_<N>``, ``guide_<N>_<K>``); every other payload - and every Ref2VA scene - keeps
+    the positional ``image_<n>`` ordinal.  Both vocabularies are opaque: neither ever carries
+    a filename, a path or a content identity.
+    """
+    mapping = labels if isinstance(labels, Mapping) else {}
+    attached = []
+    for index, image in enumerate(images or (), start=1):
+        identity = _text(getattr(image, "asset_id", ""))
+        label = mapping.get(identity) or f"{_IMAGE_LABEL_PREFIX}{index}"
+        attached.append((label, image))
+    return attached
 
 
 def _label_map(labelled_images) -> dict:
@@ -3269,19 +3453,24 @@ def build_request_body(scene, requested_ids) -> bytes:
     A scene declaring ``schema_id == FL2VA_SCHEMA_ID`` selects the FL2VA text (aligned
     integer timing plus the declared guide beats); every other scene keeps the Ref2VA text
     byte for byte, with the same byte budget, dedup, image-count limit and error messages.
+
+    The FL2VA attachment roster is derived here from the clips' own First/Last/guide
+    identities: one image per distinct content identity, in role order, each labelled by the
+    role it fills, while every picture slot still names its own label.  A guide gains a label
+    and never a picture ordinal.
     """
     clips = tuple(getattr(scene, "clips", ()) or ())
     requested = [_text(item) for item in (requested_ids or ())]
+    fl2va = _text(getattr(scene, "schema_id", "")) == FL2VA_SCHEMA_ID
     images = _distinct_images(getattr(scene, "images", ()) or ())
     limit = max_request_images(len(clips))
     if len(images) > limit:
-        raise PreflightError(
-            "payload",
-            f"The scene needs {len(images)} distinct images, but one request can carry at "
-            f"most {limit} ({MAX_IMAGES_PER_GENERATION} per clip for {len(clips)} clips).",
-        )
-    labelled = _labelled_images(images)
-    if _text(getattr(scene, "schema_id", "")) == FL2VA_SCHEMA_ID:
+        raise image_bound_error(len(images), len(clips))
+    role_labels = _fl2va_role_labels(clips) if fl2va else {}
+    if fl2va:
+        images = _fl2va_attachment_order(images, role_labels)
+    labelled = _labelled_images(images, role_labels)
+    if fl2va:
         text = _fl2va_request_text(scene, clips, requested, labelled)
     else:
         text = _request_text(scene, clips, requested, labelled)

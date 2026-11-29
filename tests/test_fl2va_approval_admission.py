@@ -11,11 +11,24 @@ The provider boundary is a recording transport; the render boundary is a spy (th
 renderer handoff is another module's oracle).  The FL2VA record store, the token recipe,
 the admission decision and the snapshot verdict all run for real.  Every fixture is
 synthetic: no network, no ComfyUI, no torch, no GPU and no real provider call.
+
+**CA-03 code-review repair RED, recorded before the fix.**
+
+* R1-B4 - ``test_an_approval_over_changed_authored_inputs_is_stale_without_a_head_advance``
+  (``assert 'done' == 'stale'``): the head is not advanced at all, the submitted value is the
+  exact current approval token, and only a guide image was replaced under the same guide id.
+  The approval was admitted and rendered against the changed inputs.
+* R1-B3 - ``test_a_post_toggle_prepare_reresolves_and_never_renders_the_applied_index``
+  (``assert 'ready' == 'stale'`` on the toggle's own advance, then, at the same seam, a
+  post-toggle Prepare reporting ``ready`` for **zero** provider calls with ``g2: 130`` still
+  carried and a fresh approval token minted for it).  After the fix the same probe spends
+  exactly one call, republishes ``g2: 131`` and renders the row at its authored index.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import hashlib
 import json
@@ -360,6 +373,66 @@ def test_an_approval_for_an_earlier_revision_is_stale_with_categories(tmp_path, 
     assert renderer.calls == [], "a stale approval never renders"
     assert len(transport.calls) == 1, "a stale approval spends no provider call"
     assert record_bytes(scene) == before, "a stale approval touches nothing"
+
+
+def test_an_approval_over_changed_authored_inputs_is_stale_without_a_head_advance(
+    tmp_path, monkeypatch
+):
+    """R1-B4: admission compares the recomputed fingerprint with the head's.
+
+    The previous oracle advances the head first, so it proves only that the token is
+    revision-bound.  Here the head does not move at all: the submitted value is the exact
+    current approval token, and the only change is in the authored inputs - a guide image
+    replaced under the same guide id.  Admission must refuse as stale with its categories,
+    spend no provider call, write nothing and reach no renderer, because the stored review's
+    prompt and indices were authored for the old image.
+    """
+    clips = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips)
+    transport = flow.Fl2vaTransport()
+    fingerprint = flow.fl2va_fingerprint(clips)
+    prepared = prepare(scene, transport, revision=0, fingerprint=fingerprint)
+    token = scene.state(prepared)["approval_token"]
+    stored = the_record(scene)
+    assert stored is not None and stored.entries
+    assert token == pe.fl2va_approval_token(stored), "the oracle needs the current token"
+    before = record_bytes(scene)
+
+    replaced = copy.deepcopy(scene.clips)
+    replaced[0]["guides"][1]["frame"] = {
+        "id": flow.content_id("replaced-guide-image"),
+        "name": "synthetic-replaced.png",
+        "mime": "image/png",
+        "size_bytes": 16,
+    }
+    assert flow.fl2va_fingerprint(replaced) != stored.fingerprint, (
+        "the replaced guide image did not move the authored fingerprint"
+    )
+    assert pe.read_fl2va_record(scene.cache, OWNER).head_revision == stored.head_revision
+
+    renderer = Fl2vaRenderSpy()
+    monkeypatch.setitem(flow.NS, "_render_fl2va_enhanced", renderer)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        clips=replaced,
+        transport=transport,
+        approval=token,
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale", (
+        "an approval was admitted against authored inputs that no longer match the head's "
+        "fingerprint, so the stored review rendered against changed inputs"
+    )
+    assert state["plan_state"] == "stale"
+    categories = tuple(state["enhancement_change_categories"])
+    assert categories and set(categories) <= STALE_CATEGORIES
+    assert state["approval_generation"] is None
+    assert state["approval_token"] == ""
+    assert renderer.calls == [], "a mismatched approval reached the renderer"
+    assert len(transport.calls) == 1, "a mismatched approval spent a provider call"
+    assert record_bytes(scene) == before, "a mismatched approval wrote the record"
+    assert the_record(scene).fingerprint == stored.fingerprint
 
 
 # --------------------------------------------------------------------------------------
@@ -1163,10 +1236,13 @@ def test_a_guide_toggle_posts_with_the_token_the_server_supplied(tmp_path):
     assert after.head_revision == stored.head_revision + 1
     assert after.fingerprint == context["fingerprint"]
     assert after.project_token == stored.project_token, "the toggle minted a second identity"
-    pinned = next(
-        row for row in after.entries[0].guides if str(row.guide_id) == context["guide_id"]
-    )
-    assert int(pinned.authored_frame_idx) == 263
+    # R1-B3: the captured 263 is handed to the browser (which makes it the row's authored
+    # index on the next publication).  The reviewed pre-toggle entry is invalidated by the
+    # same advance and the head is no longer admittable, so nothing can render the review
+    # that was authored for the other ownership.
+    assert after.action_state == "stale"
+    assert [entry.clip_id for entry in after.entries] == ["clip_2"]
+    assert after.coverage == ("clip_2",)
 
     # A wrong token is still refused and writes nothing.
     before = record_bytes(scene)
@@ -1175,7 +1251,7 @@ def test_a_guide_toggle_posts_with_the_token_the_server_supplied(tmp_path):
         {
             "owner_id": OWNER,
             "project_token": "f" * 32,
-            "guide_toggle": toggle_context(after),
+            "guide_toggle": toggle_context(stored),
         },
     )
     assert status == 409
@@ -1185,11 +1261,282 @@ def test_a_guide_toggle_posts_with_the_token_the_server_supplied(tmp_path):
     # An absent token is refused before the toggle is even resolved.
     status, answer = declaration(
         scene.cache,
-        {"owner_id": OWNER, "guide_toggle": toggle_context(after)},
+        {"owner_id": OWNER, "guide_toggle": toggle_context(stored)},
     )
     assert status == 400 and answer["ok"] is False
     assert "project token" in answer["error"]
     assert record_bytes(scene) == before
+
+
+def published_entry(clip, *, guide_frames):
+    """One published FL2VA entry: the clip's authored rows plus a chosen index map."""
+    return pe.Fl2vaEntry(
+        clip_id=str(clip["id"]),
+        prompt=f"Reviewed synthetic text for {clip['id']}.",
+        guides=tuple(
+            pe.Fl2vaGuideEntry(
+                guide_id=str(row["guide_id"]),
+                frame_asset=str((row.get("frame") or {}).get("id") or ""),
+                authored_frame_idx=int(row.get("frame_idx") or 0),
+                timing_mode=str(row.get("timing_mode") or ""),
+            )
+            for row in clip.get("guides") or ()
+        ),
+        frame_count=int(flow.NS["_duration_to_frames"](clip["duration"])),
+        guide_frames=tuple((str(key), int(value)) for key, value in guide_frames),
+    )
+
+
+def seed_head(scene, clips, *, guide_frames):
+    """Publish one head over ``clips`` whose resolved indices are ``guide_frames``."""
+    record = pe.fl2va_record_published(
+        None,
+        mode="fl2va",
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        fingerprint=flow.fl2va_fingerprint(clips),
+        coverage=tuple(str(clip["id"]) for clip in clips),
+        action_state="ready",
+        entries=tuple(
+            published_entry(clip, guide_frames=guide_frames.get(str(clip["id"]), ()))
+            for clip in clips
+        ),
+        approval_generation=1,
+        request_id="ca03-seeded-review",
+    )
+    pe.write_fl2va_record(scene.cache, OWNER, record)
+    return record
+
+
+def test_a_post_toggle_prepare_reresolves_and_never_renders_the_applied_index(
+    tmp_path, monkeypatch
+):
+    """R1-B3 end to end: the toggle invalidates, Prepare re-resolves, Approve renders authored.
+
+    The head is seeded with the review of the PE state, including the provider's index 130
+    for g2, while g2's Fixed neighbour sits at 114 (16 frames apart).  Switching g2 to Fixed
+    must not leave that review current: the pre-toggle approval is stale with its categories
+    and spends nothing, the next Prepare spends exactly one call for the toggled clip, and
+    the approval of the republished review hands the now-Fixed row its authored 131.
+    """
+    clips_before = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips_before)
+    pre_fingerprint = flow.fl2va_fingerprint(scene.clips)
+    seeded = seed_head(
+        scene,
+        scene.clips,
+        guide_frames={"clip_1": (("g2", 130), ("g3", 264)), "clip_2": (("g2", 96),)},
+    )
+    assert seeded.fingerprint == pre_fingerprint
+    old_token = pe.fl2va_approval_token(seeded)
+
+    # The authored toggle: g2 becomes Fixed and keeps the authored 131.
+    clips_after = copy.deepcopy(scene.clips)
+    clips_after[0]["guides"][1]["timing_mode"] = "fixed"
+    post_fingerprint = flow.fl2va_fingerprint(clips_after)
+    assert post_fingerprint != pre_fingerprint
+
+    context = toggle_context(seeded, guide_id="g2", fingerprint=post_fingerprint)
+    namespace = route_namespace(applied=applied_descriptor(context, frame_idx=130))
+    status, answer = namespace["_fl2va_state_declaration"](
+        scene.cache,
+        {
+            "owner_id": OWNER,
+            "project_token": seeded.project_token,
+            "guide_toggle": context,
+        },
+    )
+    assert status == 200, answer
+    assert answer["changed"] is True
+    assert answer["guide_updates"] == [], (
+        "the pin captured 130 although it is 16 frames from the Fixed neighbour 114"
+    )
+    toggled = pe.read_fl2va_record(scene.cache, OWNER)
+    toggled_bytes = record_bytes(scene)
+    assert toggled.head_revision == seeded.head_revision + 1
+    assert toggled.action_state == "stale"
+    assert [entry.clip_id for entry in toggled.entries] == ["clip_2"]
+    assert toggled.coverage == ("clip_2",)
+
+    # The review written for the other ownership is out of date: stale with its categories,
+    # zero provider calls, zero renders and no write.
+    transport = ScriptedTransport(
+        lambda body: fx.fl2va_answer(
+            (
+                {
+                    "clip_id": "clip_1",
+                    "description": flow.FL2VA_PROMPT_CLIP_1,
+                    "soundscape": "Synthetic gulls over water.",
+                    "music": "",
+                    "guide_frames": {"g3": 264},
+                },
+            ),
+            request_id=request_marker(body),
+        )
+    )
+    renderer = Fl2vaRenderSpy()
+    monkeypatch.setitem(flow.NS, "_render_fl2va_enhanced", renderer)
+    stale_result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        clips=clips_after,
+        transport=transport,
+        approval=old_token,
+    )
+    state = scene.state(stale_result)
+    assert state["enhancement_status"] == "stale"
+    assert state["plan_state"] == "stale"
+    # The head's fingerprint is current (the toggle advanced it) but the toggled clip is no
+    # longer covered, so the closed vocabulary names it: the review must be prepared again.
+    assert tuple(state["enhancement_change_categories"]) == (pe.CHANGE_NEWLY_ELIGIBLE,)
+    assert renderer.calls == [], "a pre-toggle approval rendered the toggled review"
+    assert transport.calls == [], "a pre-toggle approval spent a provider call"
+    assert record_bytes(scene) == toggled_bytes
+
+    # The next Prepare cannot reuse the pre-toggle review: exactly one call re-resolves the
+    # toggled clip and the republished entry records the row as Fixed.
+    prepared_result = prepare(
+        scene,
+        transport,
+        revision=toggled.head_revision,
+        fingerprint=post_fingerprint,
+        nonce=NONCE + "-post-toggle",
+        clips=clips_after,
+    )
+    assert len(transport.calls) == 1, (
+        "the post-toggle Prepare reused the pre-toggle review for zero calls instead of "
+        "re-resolving the clip whose ownership changed"
+    )
+    state = scene.state(prepared_result)
+    assert state["enhancement_status"] == "ready"
+    published = the_record(scene)
+    clip_one = next(entry for entry in published.entries if entry.clip_id == "clip_1")
+    assert [guide.timing_mode for guide in clip_one.guides] == ["fixed", "fixed", "pe"]
+    # The republished review resolves the whole merged series in card order: the now-Fixed
+    # row records its authored 131, and the pre-toggle provider value 130 is gone.
+    assert dict(clip_one.guide_frames) == {"g1": 114, "g2": 131, "g3": 264}
+
+    # Approving the republished review hands the Fixed row its authored 131, never the
+    # provider's 130 that the pre-toggle review carried.
+    approved = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        clips=clips_after,
+        transport=transport,
+        approval=state["approval_token"],
+    )
+    assert scene.state(approved)["enhancement_status"] == "done"
+    assert len(renderer.calls) == 1, "the republished review was not admitted once"
+    handoff = renderer.calls[0][1]["applied_guide_frames"]["clip_1"]
+    assert {key: value["frame_idx"] for key, value in handoff.items()} == {
+        "g1": 114,
+        "g2": 131,
+        "g3": 264,
+    }
+    assert 130 not in {value["frame_idx"] for value in handoff.values()}, (
+        "the approved handoff still carries the provider index chosen for the PE ownership"
+    )
+    assert len(transport.calls) == 1, "the approval spent a provider call"
+
+
+@pytest.mark.parametrize("declared_state", ("ready", "stale"))
+def test_a_declared_authored_edit_never_leaves_the_previous_review_current(
+    tmp_path, monkeypatch, declared_state
+):
+    """R1-B3's carry on the declaration route: a declared edit invalidates the review.
+
+    The browser's declaration is the only arrival for an authored edit, and its body carries
+    exactly seven members - no clip attribution at all.  An advance that kept the pre-edit
+    entries therefore left a record whose ``fingerprint`` describes the new authored inputs
+    while its ``entries`` describe the old ones, and the next Prepare took the
+    complete-current-record shortcut: ``ready`` for zero provider calls over a review written
+    for different inputs.  The equivalent here is the whole declaration scope: the affected
+    clip set is every clip the fingerprint covers, so the advance drops every entry and the
+    coverage, stamps a head that presented a current proposal ``stale``, and the next Prepare
+    re-resolves the scene in one request.
+
+    Both arriving action states are covered: a region that still shows a ``ready`` review (the
+    head must stop being admittable) and one that already knows the edit retired it (``stale``)
+    - the latter is the reported probe, where the carried entries alone produced ``ready`` for
+    zero calls.
+    """
+    clips = fx.fl2va_clips()
+    scene = flow.fl2va_scene(tmp_path, clips)
+    transport = flow.Fl2vaTransport()
+    seeded = prepare(
+        scene, transport, revision=0, fingerprint=flow.fl2va_fingerprint(scene.clips)
+    )
+    assert scene.state(seeded)["enhancement_status"] == "ready"
+    stored = the_record(scene)
+    assert [entry.clip_id for entry in stored.entries] == ["clip_1", "clip_2"]
+    assert len(transport.calls) == 1
+    old_token = pe.fl2va_approval_token(stored)
+
+    # The authored edit (a brief change) reaches the head as the browser sends it: exactly the
+    # seven declaration members, the new fingerprint and the action state the region showed.
+    edited_brief = "BRIEF-MARKER-SYNTHETIC the declared edit"
+    post = flow.fl2va_fingerprint(scene.clips, brief=edited_brief)
+    assert post != stored.fingerprint
+    namespace = route_namespace()
+    status, answer = namespace["_fl2va_state_declaration"](
+        scene.cache,
+        {
+            "owner_id": OWNER,
+            "project_token": stored.project_token,
+            "declaration_id": "declare-ca03-declared-edit",
+            "seq": int(stored.last_declaration_seq) + 1,
+            "revision": int(stored.head_revision),
+            "fingerprint": post,
+            "action_state": declared_state,
+        },
+    )
+    assert status == 200, answer
+    assert answer["ok"] is True and answer["changed"] is True
+    assert answer["revision"] == stored.head_revision + 1
+    assert answer["action_state"] == "stale"
+    after = the_record(scene)
+    assert after.entries == () and after.coverage == (), (
+        "the declaration kept the entries and coverage authored for the previous inputs"
+    )
+
+    # The next Prepare must spend its one request: the pre-edit review is not current content.
+    calls_before = len(transport.calls)
+    prepared = prepare(
+        scene,
+        transport,
+        revision=answer["revision"],
+        fingerprint=post,
+        nonce=NONCE + "-post-declaration",
+        brief=edited_brief,
+    )
+    assert len(transport.calls) - calls_before == 1, (
+        "the post-edit Prepare reused the pre-edit review for zero provider calls"
+    )
+    assert scene.state(prepared)["enhancement_status"] == "ready"
+    assert edited_brief.encode("utf-8") in transport.calls[-1]["body"], (
+        "the re-resolution was not requested against the declared authored inputs"
+    )
+    republished = the_record(scene)
+    assert republished.fingerprint == post
+    assert [entry.clip_id for entry in republished.entries] == ["clip_1", "clip_2"]
+
+    # ...and the review written for the previous inputs is stale: zero calls, no write, no
+    # render (R1-B4's gate, reached through this route).
+    transport_before = len(transport.calls)
+    head_bytes = record_bytes(scene)
+    renderer = Fl2vaRenderSpy()
+    monkeypatch.setitem(flow.NS, "_render_fl2va_enhanced", renderer)
+    stale_result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        brief=edited_brief,
+        transport=transport,
+        approval=old_token,
+    )
+    state = scene.state(stale_result)
+    assert state["enhancement_status"] == "stale"
+    assert renderer.calls == [], "an approval of the pre-edit review rendered"
+    assert len(transport.calls) == transport_before, "a stale approval spent a provider call"
+    assert record_bytes(scene) == head_bytes
 
 
 def test_the_project_token_gates_the_route_and_never_authorizes_a_render(tmp_path):

@@ -206,6 +206,7 @@ FL2VA_TIMING_FUNCTIONS = ("_align_frame_count", "_duration_to_frames")
 FL2VA_RENDER_FUNCTIONS = (
     "_fl2va_applied_guide_key",
     "_fl2va_enhanced_bundle",
+    "_fl2va_participant_marker_identity",
     "_fl2va_participant_identity",
     "_fl2va_frame_asset_identity",
     "_fl2va_conditioned_guides",
@@ -218,6 +219,11 @@ FL2VA_RENDER_FUNCTIONS = (
     "_fl2va_snapshot_inputs",
     "_fl2va_sampling_inputs",
 )
+
+#: The module-level assignments the FL2VA renderer helpers read (R1-B5): the closed marker
+#: vocabulary the participant identity is derived from.  Carried into the render namespace so
+#: the stand-in runs the product's own list instead of a re-implementation.
+FL2VA_RENDER_ASSIGNMENTS = ("_FL2VA_PARTICIPANT_IDENTITY_MARKERS",)
 
 #: The pure ``fl2va_engine`` names the renderer's reuse decision reads (step 07).  They are
 #: AST-extracted from ``fl2va_engine.py`` (which cannot be imported outside a ComfyUI host)
@@ -1261,6 +1267,7 @@ class HostStandin:
             }
         )
         _exec_nodes(timing, namespace)
+        _exec_nodes(_assignment_nodes(tree, FL2VA_RENDER_ASSIGNMENTS), namespace)
         _exec_nodes(handoff, namespace)
         _exec_nodes([method], namespace)
         _bind_unavailable(namespace, [method] + handoff)
