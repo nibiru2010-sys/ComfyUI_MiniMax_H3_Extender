@@ -3,12 +3,12 @@
 ## Step metadata
 
 - Plan step: 13 (id `CA03-13`)
-- Wave: 3 (frontend)
+- Wave: 4 (frontend acceptance lanes)
 - Complexity: `standard`
-- Touches: `tests/browser-lane/fl2va_browser_lane.mjs`, `tests/browser-lane/fl2va-browser-lane.test.mjs`
-- Depends on: step 12
-- Dependency reason: `behavior` — asserts the delivered FE controls and states from steps 10-12
-- Parallel: none (level D of wave 3)
+- Touches: `tests/browser-lane/fl2va_browser_lane.mjs`, `tests/browser-lane/fl2va-browser-lane.test.mjs`, `tests/browser-lane/fl2va_host_shim.mjs`
+- Depends on: steps 12 and 14
+- Dependency reason: `behavior` — asserts the delivered FE controls and states from steps 10-12 **and** loads the shipped example templates from step 14, so the lane cannot test a generated placeholder instead of the delivered pair
+- Parallel: none (level B of wave 4)
 
 ## Objective
 
@@ -24,11 +24,15 @@ A dependency-free lane harness (no new npm package, no new Python package — th
 
 1. **`lanes = [{name: "wide", width: 1920, height: 1080}, {name: "narrow", width: 1120, height: 900}]`** — the two viewports A6 names.
 2. **`discoverBrowser()`** — locates a local Chromium-family browser through, in order: an explicit `H3_BROWSER_PATH` passed by the lane, then the standard Windows Chrome/Edge install paths. A driver is never downloaded and no browser profile outside the run temp root is used.
-3. **`startStandIn()`** — writes a generated stand-in document and a generated FL2VA workflow/config **inside the run temp root** (a throwaway user/cache/temp/profile tree), serves it from an in-process `node:http` server bound to `127.0.0.1` on an ephemeral port, and returns the URL plus the served dependency set (the generated workflow, `web/extender.js`, the stand-in document). The browser navigates **only** to that local URL.
+3. **`startStandIn()`** — writes a generated stand-in document and loads the **shipped** FL2VA example graphs from step 14 (`Workflow/H3 FL2VA PE test 1 - review first.json`, `Workflow/H3 FL2VA PE test 2 - automatic.json`) **inside the run temp root** (a throwaway user/cache/temp/profile tree), serves it from an in-process `node:http` server bound to `127.0.0.1` on an ephemeral port, and returns the URL plus the served dependency set (the two shipped templates, **the real `web/extender.js`**, the host shim and the stand-in document). The served document imports the **real product module** and builds the region through the real runtime and the host shim, so the controls under test are the product's — a static mock page that merely contains the target markup is not acceptable evidence (review finding R1-B12). The browser navigates **only** to that local URL.
 4. **`launchHeadless({profileDir, port})`** — spawns the discovered browser with `--headless=new --remote-debugging-port=<ephemeral> --user-data-dir=<temp profile> --no-first-run --no-default-browser-check --disable-extensions --disable-sync`, then drives it over CDP using Node's built-in global `WebSocket` (v24 provides it): `Target.createTarget`, `Page.navigate`, `Page.enable`, `Runtime.evaluate`, `Emulation.setDeviceMetricsOverride`, `Page.captureScreenshot` only if a geometry assertion needs it (no screenshot leaves the machine). Every child is terminated by the lane that started it, and the profile/temp roots are removed on exit.
 5. **`hitTest(selector)`** — for each control the lane evaluates, in one `Runtime.evaluate`: the element's `getBoundingClientRect()`, `document.elementFromPoint(cx, cy)`, and whether that hit element is the control or a descendant (`control.contains(hit) || hit === control`). It returns `{control, rect, hitTag, hitIsControlOrDescendant, reachable: rect.width > 0 && rect.height > 0 && !hidden}`.
 6. **`accessibilityProbe()`** — reads each control's accessible name through CDP `Accessibility.getFullAXTree` (or the DOM fallback: `aria-label`, `title`, `textContent`) so discovery is by role/name, not by a private selector list, and reports `{role, name, matched}`.
-7. **Result contract** — `runLane()` returns (and writes to a caller-chosen path inside the temp root) `{lane_version: 1, viewports: [...], checks: [{id, name, pass, evidence}], dependency_set: [{path, sha256}], unavailable: null | {reason}}`. **Fail-closed:** when no browser or no stand-in host can be started, `unavailable` carries a named reason and every check is reported as not-run; the caller must treat that as a blocking evidence gap, never as a pass.
+7. **Result contract and the controlled negative overlay (R1-B12).** `runLane()` returns (and writes to a caller-chosen path inside the temp root) `{lane_version: 1, viewports: [...], checks: [{id, name, pass, evidence}], negative_control: {pass, overlapped_control, evidence}, dependency_set: [{path, sha256}], unavailable: null | {reason}}`. Every lane run executes **two passes**: (i) the real page must pass every check; (ii) a controlled negative overlay — one injected rule that positions a sibling over a known control at the narrow viewport — must make that control's hit test **fail**, and the lane reports `negative_control.pass: true` only when it did. A lane whose negative control cannot fail its check is itself a failure (it proves the hit test can be passed by layout accident). **Fail-closed:** when no browser or no stand-in host can be started, `unavailable` carries a named reason and every check is reported as not-run; the caller must treat that as a blocking evidence gap, never as a pass. The lane's receipt command is `node --test tests/browser-lane/`.
+
+### File: tests/browser-lane/fl2va_host_shim.mjs (create)
+
+The minimal ComfyUI host shim the real `web/extender.js` needs to run in a plain page: an `app` with `registerExtension`/node registration no-ops, an `api` with `fetchApi` bound to the local host, a `widgets`/`app.graph` stub sufficient for the region to build, and nothing that fakes a product behaviour. It is shared by this lane and step 16's A3 lane, and it is deliberately a **shim of the host**, never a substitute for the module under test.
 
 ### File: tests/browser-lane/fl2va-browser-lane.test.mjs (create)
 
@@ -47,6 +51,7 @@ The lane's assertions, including the named successor `test_panel_is_in_flow_and_
 | File | Action |
 |---|---|
 | `tests/browser-lane/fl2va_browser_lane.mjs` | create |
+| `tests/browser-lane/fl2va_host_shim.mjs` | create |
 | `tests/browser-lane/fl2va-browser-lane.test.mjs` | create |
 
 ## Unit Test Requirements
@@ -63,7 +68,7 @@ Categorization: TestType `integration` (a real browser against a real local page
 
 1. **Lane availability.** With a browser path available the lane reports `unavailable: null`; with `H3_BROWSER_PATH` pointing at a non-existent file the lane reports a named reason and the test fails with that reason (never a silent skip, never a pass).
 2. **Hit-test matrix** (scenario 2 above) at both viewports, with the evidence array asserted to contain one entry per required control id.
-3. **In-flow occlusion.** A deliberately reintroduced absolute overlay fails the lane at the narrow viewport (this is the oracle's own RED check, run once during development and recorded in the step's evidence, not kept as a permanent failing test).
+3. **The negative control is permanent (R1-B12).** Every lane run executes the controlled negative overlay and reports that the overlapped control **failed** its hit test while the real page passed; the test asserts `negative_control.pass === true`. This is not a one-off development RED: it is the lane's discriminating self-check, so a future change that makes the hit test pass for unrelated reasons fails here. The A3 browser→backend composition oracle is **step 16's** lane, not this one (review finding R1-B12): this step proves geometry and layout only, and does not claim the Review-first call sequence.
 4. **Invariants.** Focus target and approval immutability across Expand/Collapse, Copy, resize and scroll.
 5. **Authored modes and the Automatic closure** (scenarios 5-6 above).
 6. **Confinement.** The lane's profile, user, cache and temp roots all resolve inside the run temp root; the browser navigates only to `127.0.0.1`; every spawned child is gone after `runLane()` returns; no screenshot or profile artefact is written outside the temp root; no credential exists in the lane's environment.
@@ -88,14 +93,14 @@ node --test tests/*.test.mjs
 group: fl2va-browser-lane
 action: create
 contracts: A6 (hit tests at both viewports, focus/scroll/approval invariants, authored modes, Automatic state closure)
-files: tests/browser-lane/fl2va_browser_lane.mjs, tests/browser-lane/fl2va-browser-lane.test.mjs
+files: tests/browser-lane/fl2va_browser_lane.mjs, tests/browser-lane/fl2va_host_shim.mjs, tests/browser-lane/fl2va-browser-lane.test.mjs
 
 unit: js-browser-lane
-covers: the isolated browser lane (browser discovery, isolated profile/temp roots, stand-in host, CDP driving, role/name discovery, hit tests, geometry evidence, dependency-set receipt) and the A6 controls delivered by steps 10-12
-consumers: the evidence step (15) records the lane receipt; the docs (14) cite the lane
-build-units: tests/browser-lane/fl2va_browser_lane.mjs, tests/browser-lane/fl2va-browser-lane.test.mjs
+covers: the isolated browser lane (browser discovery, isolated profile/temp roots, stand-in host over the shipped templates, the host shim, CDP driving, role/name discovery, hit tests, geometry evidence, the controlled negative overlay, dependency-set receipt) and the A6 controls delivered by steps 10-12
+consumers: the evidence step (15) records the lane receipt; step 16 reuses the host shim for the A3 lane; the docs (14) cite the lane
+build-units: tests/browser-lane/fl2va_browser_lane.mjs, tests/browser-lane/fl2va_host_shim.mjs, tests/browser-lane/fl2va-browser-lane.test.mjs
 
-**Affected test paths:** `tests/browser-lane/fl2va_browser_lane.mjs` (mode: add), `tests/browser-lane/fl2va-browser-lane.test.mjs` (mode: add).
+**Affected test paths:** `tests/browser-lane/fl2va_browser_lane.mjs` (mode: add), `tests/browser-lane/fl2va_host_shim.mjs` (mode: add), `tests/browser-lane/fl2va-browser-lane.test.mjs` (mode: add).
 
 ## Acceptance Criteria
 
@@ -110,7 +115,7 @@ build-units: tests/browser-lane/fl2va_browser_lane.mjs, tests/browser-lane/fl2va
 
 ## Premise references
 
-G12 (the controls the lane hit-tests), G13 (the panel and Copy the lane re-checks after steps 11-12), and the CA-02 frontend evidence record's lane shape (isolated scratch host, loopback only, no weights, no provider, no user media — `reports/live-evidence/frontend-live-evidence.md`) as the recorded precedent for this lane's confinement and dependency-set receipt. Spec: `## Frontend` (the element inventory the lane enumerates and `plan_transitions`), `## Acceptance and test migration` (A6, the lane wording, and the Receipts paragraph: the browser result with its geometry assertions and dependency set = `web/extender.js`, the generated workflow template, the local stand-in URL), `## Environmental Impact` criteria 1, 2, 3, 4 and 6.
+G12 (the controls the lane hit-tests), G13 (the panel and Copy the lane re-checks after steps 11-12), and step 14's two shipped example graphs (the lane's template inputs). The CA-02 frontend evidence record (`reports/live-evidence/frontend-live-evidence.md`) is cited as **recorded precedent only** — it is evidence of a prior lane's shape, not a runtime prerequisite of this lane and not re-verified here (review finding R1-N3). Spec: `## Frontend` (the element inventory the lane enumerates and `plan_transitions`), `## Acceptance and test migration` (A6, the lane wording, and the Receipts paragraph: the browser result with its geometry assertions and dependency set = `web/extender.js`, the generated workflow template, the local stand-in URL), `## Environmental Impact` criteria 1, 2, 3, 4 and 6.
 
 ## Boundary declaration
 
@@ -125,7 +130,7 @@ Durable/stateful boundary: **the run's temporary root only** — a throwaway bro
 | Replaces | the browser-geometry half of `tests/prompt-enhancement.test.mjs::test the panel stays an overlay, the cards keep their scroll region and prompt state survives` (`:1617-1651`) — the DOM half was replaced in step 11; this lane's `test_panel_is_in_flow_and_controls_are_hit_testable` is the A6 successor that proves the layout in a real browser |
 | Preserves | every existing test module (this step adds files only), the default Node suite's browser-free property, and the existing `tests/prompt-scroll-preservation.test.mjs` |
 | Adds | `test_panel_is_in_flow_and_controls_are_hit_testable` (named successor) plus the lane-availability, occlusion, invariant, authored-mode, Automatic-closure and confinement cases, and the dependency-set receipt |
-| Harness-change | `tests/browser-lane/fl2va_browser_lane.mjs` — the isolated headless-browser lane (browser discovery without a new dependency, isolated profile/temp roots, in-process stand-in host, CDP driving, hit-test/geometry evidence, fail-closed unavailability, dependency-set receipt) |
+| Harness-change | `tests/browser-lane/fl2va_browser_lane.mjs` — the isolated headless-browser lane (browser discovery without a new dependency, isolated profile/temp roots, in-process stand-in host over the shipped templates, CDP driving, hit-test/geometry evidence, the permanent controlled negative overlay, fail-closed unavailability, dependency-set receipt); `tests/browser-lane/fl2va_host_shim.mjs` — the minimal ComfyUI host shim the real module runs under (shared with step 16) |
 | Quarantine | none |
 
 ## Rollback

@@ -1,4 +1,4 @@
-# Step 10 — Guide strip timing ownership, row identity and the proposed/applied lifecycle
+﻿# Step 10 — Guide strip timing ownership, row identity and the proposed/applied lifecycle
 
 ## Step metadata
 
@@ -18,19 +18,18 @@ Turn the existing per-card guide strip into a timed-guide surface: every row has
 
 ### File: web/extender.js (modify)
 
-1. **Row identity and normalization.** `normalizeGuideList` (`web/extender.js:1096-1112`) and `newClip`'s guide container gain the modern row shape `{guide_id, frame, frame_idx, timing_mode}`:
-   - a row that already carries a `guide_id` keeps it verbatim (it is the stable identity, not a row index);
-   - a legacy row without one gets a deterministic id derived from the clip id and the row's ordinal at first normalization, then persisted, so a removed id is never reassigned and a reload reproduces the same ids;
-   - `timing_mode` defaults to `"fixed"` for a legacy row and is preserved verbatim when present (an unknown value is surfaced as an error state rather than silently coerced);
-   - `guide_schema: 2` is written beside the clip's `guides` array on save, and the existing three-row cap (`MAX_FL2VA_GUIDES`) and ±clamp of the authored value are kept;
-   - the aligned frame count still comes from `h3FrameCountForDuration` (`1083-1088`), which must stay numerically identical to the backend's `_duration_to_frames` (asserted cross-module by a test that recomputes both from the same durations).
-
+1. **Row identity and normalization (raw modern rows, R1-B11).** `normalizeGuideList` (`web/extender.js:1096-1112`) and `newClip`'s guide container gain the modern row shape `{guide_id, frame, frame_idx, timing_mode}`:
+   - a row that already carries a `guide_id` keeps it verbatim (it is the stable identity, not a row index), and a modern row is **never clamped or coerced** on the client: its `frame_idx`, `frame` and `timing_mode` round-trip exactly as persisted, including a raw invalid value, so the backend's strict validator is the only repair-free gate (the current clamp at `6307-6313` and `normalizeGuideFrameIdx` at `1090-1094` apply to **legacy rows only**);
+   - a legacy row without an id gets the one-time deterministic backfill id (row order) that the backend also computes, persisted so a reload reproduces it and a removed id is never reassigned; a **new row added after backfill** gets a fresh opaque id (`crypto.randomUUID()`), never a derivation from the clip id and the row ordinal;
+   - `timing_mode` defaults to `"fixed"` for a legacy row; a modern row's value is preserved verbatim and an unknown value is surfaced as an error state rather than coerced (the backend will reject it);
+   - `guide_schema: 2` is written beside the clip's `guides` array on save, and the existing three-row cap (`MAX_FL2VA_GUIDES`) is kept;
+   - **timing authority**: the aligned `frame_count` shown and used for clamp hints is the **payload's** per-clip `frame_count` whenever the backend supplied one; `h3FrameCountForDuration` (`1083-1088`) is only a pre-payload fallback and must match `_duration_to_frames` exactly, including Python's **round-half-to-even** (a naive `Math.round` turns `0.9375 s` into 23 → 39 frames where Python gives 22). The parity vector is shared with step 04 and asserted on both sides: `(15.0, 362)`, `(15.01, 362)`, `(8.0, 192)`, `(4.75, 124)`, `(11.0, 277)`, `(0.9375, 22)`.
 2. **Timing-ownership control (per row).** Add a `select` with identifiers `extender.clip.{clip}.guide.{guide}.timing-mode` and exactly two options, `Fixed` and `PE chooses`. Selecting it:
    - flips `timing_mode` on that row and persists it;
-   - opens a pending declaration (step 12 sends it) and, on the response, adopts the backend-pinned authored value from `guide_updates` when present (this is the only path that may change `frame_idx` on a toggle);
-   - leaves the authored value untouched in every other case, and never adopts a proposed value.
+   - builds one pending **toggle context** `{clip_id, guide_id, image_id, authored_frame, frame_count, revision, fingerprint}` for the declaration the step-12 sender transmits (this step never sends it) and, on the stubbed response, adopts the backend-pinned authored value from `guide_updates` when present — this is the only path that may change `frame_idx` on a toggle;
+   - leaves the authored value untouched in every other case, never adopts a proposed value, and ignores a response whose context no longer matches the current authored state (a late reply cannot overwrite authored input).
 
-3. **Authored frame field.** The existing numeric field (`6474-6499`) is re-identified as `extender.clip.{clip}.guide.{guide}.frame` with role `text_field` (verbs `focus`, `set_value`), keeps the min/max/step and clamp, and gains: an explicit label naming it the **authored** index, a `title` stating that rendering never rewrites it, and a guard so a repaint never overwrites the field while it holds a value the user typed but has not committed (the committed value is what persists).
+3. **Authored frame field.** The existing numeric field (`6474-6499`) is re-identified as `extender.clip.{clip}.guide.{guide}.frame` with role `text_field` (verbs `focus`, `set_value`), keeps the min/max/step, and gains: an explicit label naming it the **authored** index, a `title` stating that rendering never rewrites it, the payload's aligned bound as a **hint** (never a rewrite of a modern row), and a guard so a repaint never overwrites the field while it holds a value the user typed but has not committed (the committed value is what persists).
 
 4. **Per-guide result line.** Add a status element `extender.clip.{clip}.guide.{guide}.timing-result` (role `status`, no verbs) whose text is exactly one of:
    - `Fixed frame 114 (4.75 s)` (ownership Fixed, no proposal);
@@ -72,15 +71,16 @@ Categorization: TestType `unit` (widget logic in a stubbed DOM, no browser); Spe
 
 ### Test Scenarios
 
-1. **Identity and persistence.** A legacy clip with rows but no ids gains deterministic `guide_id`s; saving and reloading reproduces them; removing row 2 and adding a row does not reuse the removed id (`{guide}` identifiers stay attached to their rows); `guide_schema: 2` is written on save; the cap keeps `Add Guide` disabled at three rows.
-2. **Ownership toggling.** Selecting `PE chooses` on a Fixed row writes `timing_mode: "pe"`, keeps the authored frame value, and opens exactly one pending declaration; selecting `Fixed` back sends one declaration and, when the response carries a pinned `guide_updates` value, adopts **that** value — and adopts nothing when the response carries none.
+1. **Identity and persistence.** A legacy clip with rows but no ids gains the deterministic `guide_id` backfill; saving and reloading reproduces them; removing row 2 and adding a row gives the new row a **fresh** id that never equals the removed one (`{guide}` identifiers stay attached to their rows); a **modern** row's raw `frame_idx`/`frame`/`timing_mode` round-trips unchanged even when invalid (no client clamp); `guide_schema: 2` is written on save; the cap keeps `Add Guide` disabled at three rows.
+2. **Ownership toggling (local intent + pin-response adoption).** Selecting `PE chooses` on a Fixed row writes `timing_mode: "pe"`, keeps the authored frame value, and **builds exactly one pending toggle context** `{clip_id, guide_id, image_id, authored_frame, frame_count, revision, fingerprint}` (the step-12 sender transmits it; this step asserts the context, never the transport); selecting `Fixed` back builds one context and, when the **stubbed** response carries a pinned `guide_updates` value, adopts **that** value — and adopts nothing when the response carries none. A stubbed response whose context no longer matches the current authored state is ignored.
 3. **Authored value is never rewritten by a render.** A `done` payload with proposed/applied frames does not change the authored `frame_idx` on any row (asserted against the widget value and the persisted state), and a payload arriving while an uncommitted value sits in the field does not overwrite it.
 4. **Distinct proposed vs applied.** With `proposed_frame: 264` and `applied_frame: null`, the result line reads `PE chooses · Proposed frame 264 (11.00 s)` and the word Applied appears nowhere for that row; after a `done` payload with `applied_frame: 264` the line reads `PE chooses · Applied frame 264 (11.00 s)`; a `lifecycle: "previous"` row reads Previous and is visibly not current; a `null` renders as "no proposal"/"not applied" and never as `0`.
 5. **Per-card review state.** Proposed / Applied / Previous / Out of date render on exactly the clips they describe, an uncovered clip renders no proposal label, and a failed payload never marks a clip Applied (the existing label assertions carry into the new element).
 6. **Repaint stability.** Focus on the timing-mode select, the frame field and the card prompt survives a repaint; the guide row's and prompt area's `scrollTop` survive a repaint; the enhanced-prompt text selection survives a payload-arriving repaint. (Asserted on the stub's `scrollTop`/selection/focus fields, no geometry.)
-7. **Aligned frame count parity.** `h3FrameCountForDuration(15)` is 362 and `(4.75)` is 114, and the same function's values equal the backend alignment formula recomputed independently in the test (the clamp bounds shown by the frame field follow it).
-8. **Mode rules.** In Off the proposal controls are hidden while the guide inputs stay enabled; in Automatic the Manual action controls are hidden while the guide inputs stay enabled; the strip never obscures or disables another region's controls.
-9. **No regression.** Every existing test in the module stays green, including the region/lifecycle, seed, approval-carrier, completion and blocked-payload suites.
+7. **Aligned frame count parity (B2).** The parity vector is asserted against the backend formula recomputed independently in the test — `(15.0, 362)`, `(15.01, 362)`, `(8.0, 192)`, `(4.75, 124)`, `(11.0, 277)`, `(0.9375, 22)` — including the half-to-even case that a naive `Math.round` gets wrong, and the guide **timestamps** are asserted separately as `index / 24` (114 → 4.75 s, 132 → 5.50 s, 264 → 11.00 s), never as a duration→frame conversion. The clamp hints shown by the frame field follow the payload's `frame_count` when present and the parity-checked fallback otherwise.
+8. **Local intent vs transport (R1-B8).** This step's assertions stop at the local intent and the stubbed pin response; the actual POST, its ordering, replay fence and foreign-owner rejection belong to step 12's transport oracle. A step-10 test that asserts a transport call would be out of ownership.
+9. **Mode rules.** In Off the proposal controls are hidden while the guide inputs stay enabled; in Automatic the Manual action controls are hidden while the guide inputs stay enabled; the strip never obscures or disables another region's controls.
+10. **No regression.** Every existing test in the module stays green, including the region/lifecycle, seed, approval-carrier, completion and blocked-payload suites.
 
 ### Dependencies to Mock
 
@@ -113,14 +113,15 @@ build-units: tests/prompt-enhancement.test.mjs
 
 ## Acceptance Criteria
 
-1. Every guide row carries a stable `guide_id` (deterministic for a legacy row, never reassigned after removal) and an explicit `timing_mode`; `guide_schema: 2` is persisted with the rows.
-2. The timing-ownership control flips ownership, keeps the authored value, sends exactly one declaration, and adopts only a backend-pinned value when the response provides one.
-3. The authored frame field is never rewritten by a render or by a payload, and an uncommitted edit is not overwritten by a repaint.
+1. Every guide row carries a stable `guide_id` (one-time deterministic for a legacy row, fresh and never recycled for an added row, never reassigned after removal) and an explicit `timing_mode`; `guide_schema: 2` is persisted with the rows; a modern row's raw values are never clamped or coerced on the client.
+2. The timing-ownership control flips ownership, keeps the authored value, builds exactly one bounded toggle context, and adopts only a backend-pinned value whose context still matches the current authored state.
+3. The authored frame field is never rewritten by a render or by a payload, an uncommitted edit is not overwritten by a repaint, and the aligned bound is a hint rather than a rewrite.
 4. The per-guide result line distinguishes Fixed, Proposed, Applied and Previous, and a proposed frame is never displayed as applied.
 5. The per-card review state renders Proposed / Applied / Previous / Out of date on exactly the clips they describe, with no label for an uncovered clip.
 6. Card height, scroll position, text selection and keyboard focus survive repaints; the existing add/replace/remove identifiers and behaviours are preserved.
-7. Off and Automatic keep their declared view rules and never disable the authored guide inputs.
-8. The full Node suite is green with zero failures.
+7. The displayed timing comes from the payload's per-clip `frame_count` when present, and the fallback helper matches the backend alignment exactly on the shared parity vector (including half-to-even); guide timestamps are `index/24`.
+8. Off and Automatic keep their declared view rules and never disable the authored guide inputs.
+9. The full Node suite is green with zero failures.
 
 ## Premise references
 

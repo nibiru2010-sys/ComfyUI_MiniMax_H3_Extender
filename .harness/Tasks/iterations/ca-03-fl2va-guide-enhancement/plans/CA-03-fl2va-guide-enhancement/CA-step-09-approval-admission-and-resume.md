@@ -1,13 +1,13 @@
-# Step 09 — Revision-bound approval, admission counters and the resume snapshot
+﻿# Step 09 — Revision-bound approval, admission counters and the resume snapshot
 
 ## Step metadata
 
 - Plan step: 9 (id `CA03-09`)
 - Wave: 2 (backend integration)
 - Complexity: `frontier`
-- Touches: `extender.py`, `tests/test_prompt_enhancement_flow.py`, `tests/test_fl2va_resume_snapshot.py`
+- Touches: `extender.py`, `tests/test_prompt_enhancement_flow.py`, `tests/test_fl2va_resume_snapshot.py`, `tests/test_prompt_enhancement_render.py`
 - Depends on: step 08
-- Dependency reason: `behavior+resource` — admission compares the head, the digest decision (07) and the applied frames (07/08); serializes on `extender.py`
+- Dependency reason: `behavior+resource` — admission compares the head, the digest decision (07) and the applied frames (07/08); serializes on `extender.py` and, for the composed A5(ii) and Automatic oracles, on `tests/test_prompt_enhancement_render.py` after steps 06-07
 - Parallel: none (level E of wave 2)
 
 ## Objective
@@ -18,14 +18,15 @@ Make publication and admission one revision-bound decision: an approval is admit
 
 ### File: extender.py (modify)
 
-1. **The approval token binds the triple (D-11 in the plan index).** The carrier grammar is closed and is **not** changed (a Preserve): an approval remains an opaque 64-hex digest. The digest is now defined over the triple, so it cannot be satisfied by byte-identical text at another revision:
+1. **The approval token binds the triple (D-11), and every submission carries the revision/fingerprint pair (D-11a).**
    - `_fl2va_approval_token(record) -> str` = sha256 over the canonical JSON of `{"v": 1, "revision": record.head_revision, "identity": record.record_identity, "generation": record.approval_generation}`;
-   - the payload returns it as `approval_token` (a digest only — no revision value is persisted by the browser, and the browser's in-memory `revision` is re-read on load/reload/every status response);
-   - admission compares the submitted carrier digest against the freshly computed token for the **current head** with `hmac.compare_digest`, so an approval for an earlier revision is stale even when its text is byte-identical, and a record re-read after an edit mints a different token.
-   Registered rationale: the alternative (a new multi-member carrier shape) would reopen the closed carrier grammar and its tests, which the plan must not weaken.
+   - the payload returns it as `approval_token` (a digest only); the browser submits it through the existing naked-digest `approval` carrier shape, which stays exactly as it is — the token *is* the revision binding, so an approval needs no extra carrier members;
+   - admission compares the submitted digest against the freshly computed token for the **current head** with `hmac.compare_digest`, so an approval for an earlier revision is stale even when its text is byte-identical, and a record re-read after an edit mints a different token;
+   - the **revision/fingerprint pair** on every *non-approval* submission and on Resume travels in the bounded additive carrier shape that step 05 owns (D-11a); this step consumes it, never redefines the grammar. A submission's `fingerprint` is recomputed from the resolved authored inputs and compared with the submitted value inside the same operation, and `fl2va_submission_verdict` then decides admit/advance/stale from the carried `revision` (step 05); a partial pair, a non-canonical digest or a pair on a Ref2VA request is refused with the unchanged carrier error class.
+   - Every **issued** token is tested both ways: a token actually minted by an admitted proposal is accepted by a second admission and refused after any advance (revision, generation or identity), and a token issued for one mode is refused on the other mode's path.
 
 2. **Admission boundary.** `_resolve_enhancement_execution` for FL2VA:
-   - on an approval carrier, admits only when the parsed record is the head (read from disk in this pass), the digest matches the recomputed token, the plan state is admittable, and every requested clip is covered; it then returns the render decision with the approved entries;
+   - on an approval carrier, admits only when the parsed record is the head (read from disk in this pass), the digest matches the recomputed token, the plan state is admittable, and every requested clip is covered; it then returns the render decision whose immutable bundle is the record's accepted entries — the composed prompt **and** the resolved guide indices per clip (step 05's persisted entries) plus the image roster — so the renderer receives exactly what approval covered (R1-B3);
    - a stale approval returns `{"kind": "stale"}` with the closed change categories and **no** renderer, no sampler, no write and no head advance — the render inputs are still resolved (the hook cannot see staleness), which the tests assert explicitly as "resolved inputs, zero samples";
    - a **final** admission re-check runs immediately before `renderer(...)` is invoked in `_extend_enhanced`: the head is re-read and the token recomputed; a mismatch (an authored edit landed between the decision and the call) aborts with the stale outcome, so an edit before render admission invalidates admission and a later edit can never mutate the inputs of an already-admitted render;
    - a replayed request id is refused through step 05's replay rule before this check.
@@ -37,10 +38,10 @@ Make publication and admission one revision-bound decision: an approval is admit
 5. **The inherited action plan, counted.** The FL2VA path reuses `pe.action_plan` unchanged (`prompt_enhancement.py:722-773`) with the FL2VA store, and the counters stay: eligibility is every `validated == false` clip in card order; Prepare resolves `reuse`/`supplement`/`full`; a complete current record costs 0 calls and writes nothing; an empty eligible set costs 0 calls and publishes nothing; the write modes are `full`/`merge`/`replace`; Regenerate all is one deliberate fresh call per click; one-clip Regenerate requires a current complete proposal and replaces that entry atomically with peers byte-identical; Approve is 0 provider calls and 1 admission iff the proposal is the current head and complete; a repeated Prepare while complete is idempotent; an ordinary unapproved Queue never renders; a Validated clip whose checkpoint is missing still raises the existing hard error; **locking** a covered clip costs 0 calls and 0 admissions at the toggle and its entry stays admittable (a later Queue admits once and renders from cache with 0 samples); **unlocking** makes the clip eligible again and, while the proposal still covers it, the pre-unlock approval stays valid and admittable (1 admission, 0 samples) — it refuses as incomplete (0 admissions, 0 provider calls) only once the proposal no longer covers it; Off performs no enhancement admission at all.
 
 6. **The resume snapshot.**
-   - `fl2va_snapshot_block(...)` builds `{"schema": 1, "owner", "project", "mode", "head_revision", "record_identity", "approval_generation", "clip_ids", "timing": {clip_id: {"frame_count", "fps"}}, "seeds": {clip_id: seed}, "sampling": <effective sampling inputs>, "completed": [{"clip_id", "commit_id", "provenance"}]}` — the immutable admitted execution snapshot, written once **before** the first sample and updated atomically (same record, one write per clip commit) as clips complete. It contains no path, no credential, no prompt text and no media.
-   - `resume_id(record) -> str` — a digest over the whole snapshot block, which is the value the payload exposes as `snapshotId` and the FE returns on Resume.
-   - `resolve_resume(record, *, submitted_id, current_inputs) -> Mapping` — pure verdict: `{"kind": "refuse", "reason": "missing"|"invalid"|"mismatch"}` when the snapshot is absent, unreadable, its `resume_id` differs, or any bound member differs from the current inputs (owner, project, mode, head revision, record identity, approval generation, ordered clip ids, aligned timing, effective seeds, effective sampling inputs, and the completed clips' commit ids and provenance); `{"kind": "resume", "completed": [...], "pending": [...]}` only when every member matches. A refusal happens before any sampler call, spends nothing and returns "interrupted run can no longer be resumed — run again".
-   - **Revocation** (snapshot cleared in the same atomic write as its cause): any authored edit, guide-mode toggle, mode/project/workflow switch, new approval, new Run, or publication for a newer revision.
+   - `fl2va_snapshot_block(...)` builds `{"schema": 1, "owner", "project_token", "mode", "head_revision", "record_identity", "approval_generation", "clip_ids", "timing": {clip_id: {"frame_count", "fps"}}, "seeds": {clip_id: seed}, "sampling": <effective sampling inputs>}` — the immutable admitted execution snapshot, written **once, before the first sample**, in the same atomic record write as the admission, and never rewritten per clip. It contains no path, no credential, no prompt text and no media. The completed-clip set is **not** a snapshot member: at resume time it is derived from the committed manifest segments (clip id, commit id and provenance read from the descriptor), so a crash cannot leave a "completed" list that disagrees with the cache (amended D-5 / R1-B9). A snapshot whose head/record/generation no longer match is refused, and a clip whose descriptor is `unknown` or whose commit id is absent is treated as unfinished, never as completed.
+   - `resume_id(record) -> str` — a digest over the whole snapshot block, which is the value the payload exposes as `snapshotId` and the FE returns on Resume (through the bounded `resume` carrier shape, step 05).
+   - `resolve_resume(record, *, submitted_id, current_inputs) -> Mapping` — pure verdict: `{"kind": "refuse", "reason": "missing"|"invalid"|"mismatch"}` when the snapshot is absent, unreadable, its `resume_id` differs, or any bound member differs from the current inputs (owner, project token, mode, head revision, record identity, approval generation, ordered clip ids, aligned timing, effective seeds, effective sampling inputs), or when the derived completed set contains a descriptor that is no longer committed; `{"kind": "resume", "completed": [...], "pending": [...]}` only when every member matches. A refusal happens before any sampler call, spends nothing and returns "interrupted run can no longer be resumed — run again".
+   - **Revocation** (the snapshot cleared in the same atomic write as its cause): any authored edit, guide-mode toggle, mode/project/workflow switch, new approval, new Run, or publication for a newer revision — every one of those is already a record write, so the clear is in that same write and cannot tear.
    - **One-shot per admitted execution:** a second Resume while one is in flight is refused and the control is disabled (`resume_available: false` with the reason); a failed Resume leaves the snapshot recoverable and retryable while still valid; a successful Resume clears it. An approval never resumes, an ordinary Queue or Automatic Run never resumes implicitly, and a new Run always starts fresh and revokes the snapshot.
    - After reload an invalid snapshot surfaces the same refusal message with the control disabled.
 
@@ -52,6 +53,7 @@ Make publication and admission one revision-bound decision: an approval is admit
 
 - `tests/test_fl2va_resume_snapshot.py` (create): the snapshot binding/revocation/one-shot matrix.
 - `tests/test_prompt_enhancement_flow.py` (modify): `test_action_plan_counters` and `test_unlock_keeps_covered_approval_admittable` (named successors) plus the paused/late-response case.
+- `tests/test_prompt_enhancement_render.py` (modify, additively): the composed A5(ii) oracle `test_reuse_digest_composed_fixed_index_change_misses`, the Automatic-fresh-run counters and the issued-token cross-mode replay, because those need the conditioner/sampler seam and the real renderer. The file is serialized after steps 06-07 by the depends chain (06 → 07 → 08 → 09).
 
 ## Files to Create/Modify
 
@@ -60,6 +62,7 @@ Make publication and admission one revision-bound decision: an approval is admit
 | `extender.py` | modify |
 | `tests/test_fl2va_resume_snapshot.py` | create |
 | `tests/test_prompt_enhancement_flow.py` | modify |
+| `tests/test_prompt_enhancement_render.py` | modify (additive: three new tests, no existing assertion edited) |
 
 ## Unit Test Requirements
 
@@ -77,12 +80,15 @@ Categorization: TestType `unit` for the pure token/verdict functions and `integr
 2. **`test_unlock_keeps_covered_approval_admittable`** (named successor). Lock a covered clip: 0 calls and 0 admissions at the toggle, the entry stays admittable, a later Queue admits once and renders from cache with 0 samples. Unlock: the clip is eligible again and, while the proposal covers it, the pre-unlock approval is still valid and admittable with 1 admission and 0 samples; only once the proposal no longer covers the clip does it refuse as incomplete with 0 admissions and 0 provider calls, and the refusal requires Prepare.
 3. **Paused / late response.** A paused fake response released **after** an authored edit or a newer action: the execution has already cost exactly one started provider call, the late result is rejected with **zero additional** provider calls and zero sampler calls, no write and no export; an asset replacement and an early completion behave the same; the retried key is retired so a late payload cannot be consumed by a later action.
 4. **Identical-bytes regeneration.** Regeneration returning identical provider bytes yields a new approval generation while the content-only reuse digest is unchanged, and the pre-regeneration approval (and its token) is refused with zero calls and zero admissions, resolving render inputs but never sampling.
-5. **`test_resume_snapshot_binding_and_revocation`** (named successor). After an interrupt that committed one clip: Resume against the admitted snapshot keeps the completed clip and the unfinished clip's effective inputs, spending **zero provider calls**; a snapshot whose `snapshotId` differs, whose owner/project/mode/head/record/approval/ordering/timing/seed/sampling input/commit-or-provenance differs, or which is unreadable, refuses before sampling with zero calls, zero samples, no render and the "run again" message. An absent snapshot refuses identically.
-6. **Revocation matrix.** Each of: an authored edit, a guide-mode toggle, a guide add/replace/remove, a mode switch, a project switch, a workflow switch, a new approval, a new Run, and a publication for a newer revision — clears the snapshot, and a Resume afterwards refuses with the disabled control and a stated reason.
-7. **One-shot and failure.** A second Resume while one is in flight is refused and the control disabled; a failed Resume leaves the snapshot recoverable and retryable while still valid; a successful Resume clears it; an ordinary Queue and an Automatic Run never resume implicitly; a new Run starts fresh and revokes; an approval never resumes.
-8. **Reload.** After a reload with an invalid snapshot the payload reports the refusal message and `snapshot_id: null` with the control disabled; a valid one still offers Resume.
-9. **Admission after an edit (the final re-check).** An edit that lands between the decision and the renderer call aborts with the stale outcome: zero sampler calls, byte-identical record, no admission — and an edit that lands **after** an admitted render's first sample does not mutate that render's inputs (the recorded conditioner arguments stay those of the admitted proposal).
-10. **Typed members.** `revision`, `approval_generation`, `approval_token`, `plan_state`, `snapshot_id`, `requested_clip_ids` and `previous_proposal` are present with closed-vocabulary/integer/digest types only; a missing plan state reports `stale`; an Automatic payload uses exactly nine `automatic-*` members and never `automatic-ready`; `previous_proposal` is labelled and never approvable.
+5. **`test_resume_snapshot_binding_and_revocation`** (named successor). After an interrupt that committed one clip: Resume against the admitted snapshot keeps the completed clip and the unfinished clip's effective inputs, spending **zero provider calls**; the completed set is derived from the committed manifest descriptors, so a snapshot whose completed clip's descriptor was dropped or marked `unknown` treats it as **unfinished** (it is not resumed from a torn or uncommitted write). A snapshot whose `snapshotId` differs, whose owner/project token/mode/head/record/approval/ordering/timing/seed/sampling input differs, or which is unreadable, refuses before sampling with zero calls, zero samples, no render and the "run again" message. An absent snapshot refuses identically.
+6. **`test_reuse_digest_composed_fixed_index_change_misses`** (A5(ii), moved here from step 07 because it needs admission). The fake provider returns identical bytes both runs; only one **Fixed** guide's authored index differs (131 in the first run, 132 in the second), so the composed text changes (`[G1 @ 5.46 s]` → `[G1 @ 5.50 s]`). Prepare composes the new final text, the approval admits it, the computed decision **misses**, the conditioner spy receives both the changed emitted text and the new index 132, and the unchanged peer clip reuses. Only this case asserts that the emitted text changed; step 07's seam tests assert only the digest mechanics.
+7. **Automatic fresh run (A4 counter half, moved here from step 06 because it needs admission).** With `mode="automatic"` and a fresh admitted run token: exactly one fake provider request; the sampler is invoked only after an accepted full `ok` answer; a refused, an incomplete and an invalid answer each produce zero renderer and zero sampler calls and no replacement record; a redelivered terminal token produces zero additional calls through the FL2VA store's terminal markers.
+8. **Issued-token replay across modes (`test_issued_approval_replay_across_modes_is_refused`).** A token actually minted by an FL2VA admission is refused on the Ref2VA path and vice versa, with zero calls, zero samples, no write, no admission and no head advance; the matching same-mode issued token is admitted. This complements step 06's seeded seam-level replay case (R1-B6/R1-B8).
+9. **Revocation matrix.** Each of: an authored edit, a guide-mode toggle, a guide add/replace/remove, a mode switch, a project switch, a workflow switch, a new approval, a new Run, and a publication for a newer revision — clears the snapshot, and a Resume afterwards refuses with the disabled control and a stated reason.
+10. **One-shot and failure.** A second Resume while one is in flight is refused and the control disabled; a failed Resume leaves the snapshot recoverable and retryable while still valid; a successful Resume clears it; an ordinary Queue and an Automatic Run never resume implicitly; a new Run starts fresh and revokes; an approval never resumes.
+11. **Reload.** After a reload with an invalid snapshot the payload reports the refusal message and `snapshot_id: null` with the control disabled; a valid one still offers Resume.
+12. **Admission after an edit (the final re-check).** An edit that lands between the decision and the renderer call aborts with the stale outcome: zero sampler calls, byte-identical record, no admission — and an edit that lands **after** an admitted render's first sample does not mutate that render's inputs (the recorded conditioner arguments stay those of the admitted proposal).
+13. **Typed members.** `revision`, `approval_generation`, `approval_token`, `plan_state`, `snapshot_id`, `requested_clip_ids` and `previous_proposal` are present with closed-vocabulary/integer/digest types only; a missing plan state reports `stale`; an Automatic payload uses exactly nine `automatic-*` members and never `automatic-ready`; `previous_proposal` is labelled and never approvable.
 
 ### Dependencies to Mock
 
@@ -113,11 +119,11 @@ contracts: A3 (action plan counters, both lock/unlock branches)
 files: tests/test_prompt_enhancement_flow.py
 
 unit: py-fl2va-admission-resume
-covers: extender.py (the FL2VA approval token and its admission re-check, the terminal-result triple comparison, Previous/reactivation, the action-plan counters over the FL2VA store, the resume snapshot block/verdict/revocation/one-shot rules, the typed payload members)
-consumers: the frontend states and declaration sender (step 12), the guide-strip display (step 10), the docs (14)
-build-units: tests/test_fl2va_resume_snapshot.py, tests/test_prompt_enhancement_flow.py
+covers: extender.py (the FL2VA approval token and its admission re-check, the submission revision/fingerprint comparison, the terminal-result triple comparison, Previous/reactivation, the action-plan counters over the FL2VA store, the resume snapshot block/verdict/revocation/one-shot rules, the typed payload members, the immutable render bundle)
+consumers: the frontend states and declaration sender (step 12), the guide-strip display (step 10), the A3 offline lane (16), the docs (14)
+build-units: tests/test_fl2va_resume_snapshot.py, tests/test_prompt_enhancement_flow.py, tests/test_prompt_enhancement_render.py
 
-**Affected test paths:** `tests/test_fl2va_resume_snapshot.py` (mode: add), `tests/test_prompt_enhancement_flow.py` (mode: add).
+**Affected test paths:** `tests/test_fl2va_resume_snapshot.py` (mode: add), `tests/test_prompt_enhancement_flow.py` (mode: add), `tests/test_prompt_enhancement_render.py` (mode: add).
 
 ## Acceptance Criteria
 
@@ -126,14 +132,16 @@ build-units: tests/test_fl2va_resume_snapshot.py, tests/test_prompt_enhancement_
 3. Every action-plan row holds its declared provider-call, publication, admission and status counters, including both lock/unlock branches, the two Regenerate scopes, idempotent Prepare, the Validated-missing-checkpoint hard error and the Off zero-admission rule.
 4. A regeneration returning identical bytes yields a new approval generation while the content-only reuse digest is unchanged, and the superseded approval is refused with zero calls and zero admissions.
 5. A paused response released after an edit or a newer action costs exactly one started call and is rejected with zero additional calls, zero samples, no write and no export.
-6. Resume is admitted only for a snapshot whose every bound member matches the current admitted execution, refuses before sampling with zero provider calls otherwise, is revoked by every listed event, is one-shot per execution, retryable after failure, cleared on success, and never implicit.
+6. Resume is admitted only for a snapshot whose every bound member matches the current admitted execution, refuses before sampling with zero provider calls otherwise, is revoked by every listed event, is one-shot per execution, retryable after failure, cleared on success, and never implicit; its completed set is derived from the committed manifest descriptors, so a torn or uncommitted descriptor is treated as unfinished.
 7. The typed payload exposes only closed-vocabulary tokens, integers and opaque digests, reports a missing plan state as stale, and never marks Previous as approvable.
-8. The Ref2VA approval, action plan and refusal behaviour are unchanged, and Off performs no enhancement admission.
-9. The Python suite is green with zero failures and zero collection errors.
+8. An issued approval token is admitted once for its own head and refused after any revision/identity/generation advance and on the other mode's path; the non-approval submission pair (revision + fingerprint) and the Resume snapshot shape are carried in the bounded D-11a grammar, with a partial pair refused.
+9. The composed A5(ii) flow changes the emitted timestamp (131 → 132 on a Fixed row with unchanged provider bytes), the computed decision misses and the conditioner receives the new text and index, while the peer reuses; the Automatic fresh run spends exactly one request and samples only after an accepted full result.
+10. The Ref2VA approval, action plan and refusal behaviour are unchanged, and Off performs no enhancement admission.
+11. The Python suite is green with zero failures and zero collection errors.
 
 ## Premise references
 
-G1 (aligned timing in the snapshot), G4 (the Validated hard error path), G5 (the reuse decision the counters observe), G6 (the render handoff the re-check precedes), G7 (the gate that precedes all of this). Spec: `## Approval, revision, and arrival` (advance order, arrival, content-as-well-as-revision, terminal tokens, failure and reload, atomic review, the action plan), `## Cache, provenance, and resume` (Resume), `## Load, sample, and admission` (No-load, admission boundary, failure accounting), `## Resolved invariants` 5 and 8, A3, A5; plan-index D-11 (the approval token).
+G1 (aligned timing in the snapshot), G4 (the Validated hard error path), G5 (the reuse decision the counters observe), G6 (the render handoff the re-check precedes), G7 (the gate that precedes all of this), the manifest commit path at `fl2va_engine.py:1475-1499` (the derived completed set). Spec: `## Approval, revision, and arrival` (advance order, arrival, content-as-well-as-revision, terminal tokens, failure and reload, atomic review, the action plan), `## Cache, provenance, and resume` (Resume), `## Load, sample, and admission` (No-load, admission boundary, failure accounting), `## Resolved invariants` 5 and 8, A3, A5, A4; plan-index D-11 (the approval token) and D-11a (the bounded carrier extension).
 
 ## Boundary declaration
 
@@ -147,7 +155,7 @@ Durable/stateful boundary: **the FL2VA record** (head, approval generation, cove
 | Amends | none |
 | Replaces | none |
 | Preserves | every existing test in `tests/test_prompt_enhancement_flow.py` other than what the additions cover: the Ref2VA prepare/regenerate/approve counters, the carrier tests, the cache-set payload tests, the seed-advance tests, the lazy-hook tests and the new step-05 scope cases; the Ref2VA approval comparison; the Off paths; and the render-seam suite |
-| Adds | `test_action_plan_counters`, `test_unlock_keeps_covered_approval_admittable`, `test_resume_snapshot_binding_and_revocation` (named successors), the paused/late-response case, the identical-bytes regeneration case, the revocation matrix, one-shot/failure/reload, the post-decision edit re-check, and the typed-member matrix |
+| Adds | `test_action_plan_counters`, `test_unlock_keeps_covered_approval_admittable`, `test_resume_snapshot_binding_and_revocation` (named successors), `test_reuse_digest_composed_fixed_index_change_misses` (A5(ii)), the Automatic-fresh-run counters, `test_issued_approval_replay_across_modes_is_refused`, the paused/late-response case, the identical-bytes regeneration case, the revocation matrix, one-shot/failure/reload, the post-decision edit re-check, the submitted revision/fingerprint pair cases and the typed-member matrix |
 | Harness-change | none (consumes step 04's fixtures) |
 | Quarantine | none |
 
