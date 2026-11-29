@@ -5,7 +5,7 @@
       "step": "prepare",
       "pass": true,
       "evidence": {
-        "prompt_id": "42f621c6b1234982917ba5c887c888e9",
+        "prompt_id": "231d789b15244071a6d492ef00777791",
         "provider_calls": 1,
         "renderer_entries": 0,
         "publications": 1,
@@ -504,7 +504,7 @@
     },
     {
       "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\fl2va_host_standin.py",
-      "sha256": "0f01235fb4309f8e8d2d536827304a97dff8bd3f88291da54278f6083d153b8e"
+      "sha256": "e20efbf145f70100232d2f601892446fbab47ca7ca6aa28f4512342b1b98d881"
     },
     {
       "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\fl2va_fixtures.py",
@@ -512,11 +512,11 @@
     },
     {
       "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\extender.py",
-      "sha256": "cefd5a7be31acdf7a6787ed0f821c4f812970b1ede29266d81f9696c9d3002ee"
+      "sha256": "486fdcc4de682fccee954b0481e4d88a054f8977cde3562b12cc71b22d793a84"
     },
     {
       "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\prompt_enhancement.py",
-      "sha256": "40e56cb1813dd01eb300f43b1ed892dcd33482bc1f43b5be1570a969af3b38dc"
+      "sha256": "af693ef54489896e5627d617a2adccb5b4ebcc82bf7803dee7e907ad14a26ab4"
     },
     {
       "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\fl2va_engine.py",

@@ -1,11 +1,14 @@
 # Gate receipts — ca-03-fl2va-guide-enhancement
 
-Read back and reconciled by step 15 against **one delivered identity**, `51b5161b0204da4ba4e6658f79be0daf5f743506`
-(`51b5161`, "CA-03: add the isolated browser lane and the offline composition lane"), workspace clean
-(`git status --porcelain` empty at read-back, 2026-11-29 16:37 +03:00).
+Read back and reconciled by step 15 against **two delivered identities**: the first delivery
+`51b5161b0204da4ba4e6658f79be0daf5f743506` (`51b5161`, "CA-03: add the isolated browser lane and the offline
+composition lane"), and — after the Round-1 code-review repair (`a2f5f08`, `fb5b912`) — the round-2 delivery
+`5f8842e6f751d98f162d606314786c8b79b8a6b2` (`5f8842e`). The wave table below records the **first delivery**; the
+section "The Round-1 repair wave and the round-2 delivery identity" records the receipts that name `5f8842e`, and it
+is the identity the gate rests on.
 
 This record **does not re-run any gate**. Every run id below is a broker run; no gate lane was executed by step 15.
-(The two local, unbrokered readback runs used only to obtain per-item PASSED lines are described in
+(The local, unbrokered readback runs used only to obtain per-item PASSED lines are described in
 `test-migration-closure.md` "Method" and are explicitly not gate receipts; they are not used as a pass condition
 anywhere in this record.)
 
@@ -101,43 +104,90 @@ No lane cluster names `7f552ea` (step 12's backend commit): it was created at 16
 Wave-4 Python row for `58655cb` (`9d4572c2…`) was taken on an uncommitted worker tree and is invalid; `0bb1fc7b…`
 is the valid re-run.
 
+## The Round-1 repair wave and the round-2 delivery identity — `5f8842e`
+
+Round 1 of the code review returned `NEEDS-REVISION` at `453dcb9`; the repair is `a2f5f08` plus `fb5b912`; Round 2
+returned `APPROVED-WITH-MINOR` at `5f8842e`. Round 1's verdict is committed in `5f8842e`'s
+`reviews/code-review.md`; Round 2's record is present in the working tree at read-back and **not yet committed**
+(see "What this record cannot establish").
+
+The four lane receipts that name the repaired tree were submitted after the `5f8842e` commit
+(`2026-11-29 18:50:13 +03:00` = `15:50:13Z`) within 41 seconds of it, and **all four share**
+`workspace_digest_submitted = 60dfc6d521dd08feeff3f0703bb2a5fc20802b1b6734c39ebb0fa6add04179ce`:
+
+| Commit named | Lane | run_id | sel / exe | exit | workspace at submission |
+|---|---|---|---|---|---|
+| **`5f8842e`** | Python fast-default | `acb246d142f341909307def7010d6ad3` | **798 / 798** | **0** | clean — **the delivered gate receipt** |
+| | VerySlow (governed empty) | `534df751ac694abb82df13e4d0cda6f1` | 0 / 0 | **5** | clean — recorded zero-selection receipt (`child_exit_code_5`) |
+| | JavaScript (8 tracked modules + both lane modules) | `ace3d8cce9c24a9d85a57ac6f7854483` | — | 0 | clean |
+| | Browser lane (both lane modules, glob form) | `f2bab876613a4e438c839e3abd23e350` | — | 0 | clean |
+
+**Provenance, the same two-source rule as above.** The broker store (`callagent test history`,
+`callagent test status RUN_ID`) confirms for each row: `run_id`, adapter, argv, terminal state
+(`child_exit_code_0`; `child_exit_code_5` for the VerySlow row), `submission_seq` 3440–3443, the timestamps and the
+shared workspace digest. The `workspace_head_commit` / `workspace_dirty` fields were captured by the orchestrating
+session that submitted the runs and are **not retained by the broker store** — exactly as for the Wave-5 rows below —
+so the `5f8842e` attribution is by submission time after the commit plus the identical pinned digest, stated rather
+than assumed, never inferred from a timestamp alone.
+
+**Pass lines.** Fast-default `798 passed, 79 subtests passed`, exit 0 (verified independently by a local unbrokered
+readback at `5f8842e`, which also reports the A3 lane module `9 pass / 0 fail` and the tracked JS suite
+`128 pass / 0 fail`). The VerySlow row selects nothing by design — governed empty, 0 collection errors. The JS and
+lane rows are `child_exit_code_0`; the broker's generic adapter stores no per-suite counts.
+
+**Two earlier repair-wave runs are not valid commit receipts.** `f71a10819adc40309b1854ad93317a1b` (seq 3439,
+fast-default, passed) and `86035e0692414c5b8c9f0cce70bc44e7` (seq 3438, one targeted test, passed) ran on the
+pre-commit repair working tree at 15:48Z with `workspace_digest 8bd79fe1…` — before `5f8842e` existed. They are
+recorded for completeness and carry no clean claim.
+
+**Review rounds recorded.** Round 1 `NEEDS-REVISION` at `453dcb9` (the report is in `5f8842e`'s
+`reviews/code-review.md`); Round 2 `APPROVED-WITH-MINOR` at `5f8842e` (the report is the uncommitted modification to
+the same file at read-back). Neither verdict is a gate receipt, and neither is treated as one.
+
 ## The governed-empty VerySlow rows
 
-Five VerySlow runs exist and **every one selected 0 tests**: `a315086f…` (baseline), `43d4ecec…`, `ad903ba4…`,
-`e5e2164d…` and `5fcb5eae…`. Each carries `child_exit_code: 5` and the broker therefore reports
+Six VerySlow runs exist and **every one selected 0 tests**: `a315086f…` (baseline), `43d4ecec…`, `ad903ba4…`,
+`e5e2164d…`, `5fcb5eae…` (all on pre-delivery trees) and `534df751ac694abb82df13e4d0cda6f1` (**the round-2 receipt,
+which names the delivered tree `5f8842e`**). Each carries `child_exit_code: 5` and the broker therefore reports
 `state: "failed"` with `selection_detail` "selection consistent: 0 selected = 0 executed + 0 not-run". Under the
 governed-empty rule this is a **recorded zero-selection receipt**, neither a pass nor a test failure: exit 5 is
 pytest's "no tests collected". Nobody may read the `failed` state as a red lane, and nobody may read it as green.
 
 ## One clean delivered identity — what reconciles and what does not
 
-- **Python fast-default: valid at the delivered commit.** `a689d1126ba843b8847acee24973befa` names
+- **The delivered identity is `5f8842e`, and it has its own four receipts.** The round-2 section above names
+  `acb246d1…` (fast-default, 798 selected = 798 executed), `534df751…` (VerySlow, governed empty), `ace3d8cc…`
+  (JavaScript) and `f2bab876…` (browser lane), all on the shared digest `60dfc6d5…`. **These close the two
+  first-delivery gaps**: G-1 (no in-scope VerySlow receipt naming the delivered commit) and G-6 (the JavaScript
+  count resting on tree equivalence).
+- **The first delivery's Python receipt: valid at `51b5161`, superseded.** `a689d1126ba843b8847acee24973befa` names
   `51b5161b0204da4ba4e6658f79be0daf5f743506` with `workspace_dirty: false`, `workspace_untracked_count: 0`,
-  777 selected = 777 executed, exit 0. This is the receipt the gate rests on.
+  777 selected = 777 executed, exit 0. It was the receipt the first gate rested on, and it remains a valid receipt
+  **for that tree**; it says nothing about the repaired tree.
 - **The Wave-5 JavaScript and browser rows share one pinned tree.** `0fdca883…`, `d88b5230…`, `0ae9a9aa…` and
   `1eb7ab9b…` all carry `workspace_digest_submitted = fbf35698abfb5052846c30c86968e54b2dae1d6a46d2d53bf4d85e08d37759de`,
   the **same** digest as `a689d112…` — the clean `51b5161` tree. Only `a689d112…` carries the head-field; the other
   four are attributed to `51b5161` **by identical pinned digest plus submission time after the commit**, which is
   stated rather than assumed.
-- **The 117 JavaScript count does not come from a receipt naming `51b5161`.** The delivered tree's JS receipt
-  (`0fdca883…`) is a combined run of the eight tracked modules **and** both lane modules, and the broker's generic
-  adapter stores no per-suite counts. The `117 / 117` line comes from clean runs at `1918a6c`
+- **The 117 JavaScript count does not come from a receipt naming `51b5161` — historical.** The first-delivery JS
+  receipt (`0fdca883…`) is a combined run of the eight tracked modules **and** both lane modules, and the broker's
+  generic adapter stores no per-suite counts. The `117 / 117` line comes from clean runs at `1918a6c`
   (`d4bc066d12234f2f9fbd891ea732cbf1`) and `58655cb` (`25ddc478d3b14f009d5d83de7d2ac610`). Reconciliation: `51b5161`
   adds only `tests/browser-lane/*` and `tests/fl2va_a3_host.py`, so `git diff 1918a6c..51b5161 -- tests/*.test.mjs`
   is empty and the eight modules are byte-identical to the tree the 117 was measured on. The count is sound, but it
-  is an **equivalence**, not a receipt that names the delivered commit — recorded so it is not mistaken for one.
-- **No in-scope VerySlow receipt names `51b5161` — named gap.** The last VerySlow row (`5fcb5eae…`) shares the
-  pinned digest `d7127bc20a9fc1cc796d3b57049e1c01d6e21f14f8a45048d8f100628e797817` with the pre-delivery
-  `24c84440…` run on the `1918a6c` tree, i.e. it names that tree and not the delivered commit. Its result
-  (0 selected) cannot change at `51b5161`: the delivered commit adds no `test_*.py` module, and the delivered
-  selection is 777 (the same collection the `-m "veryslow and not quarantine"` filter runs over). That is a
-  **reasoned invariance, not a receipt**. If closeout wants a VerySlow receipt that names `51b5161`, the committing
-  session must re-run that one lane; step 15 must not manufacture it.
-- **The gate conjunction.** Fast-default (777 selected = 777 executed, 0 failed, 0 collection errors) **AND** the
-  in-scope hard VerySlow receipt (governed-empty: 0 selected, exit 5, 0 collection errors) are both recorded with
-  zero failures and zero collection errors. No baseline, identity-diff or "no new regressions" comparison is used
-  as a pass condition anywhere in this record; the count progression 406 → 454 → 614 → 687 → 695 → 714 → 726 →
-  748 → 749 → 773 → 777 is **forensic only**.
+  was an **equivalence**, not a receipt naming the delivered commit; for `5f8842e` the JS receipt `ace3d8cc…` names
+  the tree, and the repaired tree's tracked-suite count is 128 (local readback, `128 pass / 0 fail`).
+- **No in-scope VerySlow receipt names `51b5161` — historical, closed for `5f8842e`.** The last pre-delivery VerySlow
+  row (`5fcb5eae…`) shares the pinned digest
+  `d7127bc20a9fc1cc796d3b57049e1c01d6e21f14f8a45048d8f100628e797817` with the pre-delivery `24c84440…` run on the
+  `1918a6c` tree, i.e. it names that tree. Its result (0 selected) could not change at `51b5161` — the reasoning was
+  recorded as an invariance, not a receipt. For the repaired delivery the record is no longer a reasoning step:
+  `534df751ac694abb82df13e4d0cda6f1` names the `5f8842e` tree (digest `60dfc6d5…`), selects 0 and exits 5.
+- **The gate conjunction.** For the delivered identity: fast-default (798 selected = 798 executed, 0 failed,
+  0 collection errors) **AND** the in-scope hard VerySlow receipt (governed-empty: 0 selected, exit 5,
+  0 collection errors) are both recorded with zero failures and zero collection errors. No baseline, identity-diff
+  or "no new regressions" comparison is used as a pass condition anywhere in this record; the count progression
+  406 → 454 → 614 → 687 → 695 → 714 → 726 → 748 → 749 → 773 → 777 → 798 is **forensic only**.
 
 ## The one intermittent lane failure
 
@@ -161,8 +211,18 @@ product check of the Automatic plan-state closure — and was fixed in `1918a6c`
   submission time and it carries no clean claim.
 - It cannot turn a `dirty: true` row into a commit receipt; `9d4572c2…` stays invalid and is superseded by
   `0bb1fc7b…`.
+- It cannot prove a clean claim for the round-2 rows from the broker store alone: the `workspace_head_commit` /
+  `workspace_dirty` fields are not retained there, so those four rows rest on the submitting session's captured
+  fields plus the pinned digest and post-commit submission time. The same limitation applies to the Wave-5 JS/browser
+  rows.
+- It cannot close the record: **Round 2's verdict is present in the working tree, not committed** — the
+  `reviews/code-review.md` modification at read-back is the Round-2 report. Merging without committing it would
+  leave the delivered tree carrying only Round 1's `NEEDS-REVISION` record.
 - It cannot show the browser lane is deterministic in general: one failure and two passes at one digest is
-  evidence of an intermittent first-run effect, not of a zero-flake rate.
+  evidence of an intermittent first-run effect, not of a zero-flake rate. The round-2 lane receipt
+  (`f2bab876…`, exit 0) is one passing run, not a rate.
+- It cannot vouch for the A3 committed receipt's **dependency hashes**: three of the ten no longer describe the
+  delivered bytes (see `deferred-register.md` D-9). That is an evidence-binding defect, not a gate row.
 - It says nothing about real providers, real weights, GPU, a real ComfyUI install or user media; see
   `deferred-register.md`.
 - Pass counts are the lane's own summary lines; the broker's stored record keeps the terminal state, not the
