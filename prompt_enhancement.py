@@ -2246,6 +2246,89 @@ def fl2va_record_processed(record, request_id) -> Fl2vaRecord:
     )
 
 
+def _fl2va_applied_view(rows) -> dict:
+    """Normalize ``{guide_id: {image_id, frame_idx}}`` rows for the display mirror.
+
+    The same shape the record reader validates, so a mirrored row always round-trips: a row
+    with a non-string image identity or a non-integer index is dropped (the mirror is
+    non-authoritative and must never make the record unreadable).
+    """
+    view = {}
+    if not isinstance(rows, Mapping):
+        return view
+    for guide_id, row in rows.items():
+        if not isinstance(guide_id, str) or not guide_id or not isinstance(row, Mapping):
+            continue
+        image_id = row.get("image_id")
+        frame_idx = row.get("frame_idx")
+        if image_id is not None and not isinstance(image_id, str):
+            continue
+        if isinstance(frame_idx, bool) or not isinstance(frame_idx, int):
+            continue
+        view[guide_id] = {
+            "image_id": "" if image_id is None else image_id,
+            "frame_idx": int(frame_idx),
+        }
+    return view
+
+
+def _fl2va_reapplied(record, applied) -> Fl2vaRecord:
+    """The record with a replacement ``applied`` mirror; every other member is identical.
+
+    ``head_revision`` and ``record_identity`` are deliberately carried over unchanged: an
+    applied-frame mirror update is not a head advance (the authoritative frames live in the
+    FL2VA manifest descriptor, and both a pin and a Resume read the manifest).
+    """
+    return Fl2vaRecord(
+        schema=record.schema,
+        mode=record.mode,
+        schema_id=record.schema_id,
+        project_token=record.project_token,
+        head_revision=int(record.head_revision),
+        record_identity=record.record_identity,
+        approval_generation=int(record.approval_generation),
+        action_state=record.action_state,
+        fingerprint=record.fingerprint,
+        coverage=tuple(record.coverage),
+        entries=tuple(record.entries),
+        applied=applied,
+        snapshot=record.snapshot,
+        processed_request_ids=tuple(record.processed_request_ids),
+        last_declaration_seq=int(record.last_declaration_seq),
+    )
+
+
+def with_applied_guides(record, clip_id, rows) -> Fl2vaRecord:
+    """Return the record whose non-authoritative ``applied[clip_id]`` mirror is ``rows``.
+
+    Pure: nothing is written and every other member is byte-identical, including
+    ``head_revision``/``record_identity``, because an applied-frame mirror update is not a
+    head advance.  The caller owns the one atomic record write, and it is best-effort after
+    the authoritative manifest commit: a missing or stale mirror changes no pin and no
+    resume decision.
+    """
+    if record is None:
+        return record
+    applied = {str(key): dict(value) for key, value in dict(record.applied or {}).items()}
+    applied[_text(clip_id)] = _fl2va_applied_view(rows)
+    return _fl2va_reapplied(record, applied)
+
+
+def fl2va_clear_applied(record, clip_id) -> Fl2vaRecord:
+    """Return the record with one clip's applied mirror dropped (its row's image changed).
+
+    The paired invalidation of :func:`with_applied_guides`: pure, and a clip with no
+    mirrored rows leaves the record byte-identically unchanged.
+    """
+    if record is None:
+        return record
+    applied = {str(key): dict(value) for key, value in dict(record.applied or {}).items()}
+    if _text(clip_id) not in applied:
+        return record
+    applied.pop(_text(clip_id), None)
+    return _fl2va_reapplied(record, applied)
+
+
 def fl2va_next_approval_generation(record) -> int:
     """``approval_generation + 1``: monotonic, never reused, advanced only by publication."""
     current = 0 if record is None else int(record.approval_generation)

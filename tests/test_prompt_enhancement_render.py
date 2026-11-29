@@ -26,11 +26,14 @@ import hashlib
 import importlib.util
 import inspect
 import json
+from collections.abc import Mapping
 from pathlib import Path
 import sys
 import tempfile
+import time
 import types
 import unittest
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -3382,6 +3385,1146 @@ class Fl2vaDispatchTests(unittest.TestCase):
         self.assertEqual(state["computed_clip_ids"], ["clip_1"])
         self.assertEqual(state["validated_clip_ids"], ["clip_2"])
         self.assertEqual(json.dumps(manifest, sort_keys=True), before)
+
+
+# ---------------------------------------------------------------------------
+# CA-03 step 07: provenance-gated computed reuse, the versioned per-clip digest
+# and the authoritative applied-frame commit
+# ---------------------------------------------------------------------------
+#
+# ``fl2va_engine`` imports torch/comfy, so every definition these oracles exercise is
+# AST-extracted from the real file into a namespace whose relative
+# ``motion_context_disk`` imports resolve to a stdlib-only module (the same seam the
+# suite already uses for ``ref2va_independent`` and ``extender``).  Nothing is
+# re-implemented: the digest membership, the class table, the migration and the atomic
+# descriptor write are the product's own functions.
+
+ENGINE_PKG = "ca03_fl2va_engine_host"
+
+#: The real ``fl2va_engine`` definitions these oracles execute.
+FL2VA_ENGINE_SYMBOLS = (
+    "cache_owner_id",
+    "_fl2va_canonical_json",
+    "_fl2va_canonical_values",
+    "_fl2va_unknown_identity",
+    "_fl2va_identity",
+    "_fl2va_asset_identity",
+    "_fl2va_provenance_member",
+    "_fl2va_migration_marker",
+    "_fl2va_applied_frames",
+    "fl2va_clip_reuse_digest",
+    "provenance_block",
+    "provenance_origin",
+    "provenance_matches",
+    "fl2va_plan_reusable",
+    "ensure_provenance_migration",
+    "sync_fl2va_manifest",
+    "set_fl2va_clip_guide_frames",
+    "store_fl2va_segment",
+)
+
+#: The versioned constants those definitions read.
+FL2VA_ENGINE_CONSTANTS = (
+    "FL2VA_PROVENANCE_SCHEMA",
+    "FL2VA_PROVENANCE_ORIGINS",
+    "FL2VA_REUSE_DIGEST_SCHEMA",
+    "PROVENANCE_MIGRATION_KEY",
+    "FPS",
+)
+
+#: The mutation-bearing writers that must route their descriptor write through
+#: ``sync_fl2va_manifest`` (so the one-time migration always completes first).
+PROVENANCE_WRITERS = (
+    "store_fl2va_segment",
+    "set_fl2va_clip_guide_frames",
+    "cache_full_batch_fl2va_plan",
+    "set_fl2va_validation",
+    "drop_fl2va_cached_ids",
+)
+
+
+def engine_module_tree():
+    return ast.parse((ROOT / "fl2va_engine.py").read_text(encoding="utf-8"))
+
+
+def engine_function_node(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"fl2va_engine.py does not define {name}()")
+
+
+def _engine_namespace():
+    """Exec the extracted fl2va_engine definitions against the fake disk module."""
+    tree = engine_module_tree()
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in FL2VA_ENGINE_SYMBOLS
+    ]
+    missing = set(FL2VA_ENGINE_SYMBOLS) - {node.name for node in nodes}
+    if missing:
+        raise AssertionError(f"fl2va_engine.py is missing the helper(s): {sorted(missing)}")
+    assignments = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id in FL2VA_ENGINE_CONSTANTS
+            for target in node.targets
+        )
+    ]
+    namespace = {
+        "__name__": ENGINE_PKG + ".fl2va_engine",
+        "__package__": ENGINE_PKG,
+        "Mapping": Mapping,
+        "Path": Path,
+        "hashlib": hashlib,
+        "json": json,
+        "time": time,
+        "uuid": uuid,
+        # The persistence collaborators ``fl2va_engine`` would import; the oracles below
+        # bind them to the temporary-root writer so the real code path runs end to end.
+        "_cleanup_plan_video_cache": lambda data_path, wanted_clip_ids: None,
+        "_invalidate_plan_video_cache": lambda data_path, clip_id: None,
+        "_invalidate_derived_preview": lambda data_path, manifest: dict(manifest),
+        "compact_fl2va_cache": lambda owner_id, force=False: (None, {}),
+    }
+    exec(
+        compile(
+            ast.Module(body=list(assignments) + list(nodes), type_ignores=[]),
+            "fl2va_engine.py",
+            "exec",
+        ),
+        namespace,
+    )
+    return namespace
+
+
+class Fl2vaEngineHarness:
+    """The real FL2VA provenance helpers over a temporary manifest root.
+
+    A stdlib-only ``motion_context_disk`` stand-in writes the manifest with the real atomic
+    discipline (temp file plus ``os.replace``) inside ``tmp_path`` and records every atomic
+    write, so the same-atomic-write, ordering and torn-write oracles inspect the bytes an
+    operator would read back.
+    """
+
+    owner = "ca03-step07-owner"
+
+    def __init__(self, tmp_path):
+        self.root = Path(tmp_path).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.data_path = self.root / "chain.h3cache"
+        self.manifest_path = self.root / "chain.json"
+        self.writes = []
+        self.fail_on_write = None
+        self.manifest = self.empty_manifest()
+        self.package = types.ModuleType(ENGINE_PKG)
+        self.package.__path__ = []
+        self.disk = types.ModuleType(ENGINE_PKG + ".motion_context_disk")
+        for name in (
+            "_manifest_for_first",
+            "_load_manifest_from_paths",
+            "_write_json_atomic",
+            "_safe_name",
+            "_final_frame_count",
+            "_append_segment",
+            "_make_handle",
+            "_proxy_at",
+            "_cache_size_mb",
+        ):
+            setattr(self.disk, name, getattr(self, name))
+        sys.modules[ENGINE_PKG] = self.package
+        sys.modules[ENGINE_PKG + ".motion_context_disk"] = self.disk
+        self.namespace = _engine_namespace()
+
+    def cleanup(self):
+        for name in (
+            ENGINE_PKG + ".fl2va_engine",
+            ENGINE_PKG + ".motion_context_disk",
+            ENGINE_PKG,
+        ):
+            sys.modules.pop(name, None)
+
+    # -- state ---------------------------------------------------------------------
+    @staticmethod
+    def empty_manifest():
+        return {
+            "version": 1,
+            "build": "fl2va-independent-cache-v1",
+            "segments": [],
+            "geometry": None,
+            "final_frame_count": 0,
+            "updated_at": 0.0,
+        }
+
+    def reset(self, segments=(), *, marker=False):
+        self.manifest = self.empty_manifest()
+        self.manifest["segments"] = [copy.deepcopy(segment) for segment in segments]
+        if marker:
+            self.manifest["provenance_migration"] = 1
+        self.writes = []
+        self.fail_on_write = None
+        self._persist(self.manifest)
+        return self
+
+    def _persist(self, payload):
+        self.manifest = copy.deepcopy(payload)
+        self.manifest_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        return payload
+
+    def persisted(self):
+        return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+
+    def payloads(self):
+        return [payload for _path, payload in self.writes]
+
+    def clip_ids(self):
+        return [
+            str(segment.get("clip_id") or "")
+            for segment in self.manifest.get("segments", [])
+            if str(segment.get("clip_id") or "")
+        ]
+
+    def segment(self, clip_id):
+        return next(
+            (
+                dict(segment)
+                for segment in self.manifest.get("segments", [])
+                if str(segment.get("clip_id") or "") == str(clip_id)
+            ),
+            None,
+        )
+
+    # -- the fake motion_context_disk surface --------------------------------------
+    def _manifest_for_first(self, owner_id, fps):
+        return self.data_path, self.manifest_path, copy.deepcopy(self.manifest)
+
+    def _load_manifest_from_paths(self, data_path, manifest_path):
+        return copy.deepcopy(self.manifest)
+
+    def _write_json_atomic(self, path, payload):
+        if self.fail_on_write is not None and len(self.writes) + 1 >= self.fail_on_write:
+            raise OSError("simulated failed atomic manifest write")
+        self.writes.append((str(path), copy.deepcopy(payload)))
+        self._persist(payload)
+        return None
+
+    @staticmethod
+    def _safe_name(value):
+        return str(value or "").strip() or "h3_chain"
+
+    @staticmethod
+    def _final_frame_count(segments):
+        return sum(int(segment.get("frames", 0) or 0) for segment in segments or ())
+
+    @staticmethod
+    def _append_segment(
+        data_path, samples, *, index, trim_frames=0, validated=False, manifest=None
+    ):
+        return (
+            {"frames": 24, "validated": bool(validated)},
+            {"width": 896, "height": 576},
+        )
+
+    @staticmethod
+    def _make_handle(
+        data_path, manifest_path, manifest, run_mode, *, stop=False, status="", next_index=0
+    ):
+        return {"status": status, "next_index": int(next_index)}
+
+    @staticmethod
+    def _proxy_at(data_path, manifest, pos):
+        return {"pos": int(pos)}
+
+    @staticmethod
+    def _cache_size_mb(*args, **kwargs):
+        return 0.0
+
+    # -- the extracted definitions -------------------------------------------------
+    def digest(self, **overrides):
+        return self.namespace["fl2va_clip_reuse_digest"](**digest_terms(**overrides))
+
+    def origin(self, desc, *, manifest=None):
+        return self.namespace["provenance_origin"](
+            desc, manifest=self.manifest if manifest is None else manifest
+        )
+
+    def reusable(self, desc, expected_digest, *, manifest=None):
+        return self.namespace["fl2va_plan_reusable"](
+            desc,
+            manifest=self.manifest if manifest is None else manifest,
+            expected_digest=expected_digest,
+        )
+
+    def block(self, origin, digest=None):
+        return self.namespace["provenance_block"](origin=origin, digest=digest)
+
+    def migrate(self):
+        return self.namespace["ensure_provenance_migration"](self.owner)
+
+    def sync(self, clip_ids=None):
+        return self.namespace["sync_fl2va_manifest"](
+            self.owner, FPS, list(self.clip_ids() if clip_ids is None else clip_ids)
+        )
+
+    def store(self, clip_id, *, index=0, provenance=None, applied_guides=None, seed=7):
+        return self.namespace["store_fl2va_segment"](
+            self.owner,
+            FPS,
+            self.clip_ids(),
+            int(index),
+            str(clip_id),
+            {"sample": clip_id},
+            dependency_meta={"first_source": "manual"},
+            computed=True,
+            generation_seed=int(seed),
+            provenance=provenance,
+            applied_guides=applied_guides,
+        )
+
+    def set_applied(self, clip_id, rows):
+        return self.namespace["set_fl2va_clip_guide_frames"](
+            self.owner, str(clip_id), rows
+        )
+
+
+def digest_terms(**overrides):
+    """The A5 reuse fixture expressed as the digest's exact member set."""
+    images = fx.SYNTHETIC_IMAGES
+    terms = dict(
+        final_text=fx.REUSE_TEXT,
+        first_asset=images["A"].asset_id,
+        last_asset=images["A"].asset_id,
+        guide_rows=[
+            ["g1", images["A"].asset_id, 114],
+            ["g2", images["B"].asset_id, 131],
+            ["g3", images["C"].asset_id, 264],
+        ],
+        frame_count=362,
+        fps=FPS,
+        width=896,
+        height=576,
+        seed=fx.REUSE_SEED,
+        loras=[],
+        sigmas=[1.0, 0.0],
+        steps=4,
+        sampler_name="euler",
+        scheduler="simple",
+        denoise=1.0,
+        model_identity="standin-h3-fl2va-model",
+        encoder_identity="standin-h3-clip",
+        vae_identity="standin-h3-vae",
+    )
+    terms.update(overrides)
+    return terms
+
+
+def applied_guide_rows(indices):
+    """``{guide_id: {image_id, frame_idx}}`` for the fixture's movable rows."""
+    return {
+        guide_id: {"image_id": content_id(f"applied-{guide_id}"), "frame_idx": int(index)}
+        for guide_id, index in indices.items()
+    }
+
+
+class Fl2vaReuseDecisionCase(unittest.TestCase):
+    """Shared fixture: the real FL2VA renderer over the stand-in's in-memory manifest."""
+
+    def setUp(self):
+        host_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(host_dir.cleanup)
+        self.host = host_standin.standin_host(host_dir.name)
+        self.addCleanup(self.host.close)
+
+    @property
+    def engine(self):
+        """The engine seam, built only by the oracles that assert on it directly."""
+        if getattr(self, "_engine", None) is None:
+            engine_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(engine_dir.cleanup)
+            self._engine = Fl2vaEngineHarness(engine_dir.name)
+            self.addCleanup(self._engine.cleanup)
+        return self._engine
+
+    # -- the A5 roster -------------------------------------------------------------
+    def clips(self):
+        """The A5 reuse clip (362 frames, Fixed 114, movable 131/264) plus its peer."""
+        reuse = fx.fl2va_reuse_fixture()["clip"]
+        peer = fx.fl2va_clips("both")[1]
+        return fx.jsonable_clips([reuse, peer])
+
+    def texts(self):
+        return {"clip_1": fx.REUSE_TEXT, "clip_2": "Peer clip text."}
+
+    def applied(self, clips, *, texts=None, indices=None):
+        """The approved text and resolved movable indices the enhanced handoff supplies."""
+        prompts = {}
+        frames = {}
+        for clip in clips:
+            clip_id = str(clip["id"])
+            prompts[clip_id] = str(
+                (texts or {}).get(clip_id, f"Approved synthetic text for {clip_id}.")
+            )
+            rows = {}
+            for row in clip.get("guides") or ():
+                if str(row.get("timing_mode") or "") != "pe":
+                    continue
+                guide_id = str(row.get("guide_id") or "")
+                rows[guide_id] = int(
+                    (indices or {}).get((clip_id, guide_id), row.get("frame_idx") or 0)
+                )
+            frames[clip_id] = rows
+        return prompts, frames
+
+    def render(self, clips, *, texts=None, indices=None, enhancement_active=True):
+        """Drive the real ``MiniMaxH3Extender._extend_fl2va`` for one execution."""
+        prompts, frames = self.applied(clips, texts=texts, indices=indices)
+        kwargs = self.host.render_inputs()
+        kwargs.update(
+            {
+                "owner": self.host.owner,
+                "clips": copy.deepcopy(clips),
+                "active_prompt_pack_signature": "",
+                "prompt_pack_imported": False,
+                "external_prompt_pack": None,
+                "applied_prompts": prompts,
+                "applied_guide_frames": frames,
+                "enhancement_active": bool(enhancement_active),
+                "resolved_refs": (),
+            }
+        )
+        return self.host.fl2va_renderer(
+            self.host.instance, **self.host.adapt_fl2va_render_kwargs(kwargs)
+        )
+
+    def clear(self):
+        self.host.conditioner.calls.clear()
+        self.host.sampler.calls.clear()
+        self.host.progress.calls.clear()
+
+    def stored(self, clip_id):
+        return next(
+            (
+                dict(segment)
+                for segment in self.host.fl2va_store.manifest.get("segments", [])
+                if str(segment.get("clip_id") or "") == str(clip_id)
+            ),
+            None,
+        )
+
+
+class Fl2vaReuseDigestTests(Fl2vaReuseDecisionCase):
+    """A5(i) and A5(i.b): the digest covers every conditioning and sampling input."""
+
+    def test_reuse_digest_covers_non_text_inputs(self):
+        """A5(i): three non-text variants each miss; the peer reuses.
+
+        A prompt-only digest would pass all three variants: the approved text ``T`` and the
+        resolved indices 131/264 are byte-identical in every variant, so only a digest that
+        also covers the role-bound asset content, the effective seed and the guide image
+        identities can tell them apart.  Each variant therefore samples exactly once and the
+        unchanged 192-frame peer reuses.
+        """
+        clips = self.clips()
+        variants = {
+            # The g2 guide image bytes change; text and indices are untouched.
+            "guide image": lambda rows: rows[0]["guides"][1].__setitem__(
+                "frame", {"id": content_id("reuse-guide-D")}
+            ),
+            # The effective seed changes.
+            "effective seed": lambda rows: rows[0].__setitem__(
+                "seed", fx.REUSE_SEED + 1
+            ),
+            # A role-bound peer image (the Last anchor, shared with the peer clip) changes.
+            "role-bound peer image": lambda rows: rows[0].__setitem__(
+                "last_frame", {"id": content_id("reuse-peer-D")}
+            ),
+        }
+
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 2, "the bootstrap sampled both clips")
+
+        for label, mutate in variants.items():
+            with self.subTest(variant=label):
+                self.clear()
+                current = copy.deepcopy(clips)
+                mutate(current)
+                self.render(current, texts=self.texts())
+
+                # The variant clip misses: exactly one sample, one conditioning.
+                self.assertEqual(
+                    len(self.host.sampler.calls), 1, f"{label} reused the old clip"
+                )
+                self.assertEqual(len(self.host.conditioner.calls), 1)
+                conditioned = self.host.conditioner.calls[0]
+                self.assertEqual(conditioned.prompt, fx.REUSE_TEXT)
+                self.assertEqual(conditioned.frame_count, 362)
+                self.assertEqual(conditioned.guide_indices, (114, 131, 264))
+                # The unchanged peer clip (192 frames) reuses: it is not conditioned and
+                # not sampled, and the one sample belongs to clip 1.
+                self.assertEqual(self.host.sampler.calls[0].seed, expect_seed(label))
+                self.assertEqual(self.stored("clip_2")["guide_frames"]["g2"]["frame_idx"], 96)
+                self.assertEqual(
+                    len(self.host.fl2va_store.manifest.get("segments", [])), 2
+                )
+
+        # Every committed descriptor carries its provenance and its applied rows.
+        for clip_id in ("clip_1", "clip_2"):
+            self.assertIn("provenance", self.stored(clip_id))
+            self.assertIn("guide_frames", self.stored(clip_id))
+
+    def test_reuse_digest_covers_index_with_prompt_only_stored_digest(self):
+        """A5(i.b) plus the per-term isolation matrix (R1-B10).
+
+        The exact-hit control comes first (same version, text, assets, seed and sampling
+        terms: reuse with zero samples); then a stored descriptor driven against inputs
+        differing **only** in the resolved guide index (131 -> 132) must miss, sample once
+        and condition on 132.  The remaining included terms each get one isolating variant,
+        so a term dropped from the digest makes exactly its own variant pass.  The
+        prompt-only stored digest is a synthetic direct-seam state, not a reachable flow
+        state: it proves that a prompt-only comparison would wrongly accept the changed
+        inputs.
+        """
+        # -- direct seam: exact hit first, then one isolating variant per term ----------
+        current = digest_terms()
+        stored = self.engine.digest(**current)
+        self.engine.reset(
+            [
+                {
+                    "clip_id": "clip_1",
+                    "index": 0,
+                    "computed": True,
+                    "validated": False,
+                    "generation_seed": fx.REUSE_SEED,
+                }
+            ],
+            marker=True,
+        )
+        self.engine.store(
+            "clip_1",
+            provenance=self.engine.block("enhanced", stored),
+            applied_guides=applied_guide_rows({"g2": 131, "g3": 264}),
+            seed=fx.REUSE_SEED,
+        )
+        descriptor = self.engine.segment("clip_1")
+        # Exact hit: no term differs, so the stored digest equals the current one.
+        self.assertTrue(self.engine.reusable(descriptor, self.engine.digest(**current)))
+
+        # Index-only control: the stored digest differs from the current one **only** in
+        # the ordered guide index term (131 -> 132).
+        moved = copy.deepcopy(current)
+        moved["guide_rows"][1][2] = 132
+        self.assertFalse(
+            self.engine.reusable(descriptor, self.engine.digest(**moved)),
+            "an index-only change reused the stored descriptor",
+        )
+
+        # A prompt-only stored digest compares equal for the same text while the versioned
+        # digest differs, so the decision misses.
+        prompt_only = hashlib.sha256(fx.REUSE_TEXT.encode("utf-8")).hexdigest()
+        self.engine.store(
+            "clip_1",
+            provenance=self.engine.block("enhanced", prompt_only),
+            applied_guides=applied_guide_rows({"g2": 131, "g3": 264}),
+        )
+        prompt_descriptor = self.engine.segment("clip_1")
+        self.assertFalse(
+            self.engine.reusable(prompt_descriptor, self.engine.digest(**current)),
+            "a prompt-only stored digest matched the versioned digest",
+        )
+
+        # One variant per other included term, each differing in exactly one member.
+        variants = {
+            "final text": digest_terms(final_text="T2"),
+            "guide image bytes": digest_terms(
+                guide_rows=[
+                    ["g1", fx.SYNTHETIC_IMAGES["A"].asset_id, 114],
+                    ["g2", content_id("isolation-guide-D"), 131],
+                    ["g3", fx.SYNTHETIC_IMAGES["C"].asset_id, 264],
+                ]
+            ),
+            "role-bound peer image": digest_terms(last_asset=content_id("isolation-peer-D")),
+            "effective seed": digest_terms(seed=fx.REUSE_SEED + 1),
+            "aligned frame count": digest_terms(frame_count=192),
+            "fps": digest_terms(fps=30.0),
+            "resolved width": digest_terms(width=1280),
+            "resolved height": digest_terms(height=720),
+            "effective LoRAs": digest_terms(
+                loras=[{"name": "synthetic-lora.safetensors", "strength": 0.5}]
+            ),
+            "sigmas": digest_terms(sigmas=[0.9, 0.1]),
+            "sampling steps": digest_terms(steps=8),
+            "sampler": digest_terms(sampler_name="dpmpp_2m"),
+            "scheduler": digest_terms(scheduler="normal"),
+            "denoise": digest_terms(denoise=0.9),
+            "model identity": digest_terms(model_identity="another-model"),
+            "encoder identity": digest_terms(encoder_identity="another-clip"),
+            "vae identity": digest_terms(vae_identity="another-vae"),
+        }
+        for label, terms in variants.items():
+            with self.subTest(term=label):
+                self.assertNotEqual(self.engine.digest(**terms), stored)
+                self.assertFalse(
+                    self.engine.reusable(descriptor, self.engine.digest(**terms)),
+                    f"the {label} term is not in the digest",
+                )
+
+        # -- computed decision: exact hit reuses, the index-only change samples ----------
+        clips = self.clips()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 2)
+
+        self.clear()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 0, "an exact hit sampled again")
+        self.assertEqual(len(self.host.conditioner.calls), 0)
+
+        self.clear()
+        self.render(clips, texts=self.texts(), indices={("clip_1", "g2"): 132})
+        self.assertEqual(len(self.host.sampler.calls), 1, "the index-only change reused")
+        self.assertEqual(len(self.host.conditioner.calls), 1)
+        self.assertEqual(self.host.conditioner.calls[0].guide_indices, (114, 132, 264))
+        self.assertEqual(self.host.conditioner.calls[0].prompt, fx.REUSE_TEXT)
+        self.assertEqual(self.host.sampler.calls[0].seed, fx.REUSE_SEED)
+
+    def test_unknown_participant_identity_is_a_miss(self):
+        """Scenario 8: an unavailable identity never matches, and neither does another."""
+        unknown = dict(model_identity=None, encoder_identity=None, vae_identity=None)
+        first = self.engine.digest(**digest_terms(**unknown))
+        second = self.engine.digest(**digest_terms(**unknown))
+        self.assertNotEqual(
+            first, second, "two unknown identities produced the same digest sentinel"
+        )
+        known = self.engine.digest(**digest_terms())
+        self.engine.reset(
+            [
+                {
+                    "clip_id": "clip_1",
+                    "index": 0,
+                    "computed": True,
+                    "validated": False,
+                    "generation_seed": fx.REUSE_SEED,
+                }
+            ],
+            marker=True,
+        )
+        self.engine.store(
+            "clip_1",
+            provenance=self.engine.block("enhanced", known),
+            applied_guides=applied_guide_rows({"g2": 131, "g3": 264}),
+        )
+        self.assertFalse(self.engine.reusable(self.engine.segment("clip_1"), first))
+        self.assertTrue(self.engine.reusable(self.engine.segment("clip_1"), known))
+
+
+def expect_seed(label):
+    """The effective seed the named variant samples with."""
+    return fx.REUSE_SEED + 1 if label == "effective seed" else fx.REUSE_SEED
+
+
+class Fl2vaProvenanceClassTests(Fl2vaReuseDecisionCase):
+    """A5 provenance classes, asserted at the computed decision (not at readback)."""
+
+    def _marked(self, **overrides):
+        manifest = {"segments": [], "provenance_migration": 1}
+        manifest.update(overrides)
+        return manifest
+
+    def test_provenance_classes_at_computed_decision(self):
+        digest = self.engine.digest(**digest_terms())
+        enhanced = {
+            "provenance": {"schema": 1, "origin": "enhanced", "digest": digest},
+            "guide_frames": applied_guide_rows({"g2": 131, "g3": 264}),
+        }
+        off = {"provenance": {"schema": 1, "origin": "off"}, "guide_frames": {}}
+        legacy = {"provenance": {"schema": 1, "origin": "legacy"}}
+        manifest = self._marked()
+
+        # The closed four-class table.
+        self.assertEqual(self.engine.origin(enhanced, manifest=manifest), "enhanced")
+        self.assertEqual(self.engine.origin(off, manifest=manifest), "off")
+        self.assertEqual(self.engine.origin(legacy, manifest=manifest), "legacy")
+        self.assertEqual(self.engine.origin({"clip_id": "a"}, manifest=manifest), "unknown")
+
+        # ``enhanced`` reuses only on the exact digest.
+        self.assertTrue(self.engine.reusable(enhanced, digest, manifest=manifest))
+        self.assertFalse(
+            self.engine.reusable(enhanced, "a-deliberately-wrong-digest", manifest=manifest)
+        )
+        # ``off`` and ``legacy`` are comparison-free: a deliberately wrong expected digest
+        # still reuses (the comparison the caller cannot suppress).
+        self.assertTrue(self.engine.reusable(off, "a-deliberately-wrong-digest", manifest=manifest))
+        self.assertTrue(
+            self.engine.reusable(legacy, "a-deliberately-wrong-digest", manifest=manifest)
+        )
+        # ``unknown`` is a miss in both paths.
+        self.assertFalse(
+            self.engine.reusable({"clip_id": "a"}, digest, manifest=manifest),
+            "an after-migration descriptor with no provenance reused",
+        )
+        self.assertFalse(
+            self.engine.reusable(
+                {"provenance": {"schema": 99, "origin": "enhanced", "digest": digest}},
+                digest,
+                manifest=manifest,
+            )
+        )
+        self.assertFalse(
+            self.engine.reusable(
+                {"provenance": {"schema": 1, "origin": "guess", "digest": digest}},
+                digest,
+                manifest=manifest,
+            )
+        )
+        self.assertFalse(
+            self.engine.reusable(
+                {"provenance": "enhanced", "guide_frames": {}}, digest, manifest=manifest
+            )
+        )
+        # A legacy claim without the manifest marker is unknown: an asserted origin is not
+        # proof that the migration ran.
+        self.assertEqual(
+            self.engine.origin(legacy, manifest={"segments": []}), "unknown"
+        )
+        self.assertFalse(
+            self.engine.reusable(
+                legacy, "a-deliberately-wrong-digest", manifest={"segments": []}
+            )
+        )
+        # An unreadable manifest makes every class unknown.
+        self.assertEqual(
+            self.engine.namespace["provenance_origin"](enhanced, manifest=None), "unknown"
+        )
+        self.assertFalse(
+            self.engine.namespace["fl2va_plan_reusable"](
+                off, manifest=None, expected_digest=digest
+            )
+        )
+        # A modern descriptor without its applied rows is a torn write: unknown.
+        torn = {"provenance": {"schema": 1, "origin": "enhanced", "digest": digest}}
+        self.assertEqual(self.engine.origin(torn, manifest=manifest), "unknown")
+        self.assertFalse(self.engine.reusable(torn, digest, manifest=manifest))
+
+        # -- computed decision ---------------------------------------------------------
+        clips = self.clips()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 2)
+
+        # An enhanced exact match reuses.
+        self.clear()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 0, "an enhanced exact match sampled")
+
+        # An enhanced mismatch - a timing-only change on the peer - falls through to the
+        # sampler for exactly one sample: no raise, no abort, no second reuse attempt.
+        changed = copy.deepcopy(clips)
+        changed[1]["duration"] = 15.0
+        self.clear()
+        self.render(changed, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 1)
+        self.assertEqual(self.host.sampler.calls[0].seed, 22)
+        self.assertEqual(len(self.host.conditioner.calls), 1)
+        self.assertEqual(self.host.conditioner.calls[0].frame_count, 362)
+        self.assertEqual(self.host.conditioner.calls[0].guide_indices, (60, 96))
+        # The timing-only miss committed the fresh provenance in the same write.
+        self.assertEqual(self.stored("clip_2")["provenance"]["origin"], "enhanced")
+
+    def test_an_unprovenanced_descriptor_misses_in_off(self):
+        """`unknown` (no provenance after the marker) is a miss on the Off path too."""
+        clips = self.clips()[:1]
+        self.host.fl2va_store.reset(
+            segments=[
+                {
+                    "clip_id": "clip_1",
+                    "index": 0,
+                    "computed": True,
+                    "validated": False,
+                    "generation_seed": fx.REUSE_SEED,
+                }
+            ]
+        )
+        self.host.fl2va_store.manifest["provenance_migration"] = 1
+
+        self.render(clips, enhancement_active=False)
+        self.assertEqual(len(self.host.sampler.calls), 1, "an unknown descriptor reused in Off")
+        self.assertEqual(len(self.host.conditioner.calls), 1)
+        committed = self.stored("clip_1")
+        self.assertEqual(committed["provenance"], {"schema": 1, "origin": "off"})
+        self.assertNotIn("digest", committed["provenance"])
+
+    def test_a_migration_stamped_legacy_descriptor_keeps_off_caching(self):
+        clips = self.clips()
+        self.host.seed_cached_clip("clip_2")
+        seeded = self.stored("clip_2")
+        self.assertEqual(seeded["provenance"], {"schema": 1, "origin": "legacy"})
+        self.assertEqual(self.host.fl2va_store.manifest["provenance_migration"], 1)
+
+        self.render(clips, enhancement_active=False)
+        self.assertEqual(len(self.host.sampler.calls), 1, "the legacy Off control resampled")
+        self.assertEqual(self.host.sampler.calls[0].seed, fx.REUSE_SEED)
+        self.assertEqual(self.stored("clip_2")["generation_seed"], None)
+        # A legacy reuse writes no applied rows: it never conditioned on them.
+        self.assertNotIn("guide_frames", self.stored("clip_2"))
+
+    def test_validated_still_locks_against_every_provenance_class(self):
+        clips = self.clips()
+        clips[1]["validated"] = True
+        self.host.seed_cached_clip("clip_2", computed=False, validated=True)
+        self.render(clips, texts=self.texts())
+
+        self.assertEqual(len(self.host.sampler.calls), 1, "a Validated clip was sampled")
+        self.assertEqual(len(self.host.conditioner.calls), 1)
+        self.assertEqual(self.stored("clip_2")["validated"], True)
+
+
+class Fl2vaProvenanceMigrationTests(unittest.TestCase):
+    """Scenario 5: the one-time positive legacy stamping and its ordering."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine = Fl2vaEngineHarness(directory.name)
+        self.addCleanup(self.engine.cleanup)
+
+    def _provenance_less(self):
+        return [
+            {"clip_id": "clip_1", "index": 0, "computed": True},
+            {"clip_id": "clip_2", "index": 1, "computed": True},
+            {"clip_id": "clip_3", "index": 2, "computed": True},
+        ]
+
+    def test_the_migration_stamps_every_provenance_less_descriptor_in_one_write(self):
+        self.engine.reset(self._provenance_less())
+        self.engine.migrate()
+
+        self.assertEqual(self.engine.persisted()["provenance_migration"], 1)
+        for clip_id in ("clip_1", "clip_2", "clip_3"):
+            self.assertEqual(
+                self.engine.segment(clip_id)["provenance"],
+                {"schema": 1, "origin": "legacy"},
+            )
+        self.assertEqual(len(self.engine.writes), 1, "the migration wrote more than once")
+        before = self.engine.manifest_path.read_bytes()
+
+        # Idempotent: a second call is a read-only no-op (byte-identical manifest).
+        self.engine.migrate()
+        self.assertEqual(len(self.engine.writes), 1, "a second migration wrote")
+        self.assertEqual(self.engine.manifest_path.read_bytes(), before)
+
+        # A descriptor that already carries modern provenance is never re-stamped.
+        self.engine.reset(
+            [
+                {"clip_id": "clip_1", "index": 0, "computed": True},
+                {
+                    "clip_id": "clip_2",
+                    "index": 1,
+                    "computed": True,
+                    "provenance": {"schema": 1, "origin": "enhanced", "digest": "x"},
+                    "guide_frames": {},
+                },
+            ]
+        )
+        self.engine.migrate()
+        self.assertEqual(
+            self.engine.segment("clip_1")["provenance"],
+            {"schema": 1, "origin": "legacy"},
+        )
+        self.assertEqual(
+            self.engine.segment("clip_2")["provenance"],
+            {"schema": 1, "origin": "enhanced", "digest": "x"},
+        )
+
+    def test_the_migration_completes_before_any_manifest_mutation(self):
+        self.engine.reset(self._provenance_less())
+        self.engine.sync(["clip_1", "clip_2", "clip_3"])
+
+        self.assertGreaterEqual(len(self.engine.writes), 2)
+        first = self.engine.payloads()[0]
+        self.assertEqual(first["provenance_migration"], 1)
+        for segment in first["segments"]:
+            self.assertEqual(segment["provenance"]["origin"], "legacy")
+        # Every later write observes the already-migrated manifest.
+        for payload in self.engine.payloads()[1:]:
+            self.assertEqual(payload.get("provenance_migration"), 1)
+
+    def test_every_descriptor_writer_routes_through_the_migrating_sync(self):
+        tree = engine_module_tree()
+        for name in PROVENANCE_WRITERS:
+            with self.subTest(writer=name):
+                calls = {
+                    called_name(call)
+                    for call in ast.walk(engine_function_node(tree, name))
+                    if isinstance(call, ast.Call)
+                }
+                self.assertIn("sync_fl2va_manifest", calls)
+        # ``compact_fl2va_cache`` is the documented read-only exception: it writes no
+        # provenance, so an unmigrated descriptor it observes is ``unknown`` (a miss).
+        compact_calls = {
+            called_name(call)
+            for call in ast.walk(engine_function_node(tree, "compact_fl2va_cache"))
+            if isinstance(call, ast.Call)
+        }
+        self.assertNotIn("sync_fl2va_manifest", compact_calls)
+
+        # The migration call precedes the sync's own write.
+        sync = engine_function_node(tree, "sync_fl2va_manifest")
+        migration_line = min(
+            call.lineno
+            for call in ast.walk(sync)
+            if isinstance(call, ast.Call) and called_name(call) == "ensure_provenance_migration"
+        )
+        write_line = min(
+            call.lineno
+            for call in ast.walk(sync)
+            if isinstance(call, ast.Call) and called_name(call) == "_write_json_atomic"
+        )
+        self.assertLess(migration_line, write_line)
+
+
+class Fl2vaAtomicCommitTests(unittest.TestCase):
+    """Scenario 6: segment, provenance and applied rows share one atomic write."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine = Fl2vaEngineHarness(directory.name)
+        self.addCleanup(self.engine.cleanup)
+
+    def test_provenance_and_applied_frames_share_the_commit_write(self):
+        block = {"schema": 1, "origin": "enhanced", "digest": "a" * 64}
+        rows = applied_guide_rows({"g2": 131, "g3": 264})
+        self.engine.reset(marker=True)
+        self.engine.store("clip_1", provenance=block, applied_guides=rows, seed=2025)
+
+        committed = self.engine.segment("clip_1")
+        self.assertEqual(committed["provenance"], block)
+        self.assertEqual(
+            committed["guide_frames"],
+            {
+                "g2": {"image_id": content_id("applied-g2"), "frame_idx": 131},
+                "g3": {"image_id": content_id("applied-g3"), "frame_idx": 264},
+            },
+        )
+
+        # The persisted bytes carry all three members; a reader sees no half-labelled
+        # descriptor at any point, and exactly one write carried the descriptor commit.
+        persisted = self.engine.persisted()
+        on_disk = next(
+            segment
+            for segment in persisted["segments"]
+            if segment["clip_id"] == "clip_1"
+        )
+        self.assertEqual(on_disk["provenance"], block)
+        self.assertEqual(on_disk["guide_frames"]["g2"]["frame_idx"], 131)
+        self.assertEqual(on_disk["index"], 0)
+        commits = [
+            payload
+            for payload in self.engine.payloads()
+            if any(
+                str(segment.get("clip_id")) == "clip_1"
+                for segment in payload.get("segments", [])
+            )
+        ]
+        self.assertEqual(len(commits), 1, "the commit was split across writes")
+        for payload in self.engine.payloads():
+            for segment in payload.get("segments", []):
+                if "provenance" in segment:
+                    self.assertIn(
+                        "guide_frames",
+                        segment,
+                        "a write left a descriptor with provenance but no applied rows",
+                    )
+
+    def test_a_failed_commit_leaves_the_previous_manifest_readable(self):
+        self.engine.reset(
+            [
+                {
+                    "clip_id": "clip_1",
+                    "index": 0,
+                    "computed": True,
+                    "provenance": {"schema": 1, "origin": "legacy"},
+                }
+            ],
+            marker=True,
+        )
+        before = self.engine.persisted()
+        # The first write is the sync's reorder; the commit write is the second.
+        self.engine.fail_on_write = 2
+        with self.assertRaises(OSError):
+            self.engine.store(
+                "clip_1",
+                provenance={"schema": 1, "origin": "enhanced", "digest": "b" * 64},
+                applied_guides=applied_guide_rows({"g2": 131}),
+            )
+
+        readable = json.loads(self.engine.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(readable["segments"]), 1)
+        self.assertEqual(
+            readable["segments"][0]["provenance"], before["segments"][0]["provenance"]
+        )
+        self.assertNotIn("guide_frames", readable["segments"][0])
+        self.assertTrue(self.engine.manifest_path.read_bytes(), "the manifest was torn")
+
+        # A descriptor with provenance but no applied rows (a torn write) is unknown and
+        # misses, and nothing half-labelled was ever committed.
+        torn = {
+            "clip_id": "clip_1",
+            "provenance": {"schema": 1, "origin": "enhanced", "digest": "c" * 64},
+        }
+        self.assertEqual(self.engine.origin(torn), "unknown")
+        self.assertFalse(self.engine.reusable(torn, "c" * 64))
+
+    def test_the_reuse_writer_writes_only_when_the_descriptor_has_no_rows(self):
+        self.engine.reset(
+            [
+                {
+                    "clip_id": "clip_1",
+                    "index": 0,
+                    "computed": True,
+                    "provenance": {"schema": 1, "origin": "enhanced", "digest": "d" * 64},
+                    "guide_frames": {},
+                }
+            ],
+            marker=True,
+        )
+        self.engine.set_applied("clip_1", applied_guide_rows({"g2": 131}))
+        self.assertEqual(
+            self.engine.segment("clip_1")["guide_frames"],
+            {"g2": {"image_id": content_id("applied-g2"), "frame_idx": 131}},
+        )
+
+        # A descriptor that already carries rows is never rewritten.
+        after_first = len(self.engine.writes)
+        self.engine.set_applied("clip_1", applied_guide_rows({"g2": 999}))
+        self.assertEqual(
+            self.engine.segment("clip_1")["guide_frames"]["g2"]["frame_idx"], 131
+        )
+        for payload in self.engine.payloads()[after_first:]:
+            for segment in payload.get("segments", []):
+                if str(segment.get("clip_id")) == "clip_1":
+                    self.assertEqual(segment["guide_frames"]["g2"]["frame_idx"], 131)
+
+        # A clip whose descriptor is gone writes nothing.
+        after_second = len(self.engine.writes)
+        self.engine.set_applied("clip_missing", applied_guide_rows({"g2": 1}))
+        self.assertIsNone(self.engine.segment("clip_missing"))
+        self.assertEqual(self.engine.segment("clip_1")["guide_frames"]["g2"]["frame_idx"], 131)
+        for payload in self.engine.payloads()[after_second:]:
+            self.assertNotIn(
+                "clip_missing",
+                [str(segment.get("clip_id")) for segment in payload.get("segments", [])],
+            )
+
+
+class Fl2vaAppliedFrameTests(Fl2vaReuseDecisionCase):
+    """Scenario 7: the descriptor's applied frames are authoritative, the mirror is not."""
+
+    def test_the_commit_records_the_indices_actually_conditioned_on(self):
+        clips = self.clips()
+        self.render(clips, texts=self.texts(), indices={("clip_1", "g2"): 131})
+        conditioned = self.host.conditioner.calls[0]
+        rows = self.stored("clip_1")["guide_frames"]
+        self.assertEqual(
+            [rows["g1"]["frame_idx"], rows["g2"]["frame_idx"], rows["g3"]["frame_idx"]],
+            list(conditioned.guide_indices),
+        )
+        self.assertEqual(rows["g2"]["image_id"], fx.SYNTHETIC_IMAGES["B"].asset_id)
+
+    def test_a_torn_enhanced_descriptor_is_replaced_not_reused(self):
+        clips = self.clips()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(self.stored("clip_1")["guide_frames"]["g2"]["frame_idx"], 131)
+
+        # A torn enhanced descriptor (digest intact, applied rows lost) is ``unknown`` by
+        # the same-atomic-write invariant, so a render replaces it rather than reusing it.
+        segments = copy.deepcopy(self.host.fl2va_store.manifest.get("segments", []))
+        for segment in segments:
+            if str(segment.get("clip_id")) == "clip_1":
+                segment.pop("guide_frames", None)
+        self.host.fl2va_store.reset(segments=segments)
+        self.host.fl2va_store.manifest["provenance_migration"] = 1
+        self.clear()
+        self.render(clips, texts=self.texts())
+        self.assertEqual(len(self.host.sampler.calls), 1)
+        self.assertIn("guide_frames", self.stored("clip_1"))
+
+    def test_an_off_reuse_writes_no_applied_rows(self):
+        clips = self.clips()
+        self.host.seed_cached_clip("clip_2")
+        self.render(clips, enhancement_active=False)
+        self.assertEqual(len(self.host.sampler.calls), 1)
+        self.assertNotIn("guide_frames", self.stored("clip_2"))
+
+    def test_an_interrupted_clip_writes_no_applied_rows(self):
+        clips = self.clips()
+        script = [True]
+        self.host.fl2va_namespace["full_batch_interrupt_requested"] = (
+            lambda *args, **kwargs: bool(script.pop(0)) if script else False
+        )
+        self.render(clips, texts=self.texts())
+
+        self.assertEqual(len(self.host.sampler.calls), 1, "the run ignored the interrupt")
+        self.assertIn("guide_frames", self.stored("clip_1"))
+        self.assertIsNone(self.stored("clip_2"), "the interrupted clip wrote a descriptor")
+
+    def test_the_mirror_is_non_authoritative_and_never_advances_the_head(self):
+        clips = self.clips()
+        record = seed_fl2va_record(self.host)
+        # An approval-only pass writes no cache manifest and no applied rows.
+        self.assertEqual(self.host.fl2va_store.writes, [])
+        self.assertEqual(self.host.fl2va_store.syncs, 0)
+        revision = record.head_revision
+        identity = record.record_identity
+        self.render(clips, texts=self.texts())
+
+        mirrored = pe.read_fl2va_record(self.host.cache_root, self.host.owner)
+        self.assertIsNotNone(mirrored)
+        self.assertEqual(mirrored.head_revision, revision)
+        self.assertEqual(mirrored.record_identity, identity)
+        self.assertEqual(
+            mirrored.applied["clip_1"]["g2"]["frame_idx"],
+            self.stored("clip_1")["guide_frames"]["g2"]["frame_idx"],
+        )
+
+        # The mirror may be absent and the descriptor still carries the frames: a pin and
+        # a Resume read the manifest.
+        pe.fl2va_record_path(self.host.cache_root, self.host.owner).unlink()
+        self.assertIsNone(pe.read_fl2va_record(self.host.cache_root, self.host.owner))
+        self.assertEqual(self.stored("clip_1")["guide_frames"]["g2"]["frame_idx"], 131)
+
+    def test_the_applied_mirror_transitions_are_pure(self):
+        record = seed_fl2va_record(self.host)
+        revision = record.head_revision
+        identity = record.record_identity
+        updated = pe.with_applied_guides(
+            record, "clip_1", {"g2": {"image_id": content_id("mirror-g2"), "frame_idx": 131}}
+        )
+        self.assertIsNot(updated, record)
+        self.assertEqual(updated.head_revision, revision)
+        self.assertEqual(updated.record_identity, identity)
+        self.assertEqual(
+            updated.applied["clip_1"],
+            {"g2": {"image_id": content_id("mirror-g2"), "frame_idx": 131}},
+        )
+        # Every other member is byte-identical, an invalid row is dropped, and clearing the
+        # clip's rows (an image changed) leaves the head exactly where it was.
+        self.assertEqual(updated.entries, record.entries)
+        self.assertEqual(updated.coverage, record.coverage)
+        self.assertEqual(
+            pe.with_applied_guides(record, "clip_1", {"g2": {"frame_idx": "131"}}).applied[
+                "clip_1"
+            ],
+            {},
+        )
+        cleared = pe.fl2va_clear_applied(updated, "clip_1")
+        self.assertEqual(cleared.applied.get("clip_1"), None)
+        self.assertEqual(cleared.head_revision, revision)
+        self.assertEqual(cleared.record_identity, identity)
+        self.assertIs(pe.fl2va_clear_applied(record, "clip_absent"), record)
 
 
 if __name__ == "__main__":

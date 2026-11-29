@@ -41,6 +41,7 @@ from __future__ import annotations
 import ast
 import builtins
 import functools
+import hashlib
 import http.server
 import inspect
 import json
@@ -52,6 +53,8 @@ import time
 import types
 import urllib.parse
 import urllib.request
+import uuid
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -170,7 +173,42 @@ ENHANCEMENT_ASSIGNMENTS = (
 FL2VA_TIMING_FUNCTIONS = ("_align_frame_count", "_duration_to_frames")
 
 #: The real module-level definitions the FL2VA renderer itself uses for the enhanced handoff.
-FL2VA_RENDER_FUNCTIONS = ("_fl2va_applied_guide_key", "_fl2va_enhanced_bundle")
+FL2VA_RENDER_FUNCTIONS = (
+    "_fl2va_applied_guide_key",
+    "_fl2va_enhanced_bundle",
+    "_fl2va_participant_identity",
+    "_fl2va_frame_asset_identity",
+    "_fl2va_conditioned_guides",
+    "_fl2va_expected_digest",
+    "_fl2va_applied_mirror_rows",
+    "_fl2va_mirror_applied_guides",
+)
+
+#: The pure ``fl2va_engine`` names the renderer's reuse decision reads (step 07).  They are
+#: AST-extracted from ``fl2va_engine.py`` (which cannot be imported outside a ComfyUI host)
+#: and registered in the render namespace, exactly like the Ref2VA seam helpers above.
+FL2VA_ENGINE_FUNCTIONS = (
+    "_fl2va_canonical_json",
+    "_fl2va_canonical_values",
+    "_fl2va_unknown_identity",
+    "_fl2va_identity",
+    "_fl2va_asset_identity",
+    "_fl2va_provenance_member",
+    "_fl2va_migration_marker",
+    "fl2va_clip_reuse_digest",
+    "provenance_block",
+    "provenance_origin",
+    "provenance_matches",
+    "fl2va_plan_reusable",
+)
+
+#: The versioned constants those definitions read.
+FL2VA_ENGINE_ASSIGNMENTS = (
+    "FL2VA_PROVENANCE_SCHEMA",
+    "FL2VA_PROVENANCE_ORIGINS",
+    "FL2VA_REUSE_DIGEST_SCHEMA",
+    "PROVENANCE_MIGRATION_KEY",
+)
 
 #: Host constants the extracted definitions receive from their caller (mirrored here
 #: because the standalone suite must never import the host module).
@@ -240,7 +278,7 @@ def _assignment_nodes(tree, names):
         target.id for target in node.targets if isinstance(target, ast.Name)
     )}
     if missing:
-        raise HostStandinError(f"extender.py is missing assignments: {sorted(missing)}")
+        raise HostStandinError(f"the module is missing assignments: {sorted(missing)}")
     return nodes
 
 
@@ -324,6 +362,45 @@ def _exec_nodes(nodes, namespace, filename="extender.py"):
     return namespace
 
 
+@functools.lru_cache(maxsize=1)
+def _fl2va_engine_tree():
+    """The parsed ``fl2va_engine.py``; its torch/comfy imports never execute."""
+    return ast.parse((ROOT / "fl2va_engine.py").read_text(encoding="utf-8"))
+
+
+@functools.lru_cache(maxsize=1)
+def fl2va_engine_symbols():
+    """The pure ``fl2va_engine`` provenance/reuse names, as the real function objects.
+
+    The module cannot be imported outside a ComfyUI host, so its pure definitions are
+    AST-extracted with the same idiom the rest of the suite uses.  They are registered in
+    the render namespace, never re-implemented: the stand-in must exercise the product's
+    own digest and class table.
+    """
+    tree = _fl2va_engine_tree()
+    wanted = set(FL2VA_ENGINE_FUNCTIONS)
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    missing = wanted - {node.name for node in nodes}
+    if missing:
+        raise HostStandinError(
+            f"fl2va_engine.py is missing the provenance function(s): {sorted(missing)}"
+        )
+    assignments = _assignment_nodes(tree, FL2VA_ENGINE_ASSIGNMENTS)
+    namespace = {
+        "json": json,
+        "hashlib": hashlib,
+        "uuid": uuid,
+        "Mapping": Mapping,
+    }
+    _exec_nodes(assignments, namespace, "fl2va_engine.py")
+    _exec_nodes(nodes, namespace, "fl2va_engine.py")
+    return namespace
+
+
 # --------------------------------------------------------------------------------------
 # the stand-in's FL2VA manifest store and recorder seams
 # --------------------------------------------------------------------------------------
@@ -364,7 +441,12 @@ class StandinFl2vaStore:
         return self
 
     def seed_cached(self, clip_id, *, computed=True, validated=False):
-        """Mark one clip as already cached before a render (the A7.a negative control)."""
+        """Mark one clip as already cached before a render (the A7.a negative control).
+
+        The seeded descriptor is a *pre-iteration* cache entry: after the one-time migration
+        the only way such an entry can reach a render is stamped ``legacy`` with the manifest
+        marker recorded, which is exactly what this seeds.
+        """
         clip_id = str(clip_id)
         segments = [
             segment
@@ -378,10 +460,12 @@ class StandinFl2vaStore:
                 "computed": bool(computed),
                 "validated": bool(validated),
                 "generation_seed": None,
+                "provenance": {"schema": 1, "origin": "legacy"},
             }
         )
         self.manifest = dict(self.manifest)
         self.manifest["segments"] = segments
+        self.manifest["provenance_migration"] = 1
         return self
 
     def _copy(self):
@@ -441,6 +525,8 @@ class StandinFl2vaStore:
         computed=False,
         generation_seed=None,
         first_visible_offset=0,
+        provenance=None,
+        applied_guides=None,
     ):
         clip_id = str(clip_id)
         segments = [
@@ -448,16 +534,22 @@ class StandinFl2vaStore:
             for segment in self.manifest.get("segments", [])
             if str(segment.get("clip_id")) != clip_id
         ]
-        segments.append(
-            {
-                "clip_id": clip_id,
-                "index": int(index),
-                "computed": bool(computed),
-                "validated": bool(validated),
-                "generation_seed": generation_seed,
-                "first_source": (dependency_meta or {}).get("first_source", "manual"),
-            }
-        )
+        descriptor = {
+            "clip_id": clip_id,
+            "index": int(index),
+            "computed": bool(computed),
+            "validated": bool(validated),
+            "generation_seed": generation_seed,
+            "first_source": (dependency_meta or {}).get("first_source", "manual"),
+        }
+        # The real writer commits the segment, its provenance and its applied rows in one
+        # atomic write; the in-memory manifest holds them on one descriptor for the same
+        # reason (a reader can never observe a segment without either member).
+        if isinstance(provenance, Mapping):
+            descriptor["provenance"] = json.loads(json.dumps(dict(provenance)))
+        if applied_guides is not None:
+            descriptor["guide_frames"] = json.loads(json.dumps(dict(applied_guides)))
+        segments.append(descriptor)
         wanted = [str(item) for item in clip_ids or ()]
         segments.sort(key=lambda segment: wanted.index(str(segment.get("clip_id"))) if str(segment.get("clip_id")) in wanted else len(wanted))
         self.manifest = dict(self.manifest)
@@ -470,6 +562,32 @@ class StandinFl2vaStore:
             f"FL2VA clip {int(index) + 1} stored",
             0.0,
         )
+
+    def set_guide_frames(self, owner, clip_id, rows):
+        """The exact-match reuse commit: write applied rows only when the clip has none."""
+        segments = [dict(segment) for segment in self.manifest.get("segments", [])]
+        target = next(
+            (
+                segment
+                for segment in segments
+                if str(segment.get("clip_id") or "") == str(clip_id)
+            ),
+            None,
+        )
+        existing = target.get("guide_frames") if target is not None else None
+        if target is None or (isinstance(existing, Mapping) and existing):
+            return self._copy()
+        visible = {
+            str(guide_id): dict(row)
+            for guide_id, row in (rows or {}).items()
+            if isinstance(row, Mapping)
+        }
+        if not visible:
+            return self._copy()
+        target["guide_frames"] = json.loads(json.dumps(visible))
+        self.manifest = dict(self.manifest)
+        self.manifest["segments"] = segments
+        return self._copy()
 
     def set_validation(self, owner, fps, clip_ids, validation_by_id, run_mode=None):
         by_id = dict(validation_by_id or {})
@@ -978,6 +1096,7 @@ class HostStandin:
             "re": re,
             "math": __import__("math"),
             "logging": logging,
+            "weakref": weakref,
             "pe": pe,
             "_LOG": logging.getLogger("ca03-fl2va-standin"),
             "_ExecutionBlocker": _StandinBlocker,
@@ -1023,6 +1142,14 @@ class HostStandin:
         namespace.update(
             {
                 "time": time,
+                # The real pure fl2va_engine provenance/reuse names (step 07): the digest
+                # membership and the closed class table are the product's own, never a
+                # stand-in re-implementation.
+                **fl2va_engine_symbols(),
+                # The extender imports the class table under its local alias.
+                "_fl2va_provenance_origin": fl2va_engine_symbols()["provenance_origin"],
+                "_ensure_cache_root": lambda: self.cache_root,
+                "set_fl2va_clip_guide_frames": store.set_guide_frames,
                 # Real timing arithmetic from the same file (no literal duplication).
                 # The FL2VA cache/persistence seams are the stand-in's own state doubles.
                 "sync_fl2va_manifest": store.sync,

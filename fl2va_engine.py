@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from functools import lru_cache
 import math
 import os
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,15 @@ from PIL import Image
 FPS = 24
 AUDIO_LATENT_FPS = 40
 CANVAS_MULTIPLE = 32
+
+# The FL2VA descriptor provenance footprint (CA-03 step 07).  One versioned member is
+# committed in the same atomic manifest write as the segment it describes, and the reuse
+# decision is a closed four-class table over it: ``enhanced`` compares a versioned input
+# digest, ``off``/``legacy`` stay comparison-free, ``unknown`` is a miss in both paths.
+FL2VA_PROVENANCE_SCHEMA = 1
+FL2VA_PROVENANCE_ORIGINS = ("legacy", "off", "enhanced", "unknown")
+FL2VA_REUSE_DIGEST_SCHEMA = 2
+PROVENANCE_MIGRATION_KEY = "provenance_migration"
 
 # FL2VA latents are intentionally append-only during ordinary random-access
 # editing. Compact only when stale data is substantial, and force a clean cache
@@ -1023,7 +1034,16 @@ def cache_full_batch_fl2va_plan(
     color_adjustment=None,
     handoff_enabled=False,
 ):
-    """Secure one FL2VA Full-Batch plan as preview + exact-final caches."""
+    """Secure one FL2VA Full-Batch plan as preview + exact-final caches.
+
+    This is a **plan-cache primitive, not the reuse gate** (R2-B3): it re-materialises or
+    serves the caches for the descriptor already on disk, and it makes no provenance or
+    digest decision at all (it takes no ``expected_digest``).  The one reuse decision lives
+    at the computed branch in ``extender.py``, where "do not take the branch" can fall
+    through to the sampler - an outcome a raise inside this helper could never express.  Its
+    only failure is the race guard below: the descriptor vanished between the caller's
+    reload and this call.
+    """
     from . import motion_context_disk as d
 
     data_path, manifest_path, manifest = sync_fl2va_manifest(owner_id, fps, clip_ids)
@@ -1371,6 +1391,9 @@ def sync_fl2va_manifest(owner_id, fps: float, clip_ids):
         _final_frame_count,
     )
     owner = cache_owner_id(owner_id)
+    # The one-time legacy stamping completes *before* this writer (or any other) can
+    # observe or create a descriptor, so no provenance write can ever race ahead of it.
+    ensure_provenance_migration(owner)
     data_path, manifest_path, manifest = _manifest_for_first(owner, fps)
     manifest = dict(manifest)
     manifest["sequence_mode"] = "fl2va"
@@ -1414,8 +1437,355 @@ def cached_fl2va_ids(manifest) -> set[str]:
     }
 
 
-def store_fl2va_segment(owner_id, fps, clip_ids, clip_index, clip_id, samples, validated=False, run_mode="full_batch", dependency_meta=None, computed=False, generation_seed=None, first_visible_offset=0):
-    """Append a new latent blob and atomically replace/insert one logical plan."""
+# --------------------------------------------------------------------------------------
+# provenance: the versioned per-clip reuse digest and the closed four-class footprint
+# --------------------------------------------------------------------------------------
+def _fl2va_canonical_json(payload) -> str:
+    """Canonical JSON: sorted keys, compact separators, ASCII, total over foreign values."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+
+
+def _fl2va_canonical_values(value):
+    """Copy an arbitrary value into plain JSON containers, preserving list order."""
+    if isinstance(value, Mapping):
+        return {str(key): _fl2va_canonical_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_fl2va_canonical_values(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _fl2va_unknown_identity() -> str:
+    """A per-call unique sentinel for an identity no caller could vouch for.
+
+    It is deliberately fresh on every call: an unknown identity must never compare equal
+    to another unknown one, so a digest over an unavailable model/encoder/VAE can only
+    miss, never match through a shared constant.
+    """
+    return "unknown:" + uuid.uuid4().hex
+
+
+def _fl2va_identity(value):
+    """The canonical form of one **participating object** identity.
+
+    ``None`` (and a blank string) means the caller could not supply a stable identity: it
+    becomes a per-call unique sentinel, so unknown identity is a miss.  A concrete value is
+    used as given and canonicalized by the digest encoder.
+    """
+    if value is None:
+        return _fl2va_unknown_identity()
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else _fl2va_unknown_identity()
+    return value
+
+
+def _fl2va_asset_identity(value):
+    """The content identity of one role-bound asset; ``None`` is an absent role, not unknown.
+
+    A First/Last slot with no image is a legitimate, stable input (its absence is part of
+    what was rendered), while a *present* asset whose identity cannot be read is unknown
+    and therefore gets the per-call sentinel.
+    """
+    if value is None:
+        return None
+    return _fl2va_identity(value)
+
+
+def fl2va_clip_reuse_digest(
+    *,
+    schema=FL2VA_REUSE_DIGEST_SCHEMA,
+    final_text,
+    first_asset,
+    last_asset,
+    guide_rows,
+    frame_count,
+    fps,
+    width,
+    height,
+    seed,
+    loras,
+    sigmas,
+    steps,
+    sampler_name,
+    scheduler,
+    denoise,
+    model_identity,
+    encoder_identity,
+    vae_identity,
+) -> str:
+    """A versioned sha256 over exactly the per-clip inputs that condition and sample.
+
+    Membership (the digest is the whole comparison, so every member is load-bearing):
+
+    * ``final_text`` - the text that actually reaches conditioning (the approved copy when
+      the enhanced path supplies one, the authored card text otherwise);
+    * ``first_asset``/``last_asset`` - the role-bound content identities, so a swapped peer
+      image misses (``None`` is an absent role and stays stable);
+    * ``guide_rows`` - the ordered ``[guide_id, frame_asset_identity, resolved_index]`` in
+      card order, so an index-only change (``131 -> 132``) changes the digest even when the
+      text and every image byte are identical;
+    * ``frame_count``/``fps``/``width``/``height`` - the aligned timing and geometry;
+    * ``seed`` - the effective seed this execution would apply;
+    * ``loras``/``sigmas`` - the ordered effective values, so a LoRA or sigma change misses;
+    * ``steps``/``sampler_name``/``scheduler``/``denoise`` - the sampling inputs;
+    * ``model_identity``/``encoder_identity``/``vae_identity`` - stable identities of the
+      participating objects.  A caller that cannot supply one passes ``None`` (or a
+      per-call unique sentinel) rather than a shared constant: the sentinel is minted per
+      call, so **unknown identity is a miss, never a match**.
+
+    It never includes the proposal identity, the approval generation or any transient UI
+    field, so re-approving or re-previewing the same inputs cannot change it.
+    """
+    payload = {
+        "schema": int(schema),
+        "final_text": final_text if isinstance(final_text, str) else str(final_text or ""),
+        "first_asset": _fl2va_asset_identity(first_asset),
+        "last_asset": _fl2va_asset_identity(last_asset),
+        "guide_rows": [
+            [
+                "" if row[0] is None else str(row[0]),
+                _fl2va_identity(row[1]),
+                int(row[2]),
+            ]
+            for row in (guide_rows or ())
+            if isinstance(row, (list, tuple)) and len(row) >= 3
+        ],
+        "frame_count": int(frame_count),
+        "fps": float(fps),
+        "width": int(width),
+        "height": int(height),
+        "seed": int(seed),
+        "loras": _fl2va_canonical_values(loras),
+        "sigmas": _fl2va_canonical_values(sigmas),
+        "steps": int(steps),
+        "sampler_name": str(sampler_name),
+        "scheduler": str(scheduler),
+        "denoise": float(denoise),
+        "model_identity": _fl2va_identity(model_identity),
+        "encoder_identity": _fl2va_identity(encoder_identity),
+        "vae_identity": _fl2va_identity(vae_identity),
+    }
+    digest = hashlib.sha256()
+    digest.update(_fl2va_canonical_json(payload).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def provenance_block(*, origin, digest=None) -> dict:
+    """The versioned provenance member committed beside a segment descriptor."""
+    block = {"schema": FL2VA_PROVENANCE_SCHEMA, "origin": str(origin)}
+    if digest is not None:
+        block["digest"] = str(digest)
+    return block
+
+
+def _fl2va_provenance_member(desc):
+    if not isinstance(desc, Mapping):
+        return None
+    return desc.get("provenance")
+
+
+def _fl2va_migration_marker(manifest) -> bool:
+    """Whether the one-time legacy migration already completed for this manifest."""
+    if not isinstance(manifest, Mapping):
+        return False
+    marker = manifest.get(PROVENANCE_MIGRATION_KEY)
+    return isinstance(marker, int) and not isinstance(marker, bool) and marker == 1
+
+
+def provenance_origin(desc, *, manifest) -> str:
+    """Classify one descriptor against **server state**, never against its own claim.
+
+    * ``"legacy"`` - only when the manifest carries the migration marker *and* the
+      descriptor says ``legacy``: the migration transaction is the only writer that can
+      produce that class, so an asserted origin alone never proves it;
+    * ``"off"``/``"enhanced"`` - a descriptor this build wrote.  Its applied
+      ``guide_frames`` were committed in the same atomic write as its provenance, so a
+      missing member means a torn/partial write and classifies ``"unknown"``;
+    * ``"unknown"`` - a missing or non-mapping provenance member, an unsupported schema,
+      an origin outside the closed set, a ``legacy`` claim without the marker, a modern
+      descriptor without its applied rows, or any of these when the manifest itself is
+      unreadable.
+
+    Total: it never raises, and anything it cannot vouch for is ``"unknown"`` (a miss).
+    """
+    try:
+        if not isinstance(manifest, Mapping):
+            return "unknown"
+        member = _fl2va_provenance_member(desc)
+        if not isinstance(member, Mapping):
+            return "unknown"
+        schema = member.get("schema")
+        if isinstance(schema, bool) or not isinstance(schema, int):
+            return "unknown"
+        if schema != FL2VA_PROVENANCE_SCHEMA:
+            return "unknown"
+        origin = member.get("origin")
+        if not isinstance(origin, str) or origin not in FL2VA_PROVENANCE_ORIGINS:
+            return "unknown"
+        if origin == "unknown":
+            return "unknown"
+        if origin == "legacy":
+            return "legacy" if _fl2va_migration_marker(manifest) else "unknown"
+        frames = desc.get("guide_frames")
+        if not isinstance(frames, Mapping):
+            return "unknown"
+        return origin
+    except Exception:
+        return "unknown"
+
+
+def provenance_matches(desc, digest, *, manifest) -> bool:
+    """True only for an ``enhanced`` descriptor whose stored digest equals ``digest``."""
+    try:
+        if not isinstance(digest, str) or not digest:
+            return False
+        if provenance_origin(desc, manifest=manifest) != "enhanced":
+            return False
+        member = _fl2va_provenance_member(desc)
+        stored = member.get("digest") if isinstance(member, Mapping) else None
+        return isinstance(stored, str) and bool(stored) and stored == digest
+    except Exception:
+        return False
+
+
+def fl2va_plan_reusable(desc, *, manifest, expected_digest) -> bool:
+    """The single reuse predicate (R2-B3): exactly one row of the closed class table.
+
+    | class | result |
+    |---|---|
+    | ``enhanced`` | ``provenance_matches(...)``: an exact digest match |
+    | ``off`` | ``True``, comparison-free (``expected_digest`` is not consulted) |
+    | ``legacy`` | ``True``, comparison-free (the migration marker proves the class) |
+    | ``unknown`` | ``False``: a miss the caller turns into sampling |
+
+    Pure and total: it writes nothing and never raises - a ``False`` is a miss, never an
+    error that could abort a render.
+    """
+    try:
+        origin = provenance_origin(desc, manifest=manifest)
+        if origin == "enhanced":
+            return provenance_matches(desc, expected_digest, manifest=manifest)
+        if origin in ("off", "legacy"):
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def ensure_provenance_migration(owner_id) -> dict:
+    """The one-time, positive legacy stamping (D-6).
+
+    Reads this owner's manifest; when the migration marker is already recorded it is a
+    read-only no-op (byte-identical manifest).  Otherwise it stamps
+    ``provenance_block(origin="legacy")`` on every descriptor that has no ``provenance``
+    member, records :data:`PROVENANCE_MIGRATION_KEY` and performs **one** atomic write for
+    all of them.  Genuine legacy is therefore proved positively - never inferred from a
+    missing field - and a descriptor that arrives afterwards without provenance is
+    ``unknown`` (a miss), not legacy.
+    """
+    from .motion_context_disk import _manifest_for_first, _write_json_atomic
+
+    owner = cache_owner_id(owner_id)
+    data_path, manifest_path, manifest = _manifest_for_first(owner, FPS)
+    if not isinstance(manifest, Mapping):
+        return {}
+    if _fl2va_migration_marker(manifest):
+        return dict(manifest)
+
+    migrated = dict(manifest)
+    segments = []
+    for desc in manifest.get("segments", []) or []:
+        item = dict(desc) if isinstance(desc, Mapping) else desc
+        if isinstance(item, dict) and "provenance" not in item:
+            item["provenance"] = provenance_block(origin="legacy")
+        segments.append(item)
+    migrated["segments"] = segments
+    migrated[PROVENANCE_MIGRATION_KEY] = 1
+    migrated["updated_at"] = time.time()
+    _write_json_atomic(manifest_path, migrated)
+    return migrated
+
+
+def _fl2va_applied_frames(rows) -> dict:
+    """Normalize one clip's authoritative applied rows to the persisted member shape.
+
+    The authoritative record is ``desc["guide_frames"] = {guide_id: {"image_id": <asset
+    identity>, "frame_idx": <resolved integer>}}``: the resolved integer actually
+    conditioned on plus the image identity it was conditioned with.
+    """
+    frames = {}
+    if not isinstance(rows, Mapping):
+        return frames
+    for guide_id, row in rows.items():
+        if not isinstance(row, Mapping):
+            continue
+        index = row.get("frame_idx")
+        if isinstance(index, bool) or not isinstance(index, int):
+            continue
+        image_id = row.get("image_id")
+        frames[str(guide_id)] = {
+            "image_id": "" if image_id is None else str(image_id),
+            "frame_idx": int(index),
+        }
+    return frames
+
+
+def set_fl2va_clip_guide_frames(owner_id, clip_id, rows) -> dict:
+    """Commit one reused clip's applied guide rows, only when its descriptor has none.
+
+    The exact-match reuse commit is the one applied-frame writer besides the clip's own
+    store: it routes through :func:`sync_fl2va_manifest` (so the migration runs first) and
+    performs one atomic manifest write.  A descriptor that already carries applied rows is
+    never rewritten, and a clip whose descriptor is gone writes nothing.
+    """
+    from .motion_context_disk import _manifest_for_first, _write_json_atomic
+
+    owner = cache_owner_id(owner_id)
+    data_path, manifest_path, current = _manifest_for_first(owner, FPS)
+    if not isinstance(current, Mapping):
+        return {}
+    wanted = str(clip_id)
+    order = [str(item) for item in (current.get("editor_clip_order") or []) if str(item)]
+    known = {str(desc.get("clip_id") or "") for desc in current.get("segments", []) or []}
+    order.extend(sorted(known - set(order)))
+    data_path, manifest_path, manifest = sync_fl2va_manifest(owner, FPS, order)
+    segments = [dict(x) for x in manifest.get("segments", []) or []]
+    target = next(
+        (x for x in segments if str(x.get("clip_id") or "") == wanted),
+        None,
+    )
+    if target is None:
+        return manifest
+    existing = target.get("guide_frames")
+    if isinstance(existing, Mapping) and existing:
+        return manifest
+    applied = _fl2va_applied_frames(rows)
+    if not applied:
+        return manifest
+    target["guide_frames"] = applied
+    manifest = dict(manifest)
+    manifest["segments"] = segments
+    manifest["updated_at"] = time.time()
+    _write_json_atomic(manifest_path, manifest)
+    return manifest
+
+
+def store_fl2va_segment(owner_id, fps, clip_ids, clip_index, clip_id, samples, validated=False, run_mode="full_batch", dependency_meta=None, computed=False, generation_seed=None, first_visible_offset=0, provenance=None, applied_guides=None):
+    """Append a new latent blob and atomically replace/insert one logical plan.
+
+    ``provenance`` (the FL2VA class member) and ``applied_guides`` (the clip's
+    authoritative applied guide rows) are committed **inside the same atomic manifest
+    write as the segment**: a crash can never leave a segment without its provenance or
+    without its applied frames, and a re-render re-labels both in that same write.
+    """
     from .motion_context_disk import (
         _append_segment,
         _write_json_atomic,
@@ -1471,6 +1841,13 @@ def store_fl2va_segment(owner_id, fps, clip_ids, clip_index, clip_id, samples, v
     else:
         desc.pop("previous_clip_id", None)
         desc.pop("previous_frame_signature", None)
+    # The provenance member and the clip's applied guide rows are part of this same
+    # descriptor, so the one atomic write below carries the segment, its provenance and
+    # its applied frames together - there is no path that writes them separately.
+    if isinstance(provenance, Mapping):
+        desc["provenance"] = dict(provenance)
+    if applied_guides is not None:
+        desc["guide_frames"] = _fl2va_applied_frames(applied_guides)
 
     existing_pos = next(
         (i for i, x in enumerate(segments) if str(x.get("clip_id")) == clip_id),

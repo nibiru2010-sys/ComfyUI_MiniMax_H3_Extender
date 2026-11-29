@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import time
 import uuid
+import weakref
 import zipfile
 from collections.abc import Mapping
 import numpy as np
@@ -100,6 +101,11 @@ from .fl2va_engine import (
     fl2va_project_continuity_files,
     install_fl2va_project_continuity,
     cache_full_batch_fl2va_plan,
+    fl2va_clip_reuse_digest,
+    fl2va_plan_reusable,
+    provenance_block,
+    provenance_origin as _fl2va_provenance_origin,
+    set_fl2va_clip_guide_frames,
 )
 from .ref2va_independent import (
     cache_owner_id as _ref2va_independent_cache_owner_id,
@@ -6851,6 +6857,178 @@ def _fl2va_enhanced_bundle(*, clips, applied_prompts, applied_guide_frames):
     return bundle
 
 
+# The process-wide registry that makes a host object's identity stable while it keeps
+# participating.  ``id()`` is deliberately not used: an address can be reused by a later
+# object, which a shared token would turn into a false match.
+_FL2VA_PARTICIPANT_IDENTITIES = weakref.WeakKeyDictionary()
+_FL2VA_PARTICIPANT_SEQUENCE = [0]
+
+
+def _fl2va_participant_identity(value):
+    """A stable identity for one participating MODEL/CLIP/VAE, or ``None`` when unknown.
+
+    A plain JSON value is its own identity.  A host object is keyed by an opaque token
+    minted the first time this process sees *that object* and held weakly, so the token is
+    stable for as long as the object participates and is never handed to a different
+    object.  An object this process cannot key (unhashable, not weak-referenceable) is
+    ``None``: the digest then mints a per-call sentinel, so unknown identity is a miss.
+    A restart mints fresh tokens, so a digest stored by an earlier process mismatches - a
+    conservative miss, never a false reuse.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, int, float, bool)):
+        return json.dumps(value, sort_keys=True)
+    try:
+        token = _FL2VA_PARTICIPANT_IDENTITIES.get(value)
+    except TypeError:
+        return None
+    if token is None:
+        _FL2VA_PARTICIPANT_SEQUENCE[0] += 1
+        token = f"object:{_FL2VA_PARTICIPANT_SEQUENCE[0]}"
+        try:
+            _FL2VA_PARTICIPANT_IDENTITIES[value] = token
+        except TypeError:
+            return None
+    return token
+
+
+def _fl2va_frame_asset_identity(descriptor):
+    """The content identity of one role-bound frame descriptor (``None`` when absent)."""
+    if not isinstance(descriptor, Mapping):
+        return None
+    identity = descriptor.get("id")
+    text = str(identity).strip() if identity is not None else ""
+    return text or None
+
+
+def _fl2va_conditioned_guides(clip_cfg, applied):
+    """The ordered guide inputs and the applied rows this clip would condition on.
+
+    ``ordered`` is the digest's ``[guide_id, frame_asset_identity, resolved_index]`` list in
+    card order and ``rows`` is the authoritative ``guide_id -> {image_id, frame_idx}`` map
+    the descriptor commits.  Both come from this one derivation, so the digest can never
+    compare a different schedule from the one the commit records and the conditioner
+    receives.
+    """
+    ordered = []
+    rows = {}
+    cfg = clip_cfg if isinstance(clip_cfg, Mapping) else {}
+    resolved = applied.get("guides") if isinstance(applied, Mapping) else None
+    resolved = resolved if isinstance(resolved, Mapping) else {}
+    for position, guide_cfg in enumerate(cfg.get("guides") or ()):
+        if not isinstance(guide_cfg, Mapping) or guide_cfg.get("frame") is None:
+            continue
+        key = _fl2va_applied_guide_key(guide_cfg, position)
+        try:
+            authored = int(guide_cfg.get("frame_idx", 0) or 0)
+        except (TypeError, ValueError):
+            authored = 0
+        value = resolved.get(key)
+        index = authored if value is None else int(value)
+        asset = _fl2va_frame_asset_identity(guide_cfg.get("frame"))
+        ordered.append([key, asset, index])
+        rows[key] = {"image_id": asset, "frame_idx": index}
+    return ordered, rows
+
+
+def _fl2va_expected_digest(
+    clip_cfg,
+    applied,
+    *,
+    frame_count,
+    fps,
+    width,
+    height,
+    loras,
+    sigmas,
+    steps,
+    sampler_name,
+    scheduler,
+    denoise,
+    model,
+    clip,
+    vae,
+):
+    """The versioned per-clip reuse digest for the values this clip would condition on.
+
+    It is computed from the exact inputs the render itself will use (the approved text and
+    resolved indices when an enhanced handoff supplies them, the authored ones otherwise)
+    and is deliberately total: a term the renderer cannot vouch for - an unreadable index,
+    an uncoercible seed - yields ``None``, which can only ever be a miss.  It never raises,
+    so it can never abort a render to avoid sampling.
+    """
+    try:
+        cfg = clip_cfg if isinstance(clip_cfg, Mapping) else {}
+        guide_rows, _rows = _fl2va_conditioned_guides(cfg, applied)
+        text = applied.get("prompt") if isinstance(applied, Mapping) else None
+        if not isinstance(text, str):
+            text = cfg.get("prompt") or ""
+        return fl2va_clip_reuse_digest(
+            final_text=text,
+            first_asset=_fl2va_frame_asset_identity(cfg.get("first_frame")),
+            last_asset=_fl2va_frame_asset_identity(cfg.get("last_frame")),
+            guide_rows=guide_rows,
+            frame_count=frame_count,
+            fps=fps,
+            width=width,
+            height=height,
+            seed=cfg.get("seed"),
+            loras=cfg.get("loras"),
+            sigmas=sigmas,
+            steps=steps,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            denoise=denoise,
+            model_identity=_fl2va_participant_identity(model),
+            encoder_identity=_fl2va_participant_identity(clip),
+            vae_identity=_fl2va_participant_identity(vae),
+        )
+    except Exception as exc:
+        _LOG.warning(
+            "H3 FL2VA reuse digest unavailable (%s); the checkpoint is a miss", exc
+        )
+        return None
+
+
+def _fl2va_applied_mirror_rows(manifest, clip_id):
+    """The committed applied rows of one descriptor, or ``None`` when it carries none."""
+    desc = next(
+        (
+            item
+            for item in (manifest or {}).get("segments", [])
+            if str(item.get("clip_id") or "") == str(clip_id)
+        ),
+        None,
+    )
+    frames = desc.get("guide_frames") if isinstance(desc, Mapping) else None
+    return dict(frames) if isinstance(frames, Mapping) else None
+
+
+def _fl2va_mirror_applied_guides(owner, clip_id, manifest):
+    """Best-effort: copy the committed applied frames into the record's display mirror.
+
+    The descriptor committed above is authoritative for the applied guide frame; this only
+    refreshes the record's non-authoritative mirror under the head transaction (so a
+    concurrent approval is never overwritten by a stale read).  A failure leaves at most a
+    stale mirror: a pin and a Resume both read the manifest, never this member.
+    """
+    frames = _fl2va_applied_mirror_rows(manifest, clip_id)
+    if frames is None:
+        return
+    try:
+        cache_root = _ensure_cache_root()
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is None:
+                return
+            updated = pe.with_applied_guides(record, clip_id, frames)
+            if dict(updated.applied or {}) != dict(record.applied or {}):
+                pe.write_fl2va_record(cache_root, owner, updated)
+    except Exception as exc:
+        _LOG.warning("H3 FL2VA applied-frame mirror not updated: %s", exc)
+
+
 def _extend_enhanced(
     *,
     extender_instance,
@@ -7936,13 +8114,45 @@ class MiniMaxH3Extender:
                     del first_frame
                 continue
 
-            if (
+            # The approved execution copy for this clip: the composed text the review accepted
+            # and the resolved guide indices its schedule validated.  The card's own prompt and
+            # guide rows are never mutated - only this render's conditioning values are.
+            applied = applied_bundle.get(clip_id) if applied_bundle is not None else None
+            # The versioned per-clip digest covers exactly the values this clip would condition
+            # and sample with.  It is one pure, total call: it changes no behaviour on its own,
+            # and a term the renderer cannot vouch for is ``None`` (a miss, never a raise).
+            expected_digest = _fl2va_expected_digest(
+                cfg,
+                applied,
+                frame_count=_duration_to_frames(cfg["duration"]),
+                fps=FPS,
+                width=resolved_width,
+                height=resolved_height,
+                loras=cfg.get("loras"),
+                sigmas=sample_sigmas,
+                steps=steps,
+                sampler_name=sampler_name,
+                scheduler=scheduler,
+                denoise=denoise,
+                model=fl2va_model,
+                clip=clip,
+                vae=vae,
+            )
+            # The one decision point (R2-B3): today's four conditions, then one row of the
+            # closed provenance table inside them - before the progress send and before the
+            # plan-cache helper.  ``False`` is a miss the branch step simply falls through to
+            # the sampler below; it is never a raise.
+            reusable = (
                 str(run_mode) == "full_batch"
                 and cached
                 and current_desc is not None
                 and bool(current_desc.get("computed", False))
                 and not bool(current_desc.get("validated", False))
-            ):
+                and fl2va_plan_reusable(
+                    current_desc, manifest=manifest, expected_digest=expected_digest
+                )
+            )
+            if reusable:
                 _LOG.info(
                     "H3 COMPUTED hard-reuse: FL2VA clip %d exists on disk; sampler forbidden",
                     i + 1,
@@ -7960,6 +8170,14 @@ class MiniMaxH3Extender:
                         and str(clips[i + 1].get("first_source") or "manual") == "previous_clip"
                     ),
                 )
+                if _fl2va_provenance_origin(current_desc, manifest=manifest) == "enhanced":
+                    # An exact-match reuse of an enhanced clip is the second authoritative
+                    # applied-frame event: the applied rows are written only when the matching
+                    # descriptor carries none, and the record mirror is refreshed afterwards.
+                    _reuse_rows = _fl2va_conditioned_guides(cfg, applied)[1]
+                    if _reuse_rows and not current_desc.get("guide_frames"):
+                        manifest = set_fl2va_clip_guide_frames(owner, clip_id, _reuse_rows)
+                    _fl2va_mirror_applied_guides(owner, clip_id, manifest)
                 statuses.append(f"FL2VA clip {i + 1} resumed from checkpoint")
                 _cleanup_full_batch_aimdo_between_clips("FL2VA", i)
                 if first_frame is not None:
@@ -7996,10 +8214,6 @@ class MiniMaxH3Extender:
             frame_count = _duration_to_frames(cfg["duration"])
             first_desc = cfg.get("first_frame")
             last_desc = cfg.get("last_frame")
-            # The approved execution copy for this clip: the composed text the review accepted
-            # and the resolved guide indices its schedule validated.  The card's own prompt and
-            # guide rows are never mutated - only this render's conditioning values are.
-            applied = applied_bundle.get(clip_id) if applied_bundle is not None else None
             clip_prompt = applied["prompt"] if applied is not None else cfg.get("prompt", "")
             if i == 0 and source_meta is not None:
                 # Clip 0 already defines the complete beginning of the first
@@ -8010,20 +8224,23 @@ class MiniMaxH3Extender:
             elif first_source == "manual":
                 first_frame = _load_reference_tensor(first_desc) if first_desc is not None else None
             last_frame = _load_reference_tensor(last_desc) if last_desc is not None else None
+            # The applied rows are the same derivation the digest compared, so the committed
+            # ``guide_frames`` can only ever record the indices actually conditioned on.
+            applied_guide_rows = _fl2va_conditioned_guides(cfg, applied)[1]
             guide_frames = []
             for guide_position, guide_cfg in enumerate(cfg.get("guides") or []):
-                if not isinstance(guide_cfg, dict):
+                if not isinstance(guide_cfg, Mapping):
                     continue
                 guide_desc = guide_cfg.get("frame")
                 if guide_desc is None:
                     continue
-                guide_frame_idx = int(guide_cfg.get("frame_idx", 0) or 0)
-                if applied is not None:
-                    # The applied integer becomes this row's frame_idx; the frame tensor stays
-                    # the authored one, so the roster and the card order are unchanged.
-                    guide_frame_idx = int(
-                        applied["guides"][_fl2va_applied_guide_key(guide_cfg, guide_position)]
-                    )
+                # The applied integer becomes this row's frame_idx; the frame tensor stays the
+                # authored one, so the roster and the card order are unchanged.
+                guide_frame_idx = int(
+                    applied_guide_rows[_fl2va_applied_guide_key(guide_cfg, guide_position)][
+                        "frame_idx"
+                    ]
+                )
                 guide_frames.append({
                     "frame": _load_reference_tensor(guide_desc),
                     "frame_idx": guide_frame_idx,
@@ -8119,11 +8336,24 @@ class MiniMaxH3Extender:
                 computed=(str(run_mode) == "full_batch"),
                 generation_seed=cfg["seed"],
                 first_visible_offset=int(first_visible_offset),
+                # The provenance class and the authoritative applied rows ride the same
+                # atomic manifest write as the segment: no crash can leave one without the
+                # others.  An enhanced render carries the digest it conditioned on; an Off
+                # render stays comparison-free with no digest.
+                provenance=provenance_block(
+                    origin="enhanced" if enhancement_active else "off",
+                    digest=expected_digest if enhancement_active else None,
+                ),
+                applied_guides=applied_guide_rows,
             )
             statuses.append(cache_status)
             cached_ids.add(clip_id)
             generated.append(i)
             cfg["validated"] = False
+            if enhancement_active:
+                # Non-authoritative display mirror only; the descriptor committed above is
+                # already the authoritative applied-frame record.
+                _fl2va_mirror_applied_guides(owner, clip_id, manifest)
 
             # Sampling is safely persisted now. Release the large generation
             # tensors before staging VideoVAE for the resumable decoded cache.
