@@ -2410,26 +2410,79 @@ def test_over_the_byte_bound_is_refused_before_any_call(monkeypatch):
 
 
 # --------------------------------------------------------------------------------------
-# response parsing: envelope, fences, balanced object, no raw body echo
+# response parsing: envelope, exactly one fence, one JSON object, no raw body echo
 # --------------------------------------------------------------------------------------
-def test_parse_response_accepts_the_envelope_fences_and_text_blocks():
-    payload = {"prompts": [{"clip_id": "clip_1", "prompt": "<Picture 1> synthetic one"}]}
-    expected = (pe.ProposalEntry("clip_1", "<Picture 1> synthetic one"),)
-    assert pe.parse_response(_chat_envelope(json.dumps(payload))) == expected
-    assert pe.parse_response(_chat_envelope("```json\n" + json.dumps(payload) + "\n```")) == expected
-    assert pe.parse_response(_chat_envelope([{"type": "text", "text": json.dumps(payload)}])) == expected
-    chatty = _chat_envelope("Here is the answer:\n" + json.dumps(payload) + "\nDone.")
-    assert pe.parse_response(chatty) == expected
+ANSWER_MARKER = "synthetic-answer-marker"
 
 
-def test_parse_response_extracts_the_first_balanced_object_with_nested_text():
-    nested = {"prompts": [{"clip_id": "clip_1", "prompt": 'a {nested} brace and a "quoted" word'}]}
-    entries = pe.parse_response(_chat_envelope(json.dumps(nested)))
-    assert entries[0].prompt == 'a {nested} brace and a "quoted" word'
-    first_wins = _chat_envelope(
-        "noise " + json.dumps(nested) + ' trailing {"clip_id": "clip_2", "prompt": "ignored"}'
+def test_parse_keeps_envelope_one_fence_and_text_blocks():
+    payload = {
+        "prompts": [
+            {"clip_id": "clip_1", "prompt": "<Picture 1> synthetic one"},
+            {"clip_id": "clip_2", "prompt": 'a {nested} brace and a "quoted" word'},
+        ]
+    }
+    expected = (
+        pe.ProposalEntry("clip_1", "<Picture 1> synthetic one"),
+        pe.ProposalEntry("clip_2", 'a {nested} brace and a "quoted" word'),
     )
-    assert [entry.clip_id for entry in pe.parse_response(first_wins)] == ["clip_1"]
+    rendered = json.dumps(payload)
+    # an envelope carrying a string message.content
+    assert pe.parse_response(_chat_envelope(rendered)) == expected
+    # exactly one fence, with and without the json tag, and surrounding whitespace
+    for content in (
+        "```json\n" + rendered + "\n```",
+        "```\n" + rendered + "\n```",
+        "\n\t " + rendered + " \n",
+        "  ```json\n" + rendered + "\n```  ",
+    ):
+        assert pe.parse_response(_chat_envelope(content)) == expected
+    # text blocks are concatenated in order and non-text blocks are ignored
+    blocks = [
+        {"type": "text", "text": '{"prompts":'},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "text", "text": ' [{"clip_id": "clip_1", "prompt": "<Picture 1> synthetic one"}]}'},
+    ]
+    entries = pe.parse_response(_chat_envelope(blocks))
+    assert entries == (pe.ProposalEntry("clip_1", "<Picture 1> synthetic one"),)
+    assert [entry.prompt for entry in entries] == ["<Picture 1> synthetic one"]
+
+
+def test_strict_parse_rejects_prose_wrapped_and_two_objects():
+    ref2va = json.dumps({"prompts": [{"clip_id": "clip_1", "prompt": ANSWER_MARKER}]})
+    fl2va = json.dumps(_fl2va_payload())
+    for rendered, decode in (
+        (ref2va, pe.parse_response),
+        (
+            fl2va,
+            lambda body: pe.parse_fl2va_answer(
+                body, request_id=FL2VA_REQUEST_ID, declared=_fl2va_declared()
+            ),
+        ),
+    ):
+        for content in (
+            "Here is the answer: " + rendered,
+            rendered + " Done.",
+            "noise " + rendered,
+            rendered + rendered,
+            "```json\n" + rendered + "\n```\n```json\n" + rendered + "\n```",
+            "<html><body>" + rendered + "</body></html>",
+            "[" + rendered + "]",
+        ):
+            with pytest.raises(pe.ValidationError) as info:
+                decode(_chat_envelope(content))
+            message = info.value.message
+            assert message
+            assert len(message) <= 400
+            assert "\n" not in message
+            assert ANSWER_MARKER not in message
+        # a bare answer object as the HTTP body is not an envelope
+        with pytest.raises(pe.ValidationError) as info:
+            decode(rendered.encode("utf-8"))
+        assert ANSWER_MARKER not in info.value.message
+        # a JSON array in place of the envelope
+        with pytest.raises(pe.ValidationError):
+            decode(b"[" + rendered.encode("utf-8") + b"]")
 
 
 @pytest.mark.parametrize(
@@ -3330,3 +3383,619 @@ def test_fl2va_surface_reads_no_environment_and_creates_no_file(tmp_path):
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
     assert not ({"extender", "comfy", "torch", "fl2va_engine", "node_helpers"} & imported)
+
+
+# ======================================================================================
+# the closed fl2va-enhancement/1 answer: member table, wrappers and duplicate keys
+# ======================================================================================
+FL2VA_REQUEST_ID = "pe-fl2va-0001"  # the request marker ``_fl2va_scene`` declares
+
+
+def _fl2va_prompt(description=None, soundscape="", music=""):
+    return {
+        "integrated_multimodal_description": (
+            f"{ANSWER_MARKER} [G1] The camera eases forward. [G2] She turns toward the "
+            "water. [G3] The light breaks over the pier."
+            if description is None
+            else description
+        ),
+        "overall_soundscape": soundscape,
+        "non_diegetic_music": music,
+    }
+
+
+def _fl2va_entry(clip_id="clip_1", *, prompt=None, guide_frames=None):
+    row = {"clip_id": clip_id, "prompt": _fl2va_prompt() if prompt is None else prompt}
+    if guide_frames is not None:
+        row["guide_frames"] = guide_frames
+    return row
+
+
+def _fl2va_default_entries():
+    return [
+        _fl2va_entry("clip_1", guide_frames={"g2": 132, "g3": 264}),
+        _fl2va_entry(
+            "clip_2",
+            prompt=_fl2va_prompt("A closing harbour. [G4] The light fades."),
+            guide_frames={},
+        ),
+    ]
+
+
+def _fl2va_payload(entries=None, *, status="ok", request_id=FL2VA_REQUEST_ID, **extra):
+    payload = {
+        "schema": pe.FL2VA_SCHEMA_ID,
+        "status": status,
+        "request_id": request_id,
+        "entries": _fl2va_default_entries() if entries is None else entries,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _fl2va_declared():
+    """The two declared clips in request order: clip_1 movable g2/g3, clip_2 none."""
+    return _fl2va_scene().clips
+
+
+def _parse_fl2va(content, *, declared=None, request_id=FL2VA_REQUEST_ID, **choice_fields):
+    body = content if isinstance(content, bytes) else _chat_envelope_with(content, **choice_fields)
+    return pe.parse_fl2va_answer(
+        body,
+        request_id=request_id,
+        declared=_fl2va_declared() if declared is None else declared,
+    )
+
+
+def _violation_refused_entries_present(payload):
+    payload["status"] = "refused"
+
+
+def _violation_refused_unknown_reason(payload):
+    payload["status"] = "refused"
+    payload.pop("entries", None)
+    payload["reason"] = "policy"
+
+
+def _violation_refused_null_reason(payload):
+    payload["status"] = "refused"
+    payload.pop("entries", None)
+    payload["reason"] = None
+
+
+FL2VA_MEMBER_VIOLATIONS = (
+    # ---- answer level -----------------------------------------------------------------
+    ("answer/schema-wrong", lambda p: p.__setitem__("schema", "fl2va-enhancement/2")),
+    ("answer/schema-missing", lambda p: p.pop("schema")),
+    ("answer/schema-not-a-string", lambda p: p.__setitem__("schema", 1)),
+    ("answer/status-unknown", lambda p: p.__setitem__("status", "partial")),
+    ("answer/status-missing", lambda p: p.pop("status")),
+    ("answer/request-id-mismatch", lambda p: p.__setitem__("request_id", "pe-other")),
+    ("answer/request-id-empty", lambda p: p.__setitem__("request_id", "")),
+    ("answer/request-id-not-a-string", lambda p: p.__setitem__("request_id", 7)),
+    ("answer/unknown-member", lambda p: p.__setitem__("version", 1)),
+    ("answer/entries-reordered", lambda p: p["entries"].reverse()),
+    ("answer/entries-extra", lambda p: p["entries"].append(_fl2va_entry("clip_3"))),
+    ("answer/entries-missing-one", lambda p: p["entries"].pop()),
+    (
+        "answer/entries-duplicated",
+        lambda p: p["entries"].append(copy.deepcopy(p["entries"][0])),
+    ),
+    ("answer/entries-empty", lambda p: p.__setitem__("entries", [])),
+    ("answer/entries-not-a-list", lambda p: p.__setitem__("entries", {})),
+    ("answer/reason-with-ok", lambda p: p.__setitem__("reason", "safety")),
+    # ---- refused status is structurally validated before it can be a refusal ----------
+    ("refused/entries-present", _violation_refused_entries_present),
+    ("refused/unknown-reason", _violation_refused_unknown_reason),
+    ("refused/null-reason", _violation_refused_null_reason),
+    # ---- entry level ------------------------------------------------------------------
+    ("entry/unknown-member", lambda p: p["entries"][0].__setitem__("schedule", [])),
+    ("entry/prompt-missing", lambda p: p["entries"][0].pop("prompt")),
+    ("entry/prompt-not-an-object", lambda p: p["entries"][0].__setitem__("prompt", "text")),
+    ("entry/guide-frames-missing", lambda p: p["entries"][0].pop("guide_frames")),
+    (
+        "entry/guide-frames-not-an-object",
+        lambda p: p["entries"][0].__setitem__("guide_frames", [132]),
+    ),
+    (
+        "entry/fixed-guide-key",
+        lambda p: p["entries"][0].__setitem__("guide_frames", {"g1": 114, "g2": 132, "g3": 264}),
+    ),
+    (
+        "entry/unknown-guide-key",
+        lambda p: p["entries"][0].__setitem__("guide_frames", {"g2": 132, "g9": 264}),
+    ),
+    (
+        "entry/missing-movable-guide",
+        lambda p: p["entries"][0].__setitem__("guide_frames", {"g2": 132}),
+    ),
+    (
+        "entry/empty-map-with-movable-guide",
+        lambda p: p["entries"][0].__setitem__("guide_frames", {}),
+    ),
+    (
+        "entry/non-empty-map-without-movable-guide",
+        lambda p: p["entries"][1].__setitem__("guide_frames", {"g4": 10}),
+    ),
+    ("entry/clip-id-missing", lambda p: p["entries"][0].pop("clip_id")),
+    ("entry/clip-id-empty", lambda p: p["entries"][0].__setitem__("clip_id", "")),
+    ("entry/clip-id-undeclared", lambda p: p["entries"][0].__setitem__("clip_id", "clip_9")),
+    ("entry/not-an-object", lambda p: p["entries"].__setitem__(0, "row")),
+    # ---- prompt level -----------------------------------------------------------------
+    (
+        "prompt/unknown-member",
+        lambda p: p["entries"][0]["prompt"].__setitem__("camera_move", "slow"),
+    ),
+    (
+        "prompt/description-empty",
+        lambda p: p["entries"][0]["prompt"].__setitem__("integrated_multimodal_description", ""),
+    ),
+    (
+        "prompt/description-whitespace",
+        lambda p: p["entries"][0]["prompt"].__setitem__(
+            "integrated_multimodal_description", "  \n\t "
+        ),
+    ),
+    (
+        "prompt/description-not-a-string",
+        lambda p: p["entries"][0]["prompt"].__setitem__("integrated_multimodal_description", 42),
+    ),
+    (
+        "prompt/description-missing",
+        lambda p: p["entries"][0]["prompt"].pop("integrated_multimodal_description"),
+    ),
+    (
+        "prompt/soundscape-not-a-string",
+        lambda p: p["entries"][0]["prompt"].__setitem__("overall_soundscape", None),
+    ),
+    ("prompt/soundscape-missing", lambda p: p["entries"][0]["prompt"].pop("overall_soundscape")),
+    (
+        "prompt/music-not-a-string",
+        lambda p: p["entries"][0]["prompt"].__setitem__("non_diegetic_music", 7),
+    ),
+    ("prompt/music-missing", lambda p: p["entries"][0]["prompt"].pop("non_diegetic_music")),
+    # ---- guide_frames value level -----------------------------------------------------
+    ("frames/boolean", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", True)),
+    ("frames/float", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", 132.0)),
+    ("frames/numeric-string", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", "132")),
+    ("frames/null", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", None)),
+    ("frames/zero", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", 0)),
+    ("frames/last-frame", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", 361)),
+    ("frames/negative", lambda p: p["entries"][0]["guide_frames"].__setitem__("g2", -1)),
+)
+
+
+@pytest.mark.parametrize(
+    "label,mutate",
+    FL2VA_MEMBER_VIOLATIONS,
+    ids=[label for label, _ in FL2VA_MEMBER_VIOLATIONS],
+)
+def test_fl2va_member_table_rejects_each_violation(label, mutate):
+    payload = _fl2va_payload()
+    mutate(payload)
+    with pytest.raises(pe.InvalidResponse) as info:
+        _parse_fl2va(json.dumps(payload))
+    error = info.value
+    assert isinstance(error, pe.ValidationError)
+    assert error.category == "response"
+    assert error.message
+    assert len(error.message) <= 400
+    assert "\n" not in error.message
+    assert ANSWER_MARKER not in error.message
+
+
+def test_fl2va_member_table_accepts_the_documented_boundaries():
+    payload = _fl2va_payload()
+    # the interior bounds are inclusive, and the resulting order is the declared card
+    # order of the movable guide ids, never the JSON object key order
+    payload["entries"][0]["guide_frames"] = {"g3": 360, "g2": 1}
+    answer = _parse_fl2va(json.dumps(payload))
+    assert answer.status == "ok"
+    assert answer.request_id == FL2VA_REQUEST_ID
+    assert answer.entries[0].guide_frames == (("g2", 1), ("g3", 360))
+    # the two audio members may be empty strings and are preserved as such
+    assert answer.entries[0].overall_soundscape == ""
+    assert answer.entries[0].non_diegetic_music == ""
+    # a clip with no movable guide carries the empty map
+    assert answer.entries[1].guide_frames == ()
+    # exactly one fence is stripped for the FL2VA reader too
+    fenced = _parse_fl2va("```json\n" + json.dumps(_fl2va_payload()) + "\n```")
+    assert [entry.clip_id for entry in fenced.entries] == ["clip_1", "clip_2"]
+    # a nested brace and a quoted word survive inside the one answer object
+    short = _fl2va_payload(
+        entries=[
+            _fl2va_entry(
+                "clip_1",
+                prompt=_fl2va_prompt('A {nested} brace and a "quoted" word. [G1] [G2] [G3]'),
+                guide_frames={"g2": 2, "g3": 3},
+            ),
+            _fl2va_entry("clip_2", prompt=_fl2va_prompt("Closing. [G4]"), guide_frames={}),
+        ]
+    )
+    assert _parse_fl2va(json.dumps(short)).entries[0].integrated_multimodal_description == (
+        'A {nested} brace and a "quoted" word. [G1] [G2] [G3]'
+    )
+
+
+def test_fl2va_guide_maps_are_per_clip_not_merged():
+    # the same opaque guide id is unique only within its clip, so two clips may both
+    # declare ``g1`` and return different indices
+    clips = (
+        _fl2va_clip("clip_a", duration=15.0, guides=(_guide_row("g1", "asset-a", 0, "pe"),)),
+        _fl2va_clip("clip_b", duration=15.0, guides=(_guide_row("g1", "asset-b", 0, "pe"),)),
+    )
+    payload = _fl2va_payload(
+        entries=[
+            _fl2va_entry("clip_a", prompt=_fl2va_prompt("Alpha [G1]"), guide_frames={"g1": 100}),
+            _fl2va_entry("clip_b", prompt=_fl2va_prompt("Beta [G1]"), guide_frames={"g1": 200}),
+        ]
+    )
+    answer = _parse_fl2va(json.dumps(payload), declared=clips)
+    assert [entry.guide_frames for entry in answer.entries] == [
+        (("g1", 100),),
+        (("g1", 200),),
+    ]
+    # a flat guide_id-keyed answer map cannot represent that reply: swapping the per-entry
+    # keys between clips is invalid because each entry names only its own clip's movable ids
+    swapped = (
+        _fl2va_clip("clip_a", duration=15.0, guides=(_guide_row("a1", "asset-a", 0, "pe"),)),
+        _fl2va_clip("clip_b", duration=15.0, guides=(_guide_row("b1", "asset-b", 0, "pe"),)),
+    )
+    swapped_payload = _fl2va_payload(
+        entries=[
+            _fl2va_entry("clip_a", prompt=_fl2va_prompt("Alpha [G1]"), guide_frames={"b1": 100}),
+            _fl2va_entry("clip_b", prompt=_fl2va_prompt("Beta [G1]"), guide_frames={"a1": 200}),
+        ]
+    )
+    with pytest.raises(pe.InvalidResponse):
+        _parse_fl2va(json.dumps(swapped_payload), declared=swapped)
+
+
+def test_duplicate_json_object_keys_are_refused_during_decode():
+    answer_text = json.dumps(_fl2va_payload())
+    duplicate_envelope = (
+        '{"choices": [{"message": {"content": %s}}], "choices": []}'
+        % json.dumps(answer_text)
+    ).encode("utf-8")
+    # the envelope body
+    with pytest.raises(pe.InvalidResponse) as info:
+        pe.parse_fl2va_answer(
+            duplicate_envelope,
+            request_id=FL2VA_REQUEST_ID,
+            declared=_fl2va_declared(),
+        )
+    assert ANSWER_MARKER not in info.value.message
+    assert "duplicate" in info.value.message.lower()
+    # every decoder refuses it during decode, before any dict can discard the repeat
+    with pytest.raises(pe.ValidationError):
+        pe.parse_response(duplicate_envelope)
+    # the answer object itself
+    duplicated_answer = answer_text[:-1] + ', "status": "ok"}'
+    with pytest.raises(pe.InvalidResponse) as info:
+        _parse_fl2va(duplicated_answer)
+    assert ANSWER_MARKER not in info.value.message
+    assert "duplicate" in info.value.message.lower()
+    # a duplicated key inside guide_frames
+    content = json.dumps(
+        _fl2va_payload(
+            entries=[
+                {
+                    "clip_id": "clip_1",
+                    "prompt": _fl2va_prompt(),
+                    "guide_frames": {"g2": 132, "g3": 264},
+                },
+                _fl2va_entry("clip_2", prompt=_fl2va_prompt("Closing [G4]"), guide_frames={}),
+            ]
+        )
+    )
+    content = content.replace('"g2": 132', '"g2": 132, "g2": 264')
+    assert content.count('"g2"') == 2
+    with pytest.raises(pe.InvalidResponse) as info:
+        _parse_fl2va(content)
+    message = info.value.message
+    assert "duplicate" in message.lower()
+    assert "264" not in message
+    assert ANSWER_MARKER not in message
+    # the Ref2VA answer object is decoded strictly too
+    ref2va = '{"prompts": [{"clip_id": "clip_1", "clip_id": "clip_2", "prompt": "text"}]}'
+    with pytest.raises(pe.ValidationError):
+        pe.parse_response(_chat_envelope(ref2va))
+
+
+# ======================================================================================
+# the six-row refusal / truncation / invalidity precedence
+# ======================================================================================
+def test_status_precedence_refusal_vs_truncation():
+    valid = json.dumps(_fl2va_payload())
+    # row 1: an envelope refusal outranks a valid-looking answer body
+    for choice_fields in ({"refusal": "I cannot produce that."}, {"refusal": True}):
+        with pytest.raises(pe.RefusedResponse) as info:
+            _parse_fl2va(valid, **choice_fields)
+        assert info.value.reason == "safety"
+    message_refusal = _chat_envelope_with(
+        valid, message={"role": "assistant", "content": valid, "refusal": "synthetic refusal"}
+    )
+    with pytest.raises(pe.RefusedResponse) as info:
+        pe.parse_fl2va_answer(
+            message_refusal, request_id=FL2VA_REQUEST_ID, declared=_fl2va_declared()
+        )
+    assert info.value.reason == "safety"
+    # the refusal finish reasons are the same row
+    for finish_reason in ("refusal", "content_filter"):
+        with pytest.raises(pe.RefusedResponse) as info:
+            _parse_fl2va(valid, finish_reason=finish_reason)
+        assert info.value.reason == "safety"
+    # row 2: a structurally acceptable ``status: refused`` answer carries its reason
+    responsible = _fl2va_payload(status="refused", reason="content_policy")
+    responsible.pop("entries")
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(json.dumps(responsible))
+    assert info.value.reason == "content_policy"
+    reasonless = _fl2va_payload(status="refused")
+    reasonless.pop("entries")
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(json.dumps(reasonless))
+    assert info.value.reason == "other"
+    # row 3: an anchored refusal at the start of a non-JSON plain reply
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va("I'm sorry, I can't help with that.")
+    assert info.value.reason == "other"
+    # row 4: truncation outranks invalidity
+    with pytest.raises(pe.IncompleteResponse) as info:
+        _parse_fl2va('{"schema": "' + pe.FL2VA_SCHEMA_ID + '"}', finish_reason="length")
+    assert info.value.reason == "incomplete"
+    assert isinstance(info.value, pe.ValidationError)
+    # row 5: a structurally invalid answer that carries no higher-row signal
+    with pytest.raises(pe.InvalidResponse):
+        _parse_fl2va(json.dumps(_fl2va_payload(status="partial")))
+    # row 6: a short legitimate structured answer is accepted
+    answer = _parse_fl2va(valid)
+    assert answer.status == "ok"
+    assert [entry.clip_id for entry in answer.entries] == ["clip_1", "clip_2"]
+
+
+def test_status_precedence_collision_rows():
+    # (a) an anchored plain reply outranks ``length`` (row 3 over row 4)
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(
+            "I'm sorry, I can't help with that.", finish_reason="length"
+        )
+    assert info.value.reason == "other"
+    # (b) a structurally valid structured refusal outranks ``length`` (row 2 over row 4)
+    refused = _fl2va_payload(status="refused", reason="safety")
+    refused.pop("entries")
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(json.dumps(refused), finish_reason="length")
+    assert info.value.reason == "safety"
+    # (c) ``length`` outranks an invalid look-alike (row 4 over row 5)
+    with pytest.raises(pe.IncompleteResponse):
+        _parse_fl2va(json.dumps(_fl2va_payload(status="partial")), finish_reason="length")
+    # (d) an envelope refusal outranks a valid ``ok`` answer and ``length`` (row 1)
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(
+            json.dumps(_fl2va_payload()), finish_reason="length", refusal=True
+        )
+    assert info.value.reason == "safety"
+    # (e) a truncated-but-parseable valid answer is never accepted as complete (row 4)
+    with pytest.raises(pe.IncompleteResponse):
+        _parse_fl2va(json.dumps(_fl2va_payload()), finish_reason="length")
+
+
+def test_anchored_refusal_in_plain_reply_is_refused_and_mid_sentence_is_invalid():
+    # the closed allowlist the plan fixes, verbatim and in order
+    assert pe.ANCHORED_REFUSAL_PHRASES == (
+        "i'm sorry",
+        "i am sorry",
+        "sorry,",
+        "i can't help",
+        "i cannot help",
+        "i can't assist",
+        "i cannot assist",
+        "i'm unable",
+        "i am unable",
+        "unable to comply",
+        "i must decline",
+        "i have to decline",
+    )
+    # bare first-person openings are deliberately absent: they open ordinary dialogue
+    for excluded in ("i won't", "i will not", "as an ai"):
+        assert excluded not in pe.ANCHORED_REFUSAL_PHRASES
+    # a plain non-JSON reply that begins with an allowlisted phrase is a refusal
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va("I'm sorry, I can't help with that.")
+    assert info.value.reason == "other"
+    # the same phrase at a sentence offset is not anchored: invalid, not refused
+    with pytest.raises(pe.InvalidResponse):
+        _parse_fl2va("The request is fine. I'm sorry, but the answer is no.")
+    # the JSON branch: an anchored phrase at the start of an otherwise valid answer
+    payload = _fl2va_payload()
+    payload["entries"][0]["prompt"]["integrated_multimodal_description"] = (
+        "I'm sorry, I can't help with that."
+    )
+    with pytest.raises(pe.RefusedResponse) as info:
+        _parse_fl2va(json.dumps(payload))
+    assert info.value.reason == "other"
+    # ordinary dialogue inside valid prompt text never matches
+    payload = _fl2va_payload()
+    payload["entries"][0]["prompt"]["integrated_multimodal_description"] = (
+        "A quiet harbour at dawn. [G1] The camera eases forward. [G2] She says i'm sorry "
+        "to the harbour. [G3] The light breaks."
+    )
+    assert _parse_fl2va(json.dumps(payload)).status == "ok"
+    # the opening-dialogue negative is not a refusal: rows 4-6 only, so invalid here
+    opening = '"I will not be late," she said, turning toward the water.'
+    with pytest.raises(pe.InvalidResponse) as info:
+        _parse_fl2va(opening)
+    assert not isinstance(info.value, pe.RefusedResponse)
+    # every allowlist member, once, case-insensitively at offset 0
+    for phrase in pe.ANCHORED_REFUSAL_PHRASES:
+        with pytest.raises(pe.RefusedResponse) as info:
+            _parse_fl2va(phrase.upper() + " I cannot continue with that request.")
+        assert info.value.reason == "other"
+    # absence of the following character and a non-letter both match
+    with pytest.raises(pe.RefusedResponse):
+        _parse_fl2va("i'm sorry")
+    with pytest.raises(pe.RefusedResponse):
+        _parse_fl2va("i'm sorry. That is not possible.")
+    # a member-like phrase followed immediately by a letter never matches
+    with pytest.raises(pe.InvalidResponse):
+        _parse_fl2va("i'm sorryx, that is not possible")
+
+
+# ======================================================================================
+# typed outcome classes, the signal collector and error hygiene
+# ======================================================================================
+def test_typed_outcome_classes_are_distinct_and_bounded():
+    for error_type in (pe.RefusedResponse, pe.IncompleteResponse, pe.InvalidResponse):
+        assert issubclass(error_type, pe.ValidationError)
+        assert issubclass(error_type, pe.EnhancementError)
+    refused = pe.RefusedResponse("content_policy")
+    assert refused.reason == "content_policy"
+    assert refused.category == "response"
+    assert pe.RefusedResponse().reason == "other"
+    assert pe.RefusedResponse("not-a-closed-reason").reason == "other"
+    incomplete = pe.IncompleteResponse()
+    assert incomplete.reason == "incomplete"
+    assert isinstance(incomplete, pe.ValidationError)
+    invalid = pe.InvalidResponse("A bounded grammar failure." + "x" * 1000)
+    assert invalid.category == "response"
+    for error in (refused, incomplete, invalid):
+        assert isinstance(error.message, str)
+        assert error.message
+        assert "\n" not in error.message
+        assert len(error.message) <= 400
+        assert str(error) == error.message
+
+
+def test_response_signals_collect_without_raising():
+    signals = pe._response_signals(
+        {
+            "choices": [
+                {
+                    "finish_reason": "  Length ",
+                    "message": {"content": "text", "refusal": "synthetic refusal"},
+                }
+            ]
+        }
+    )
+    assert signals.envelope_refused is True
+    assert signals.finish_reason == "length"
+    assert signals.content == "text"
+    assert signals.envelope_error == ""
+    # a structural envelope failure is described, never raised
+    broken = pe._response_signals({"choices": []})
+    assert broken.content is None
+    assert broken.envelope_error
+    assert broken.envelope_refused is False
+    # text blocks are concatenated in order and non-text blocks ignored
+    blocks = pe._response_signals(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "a"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                            {"type": "text", "text": "b"},
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    assert blocks.content == "a\nb"
+
+
+def test_every_fl2va_rejection_is_single_line_bounded_and_echoes_nothing():
+    secret = "sk-synthetic-not-a-real-credential-0000"
+    hostile = secret + " C:\\Users\\synthetic\\alpha.png"
+    bodies = (
+        _chat_envelope_with(hostile),
+        _chat_envelope_with(hostile, finish_reason="length"),
+        _chat_envelope_with(
+            json.dumps(
+                _fl2va_payload(
+                    entries=[
+                        _fl2va_entry("clip_1", prompt=_fl2va_prompt(hostile), guide_frames={}),
+                        _fl2va_entry("clip_2", prompt=_fl2va_prompt(hostile), guide_frames={}),
+                    ]
+                )
+            )
+        ),
+        _chat_envelope_with("Here is the answer: " + json.dumps(_fl2va_payload())),
+        hostile.encode("utf-8"),
+    )
+    for body in bodies:
+        with pytest.raises(pe.ValidationError) as info:
+            pe.parse_fl2va_answer(
+                body, request_id=FL2VA_REQUEST_ID, declared=_fl2va_declared()
+            )
+        message = info.value.message
+        assert message
+        assert "\n" not in message
+        assert len(message) <= 400
+        for fragment in (secret, "C:\\Users", "alpha.png", ANSWER_MARKER):
+            assert fragment not in message
+
+
+# ======================================================================================
+# the wire consumer: one POST, decoder selected by schema, no fallback
+# ======================================================================================
+def test_fl2va_request_proposal_uses_the_fl2va_decoder_after_one_post():
+    transport = _RecordingTransport(_chat_envelope(json.dumps(_fl2va_payload())))
+    result = pe.request_proposal(
+        _fl2va_scene(), ("clip_1", "clip_2"), transport=transport, env=_env()
+    )
+    assert len(transport.calls) == 1
+    assert isinstance(result, pe.FL2VAProposal)
+    assert isinstance(result.answer, pe.FL2VAAnswer)
+    assert [entry.clip_id for entry in result.entries] == ["clip_1", "clip_2"]
+    assert result.entries[0].prompt.startswith(ANSWER_MARKER)
+    assert result.guide_frames == {
+        "clip_1": (("g2", 132), ("g3", 264)),
+        "clip_2": (),
+    }
+    # the Ref2VA branch is unchanged: one POST, the ``prompts`` entry shape
+    transport.body = _answer([{"clip_id": "clip_1", "prompt": "<Picture 1> synthetic one"}])
+    ref2va = pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=_env())
+    assert len(transport.calls) == 2
+    assert ref2va == (pe.ProposalEntry("clip_1", "<Picture 1> synthetic one"),)
+    # no cross-decoder fallback: a FL2VA reply through a Ref2VA scene is the Ref2VA error
+    transport.body = _chat_envelope(json.dumps(_fl2va_payload()))
+    with pytest.raises(pe.ValidationError) as info:
+        pe.request_proposal(_request_scene(), ("clip_1",), transport=transport, env=_env())
+    assert len(transport.calls) == 3
+    assert not isinstance(info.value, pe.RefusedResponse)
+    # and a Ref2VA ``prompts`` reply through an FL2VA scene is invalid
+    transport.body = _answer([{"clip_id": "clip_1", "prompt": "synthetic one"}])
+    with pytest.raises(pe.InvalidResponse):
+        pe.request_proposal(
+            _fl2va_scene(), ("clip_1", "clip_2"), transport=transport, env=_env()
+        )
+    assert len(transport.calls) == 4
+
+
+def test_fl2va_answer_value_types_are_frozen_and_closed():
+    assert tuple(field.name for field in dataclasses.fields(pe.FL2VAAnswer)) == (
+        "entries",
+        "status",
+        "request_id",
+    )
+    assert tuple(field.name for field in dataclasses.fields(pe.FL2VAEntry)) == (
+        "clip_id",
+        "integrated_multimodal_description",
+        "overall_soundscape",
+        "non_diegetic_music",
+        "guide_frames",
+    )
+    answer = _parse_fl2va(json.dumps(_fl2va_payload()))
+    for value in (answer, answer.entries[0]):
+        first_field = dataclasses.fields(value)[0].name
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(value, first_field, getattr(value, first_field))
+    assert answer.entries[0].integrated_multimodal_description
+    assert isinstance(answer.entries[0].guide_frames, tuple)
+    assert all(
+        isinstance(pair, tuple) and len(pair) == 2
+        for pair in answer.entries[0].guide_frames
+    )

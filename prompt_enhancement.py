@@ -61,6 +61,69 @@ GUIDE_SCHEMA_VERSION = 2
 MAX_GUIDES_PER_CLIP = 3  # mirrors ``extender.py:159`` ``MAX_FL2VA_GUIDES``
 FPS = 24  # mirrors ``extender.py:126`` ``FPS``
 
+# The closed ``fl2va-enhancement/1`` answer vocabulary.  ``FL2VA_STATUSES`` and
+# ``FL2VA_REASONS`` are the only accepted status and refusal-reason classes; the three
+# member tuples are the closed member sets of the answer object, one entry object and its
+# ``prompt`` object, so an unknown member is a named grammar violation rather than an
+# ignored one.  ``ANCHORED_REFUSAL_PHRASES`` is the plan-fixed closed allowlist of refusal
+# statements: it is matched case-insensitively as a prefix of the trimmed text (offset 0)
+# and may never be extended from provider content.  It deliberately holds no bare
+# first-person opening (``i won't``/``i will not``/``as an ai``), because those classify an
+# ordinary opening line of dialogue as a refusal.
+FL2VA_STATUSES = ("ok", "refused")
+FL2VA_REASONS = ("content_policy", "safety", "other")
+FL2VA_PROMPT_MEMBERS = (
+    "integrated_multimodal_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+FL2VA_ENTRY_MEMBERS = ("clip_id", "prompt", "guide_frames")
+FL2VA_ANSWER_MEMBERS = ("schema", "status", "request_id", "entries", "reason")
+ANCHORED_REFUSAL_PHRASES = (
+    "i'm sorry",
+    "i am sorry",
+    "sorry,",
+    "i can't help",
+    "i cannot help",
+    "i can't assist",
+    "i cannot assist",
+    "i'm unable",
+    "i am unable",
+    "unable to comply",
+    "i must decline",
+    "i have to decline",
+)
+
+# FL2VA merged schedule and cue grammar (step 03).  ``FL2VA_MIN_GUIDE_GAP_FRAMES`` is the
+# approved minimum spacing between guides (a guide-to-guide rule; the First/Last endpoints
+# only refuse an actual collision).  ``CUE_TOKEN_PATTERN`` is the only accepted beat-token
+# family and the accepted spelling step 02 declared: ``[G<n>]`` with ``n`` the row's 1-based
+# card position.  ``FOREIGN_BRACKET_PATTERN`` matches every other ``[``-delimited token an
+# answer may not invent (``[Subject 2]``, ``[Audio 1]``, ``[G#]``, ``[g1]``);
+# ``RAW_TIME_ASSERTION_PATTERNS`` is the closed set of explicit time and frame assertions a
+# generated prompt may never make; ``CUT_KEYS``/``CUT_TOKEN_PATTERN`` exist because no
+# free-standing cut exists in this delivery; ``PLACEHOLDER_PATTERN`` refuses an unresolved
+# template placeholder.  ``ANGLE_TAG_PATTERN`` and ``DECLARED_ANGLE_TAG_PATTERN`` classify a
+# ``<...>`` tag: only the conditioning families ``<Picture n>``/``<Video n>``/``<Audio n>``
+# are declared by this build, so an invented ``<Subject n>`` tag is refused here while the
+# per-clip slot-membership check stays with :func:`validate_entries`.
+FL2VA_MIN_GUIDE_GAP_FRAMES = 17
+CUE_TOKEN_PATTERN = re.compile(r"\[G(\d+)\]")
+FOREIGN_BRACKET_PATTERN = re.compile(r"\[(?!G\d+\])[^\[\]]*\]")
+RAW_TIME_ASSERTION_PATTERNS = (
+    re.compile(r"\d+(?:\.\d+)?\s*s\b"),
+    re.compile(r"\bframe\s*\d+", re.IGNORECASE),
+    re.compile(r"#\d+"),
+)
+CUT_KEYS = ("cuts",)
+CUT_TOKEN_PATTERN = re.compile(r"\[\s*cut\b[^\[\]]*\]", re.IGNORECASE)
+PLACEHOLDER_PATTERN = re.compile(
+    r"\{\{|\}\}|\$\{|<%|%[sd]|\{\d+\}|\{guide[^}]*\}|\b(?:TODO|FIXME)\b",
+    re.IGNORECASE,
+)
+ANGLE_TAG_PATTERN = re.compile(r"<[^<>]*>")
+DECLARED_ANGLE_TAG_PATTERN = re.compile(r"<(?:Picture|Video|Audio)\s+(\d+)>", re.IGNORECASE)
+
 # Closed grammar of the one-shot ``enhancement_approval`` carrier envelope.  A carrier is
 # either empty (an ordinary cacheable submission), a current proposal identity (an approved
 # Manual render), an Automatic Run token, or exactly one Manual prompt-only action.  Every
@@ -145,6 +208,44 @@ class ProviderError(EnhancementError):
 
 class ValidationError(EnhancementError):
     """A provider response that does not satisfy the response contract."""
+
+
+class RefusedResponse(ValidationError):
+    """The provider refused instead of answering (``safety`` or a structured reason).
+
+    ``reason`` is one of :data:`FL2VA_REASONS`; a value outside that closed vocabulary,
+    including an omitted one, becomes ``"other"``.  The message is bounded and sanitized
+    like every other typed error and never echoes provider text.
+    """
+
+    def __init__(self, reason: Any = "other", message: Any = None) -> None:
+        closed = reason if reason in FL2VA_REASONS else "other"
+        self.reason = closed
+        text = message if message else f"The provider refused to answer this request ({closed})."
+        super().__init__("response", text)
+
+
+class IncompleteResponse(ValidationError):
+    """A truncated provider completion: a truncation signal is never a complete answer."""
+
+    def __init__(self, message: Any = None) -> None:
+        self.reason = "incomplete"
+        text = message if message else (
+            "The provider response is incomplete: it reported the finish reason length."
+        )
+        super().__init__("response", text)
+
+
+class InvalidResponse(ValidationError):
+    """A structurally invalid answer; the category is always ``response``.
+
+    A thin naming alias used at the grammar sites so a caller can distinguish a grammar
+    failure from a refusal or a truncation while every existing ``ValidationError`` handler
+    keeps catching it unchanged.
+    """
+
+    def __init__(self, message: Any, category: Any = "response") -> None:
+        super().__init__(category, message)
 
 
 # --------------------------------------------------------------------------------------
@@ -248,6 +349,66 @@ class Proposal:
     entries: tuple[ProposalEntry, ...]
     identity: str
     components: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class ResponseSignals:
+    """The collected, not-yet-decided signals of one chat-completions envelope.
+
+    ``envelope_refused`` is an explicit provider refusal field (a non-empty string or
+    ``True``), ``finish_reason`` is stripped and lower-cased (or ``""``), ``content`` is
+    the decoded message text (``None`` when the envelope shape is wrong) and the two error
+    slots describe a structural envelope failure or a content failure.  Collection never
+    raises, so the caller can place the refusal/truncation/invalidity rows deliberately.
+    """
+
+    envelope_refused: bool
+    finish_reason: str
+    content: str | None
+    envelope_error: str
+    content_error: str
+
+
+@dataclass(frozen=True)
+class FL2VAEntry:
+    """One accepted per-clip ``fl2va-enhancement/1`` entry.
+
+    ``guide_frames`` is an ordered tuple of ``(guide_id, index)`` pairs in the clip's
+    declared card order and covers exactly that clip's movable guide ids (an empty tuple
+    when the clip has no movable guide).  The per-clip container is the point: a guide id is
+    unique only *within* its clip, so a flat id-keyed map could not represent the reply.
+    """
+
+    clip_id: str
+    integrated_multimodal_description: str
+    overall_soundscape: str
+    non_diegetic_music: str
+    guide_frames: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class FL2VAAnswer:
+    """A structurally accepted ``fl2va-enhancement/1`` answer."""
+
+    entries: tuple[FL2VAEntry, ...]
+    status: str
+    request_id: str
+
+
+@dataclass(frozen=True)
+class FL2VAProposal:
+    """The accepted FL2VA inputs: proposal entries, guide maps and the decoded answer.
+
+    ``entries`` is the raw :class:`ProposalEntry` view of each accepted entry (its text is
+    the provider's ``integrated_multimodal_description``; the schedule/cue validation and
+    the timestamp substitution are the later post-response step), ``guide_frames`` exposes
+    each clip's accepted ``(guide_id, index)`` map for the publication step and ``answer``
+    keeps the decoded value so a caller can validate the answer before publishing.
+    """
+
+    entries: tuple[ProposalEntry, ...]
+    guide_frames: Mapping[str, tuple[tuple[str, int], ...]]
+    answer: FL2VAAnswer
 
 
 # --------------------------------------------------------------------------------------
@@ -1093,6 +1254,9 @@ MAX_OUTPUT_PROMPT_CHARS = 8000
 # today's content extraction, because a provider that omits the field is not a provider
 # that truncated the answer.
 TRUNCATING_FINISH_REASONS = ("length", "content_filter", "refusal")
+# The two finish reasons that are an explicit provider refusal (precedence row 1); the
+# third truncating reason, ``length``, is a separate (incomplete) outcome on the FL2VA path.
+_REFUSAL_FINISH_REASONS = ("refusal", "content_filter")
 
 # Tag syntax mirrors conditioning exactly (``extender.py:2428-2430``, ``extender.py:2131``):
 # case-insensitive with any run of whitespace before the ordinal.
@@ -1113,7 +1277,10 @@ _REQUEST_TEXT_OVERHEAD = 1024
 _REQUEST_PART_OVERHEAD = 96
 _DEFAULT_IMAGE_MIME = "image/png"
 _MIME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+-]*/[A-Za-z0-9][A-Za-z0-9.+-]*$")
-_FENCE_PATTERN = re.compile(r"```[A-Za-z0-9_+-]*")
+# Exactly one surrounding fenced block (`` ``` `` or `` ```json ``) is stripped; the pattern
+# is applied with ``fullmatch`` so a second fence stays in the body and is rejected as
+# trailing text instead of being silently stripped like the retired multi-strip did.
+_FENCE_ONCE_PATTERN = re.compile(r"```(?:json)?[ \t]*\r?\n?(.*?)\r?\n?```", re.DOTALL)
 
 
 def max_request_images(clip_count) -> int:
@@ -1728,52 +1895,85 @@ def _is_refusal_field(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _reject_incomplete_choice(choice) -> None:
-    """Refuse an explicitly truncated or refused completion before content extraction.
+class _DuplicateKeyError(ValueError):
+    """A repeated key inside one JSON object, refused during decode."""
 
-    Only an explicit signal is refused: a ``finish_reason`` in
-    ``TRUNCATING_FINISH_REASONS`` (compared lowercased and stripped) or a non-empty
-    ``message.refusal`` / ``choice.refusal``.  An absent, ``null`` or unknown reason keeps
-    today's parsing path, and no refusal ever echoes the provider body.
+
+def _strict_object(pairs):
+    """``object_pairs_hook`` that refuses a repeated key before a dict can discard it."""
+    seen = set()
+    for key, _value in pairs:
+        if key in seen:
+            raise _DuplicateKeyError("duplicate JSON object key")
+        seen.add(key)
+    return dict(pairs)
+
+
+def _loads_strict(text: str):
+    """Decode one JSON text, refusing a duplicate object key at any nesting level."""
+    return json.loads(text, object_pairs_hook=_strict_object)
+
+
+def _reject_incomplete_signals(signals: ResponseSignals) -> None:
+    """Refuse an explicitly truncated or refused completion (the Ref2VA ordering).
+
+    A ``finish_reason`` in ``TRUNCATING_FINISH_REASONS`` is checked first and a refusal
+    field second, preserving today's messages and categories byte-for-byte so every Ref2VA
+    caller keeps its contract.  The FL2VA path never calls this early: it places each signal
+    on its own precedence row instead.
     """
-    finish_reason = choice.get("finish_reason")
-    if isinstance(finish_reason, str):
-        normalized = finish_reason.strip().lower()
-        if normalized in TRUNCATING_FINISH_REASONS:
-            raise ValidationError(
-                "response",
-                f"The provider response is not complete: it reported the finish reason "
-                f"{normalized}.",
-            )
-    message = choice.get("message")
-    refusals = [choice.get("refusal")]
-    if isinstance(message, Mapping):
-        refusals.append(message.get("refusal"))
-    if any(_is_refusal_field(value) for value in refusals):
+    if signals.finish_reason in TRUNCATING_FINISH_REASONS:
+        raise ValidationError(
+            "response",
+            f"The provider response is not complete: it reported the finish reason "
+            f"{signals.finish_reason}.",
+        )
+    if signals.envelope_refused:
         raise ValidationError(
             "response", "The provider response was refused instead of answering."
         )
 
 
-def _response_content(payload) -> str:
+def _response_signals(payload) -> ResponseSignals:
+    """Collect the envelope's refusal/finish-reason/content signals without raising.
+
+    The collector is deliberately decision-free: a caller can consult the refusal signal,
+    the truncation signal and the content in whatever order its contract requires.  The two
+    error slots keep the historical order of the structural checks separable from the
+    message/content checks, so the Ref2VA path can raise today's exact messages.
+    """
     if not isinstance(payload, Mapping):
-        raise ValidationError("response", "The provider response was not a JSON object.")
+        return ResponseSignals(
+            False,
+            "",
+            None,
+            "The provider response was not a JSON object.",
+            "",
+        )
     choices = payload.get("choices")
     if not isinstance(choices, (list, tuple)) or not choices:
-        raise ValidationError("response", "The provider response carried no choices.")
+        return ResponseSignals(
+            False, "", None, "The provider response carried no choices.", ""
+        )
     choice = choices[0]
     if not isinstance(choice, Mapping):
-        raise ValidationError("response", "The provider response choice was not an object.")
-    # An explicitly truncated or refused completion is never presented as full text: the
-    # decision is made before any content extraction, so a truncated-but-parseable body can
-    # never be validated as a complete entries set.  Absence of the field is not truncation.
-    _reject_incomplete_choice(choice)
+        return ResponseSignals(
+            False, "", None, "The provider response choice was not an object.", ""
+        )
+    finish_reason = choice.get("finish_reason")
+    normalized = finish_reason.strip().lower() if isinstance(finish_reason, str) else ""
     message = choice.get("message")
+    refusals = [choice.get("refusal")]
+    if isinstance(message, Mapping):
+        refusals.append(message.get("refusal"))
+    envelope_refused = any(_is_refusal_field(value) for value in refusals)
     if not isinstance(message, Mapping):
-        raise ValidationError("response", "The provider response carried no message.")
+        return ResponseSignals(
+            envelope_refused, normalized, None, "", "The provider response carried no message."
+        )
     content = message.get("content")
     if isinstance(content, str):
-        return content
+        return ResponseSignals(envelope_refused, normalized, content, "", "")
     if isinstance(content, (list, tuple)):
         blocks = []
         for block in content:
@@ -1785,47 +1985,423 @@ def _response_content(payload) -> str:
             if isinstance(piece, str):
                 blocks.append(piece)
         if blocks:
-            return "\n".join(blocks)
-        raise ValidationError("response", "The provider response carried no text content.")
-    raise ValidationError("response", "The provider response content was not text.")
+            return ResponseSignals(
+                envelope_refused, normalized, "\n".join(blocks), "", ""
+            )
+        return ResponseSignals(
+            envelope_refused,
+            normalized,
+            None,
+            "",
+            "The provider response carried no text content.",
+        )
+    return ResponseSignals(
+        envelope_refused, normalized, None, "", "The provider response content was not text."
+    )
 
 
-def _first_json_object(text: str) -> str | None:
-    """The first brace-balanced JSON object, scanning string-free of braces in strings."""
-    position = 0
-    while True:
-        start = text.find("{", position)
-        if start < 0:
-            return None
-        depth = 0
-        in_string = False
-        escaped = False
-        for index in range(start, len(text)):
-            character = text[index]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif character == "\\":
-                    escaped = True
-                elif character == '"':
-                    in_string = False
-                continue
-            if character == '"':
-                in_string = True
-            elif character == "{":
-                depth += 1
-            elif character == "}":
-                depth -= 1
-                if depth == 0:
-                    return text[start : index + 1]
-        position = start + 1
+def _response_content(payload) -> str:
+    signals = _response_signals(payload)
+    if signals.envelope_error:
+        raise ValidationError("response", signals.envelope_error)
+    # An explicitly truncated or refused completion is never presented as full text: the
+    # decision is made before any content extraction, so a truncated-but-parseable body can
+    # never be validated as a complete entries set.  Absence of the field is not truncation.
+    _reject_incomplete_signals(signals)
+    if signals.content is None:
+        raise ValidationError(
+            "response", signals.content_error or "The provider response carried no message."
+        )
+    return signals.content
+
+
+def _matching_object_end(text: str) -> int | None:
+    """The index of the ``}`` that closes the object opened by ``text[0] == "{"``."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index, character in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _one_answer_object(content: str) -> str:
+    """The one JSON object a content string must *be* after exactly one fence strip.
+
+    Surrounding whitespace is dropped and exactly one surrounding fenced block
+    (`` ``` `` or `` ```json ``) is stripped.  The remainder must start with ``{`` and end
+    with the ``}`` that closes it, with no non-whitespace before or after and no second
+    object - so prose, a bare object body, a JSON array, a second object and a second fence
+    are all rejected.  The message is bounded and never includes any part of the body.
+    """
+    text = content.strip()
+    if text.startswith("```"):
+        match = _FENCE_ONCE_PATTERN.fullmatch(text)
+        if match is None:
+            raise InvalidResponse(
+                "The provider answer did not carry exactly one fenced block around "
+                "its JSON object."
+            )
+        text = match.group(1).strip()
+    if not text.startswith("{") or not text.endswith("}"):
+        raise InvalidResponse("The provider answer was not one JSON object.")
+    end = _matching_object_end(text)
+    if end is None:
+        raise InvalidResponse("The provider answer was not one balanced JSON object.")
+    if text[end + 1 :].strip():
+        raise InvalidResponse(
+            "The provider answer carried more than one JSON object or trailing text."
+        )
+    return text
+
+
+def _anchored_refusal(text: Any) -> bool:
+    """An allowlisted refusal statement at offset 0 of the trimmed text, case-insensitively.
+
+    The character after the phrase must be absent or not a letter, so a member-like phrase
+    followed immediately by a letter never matches.  The allowlist is the closed plan-fixed
+    tuple and no provider content can extend it.
+    """
+    if not isinstance(text, str):
+        return False
+    lowered = text.strip().lower()
+    for phrase in ANCHORED_REFUSAL_PHRASES:
+        if not lowered.startswith(phrase):
+            continue
+        following = lowered[len(phrase) : len(phrase) + 1]
+        if not following or not following.isalpha():
+            return True
+    return False
+
+
+def _is_plain_reply(text: str) -> bool:
+    """A non-JSON plain reply: it does not start with an object, an array or a fence."""
+    stripped = text.lstrip()
+    return not (
+        stripped.startswith("{") or stripped.startswith("[") or stripped.startswith("```")
+    )
+
+
+def _normalize_declared(declared) -> tuple[dict, ...]:
+    """The declared clips, in request order, as the decode's coverage oracle.
+
+    Each item may be a :class:`RequestClip` or a mapping; only the clip id, the aligned
+    ``frame_count`` and the ordered movable (``timing_mode == "pe"``) guide ids are used.
+    """
+    clips = []
+    for item in declared or ():
+        fields = _clip_fields(item)
+        movable = []
+        for row in fields["guides"]:
+            if isinstance(row, Mapping):
+                guide_id = row.get("guide_id")
+                timing_mode = row.get("timing_mode")
+            else:
+                guide_id = getattr(row, "guide_id", None)
+                timing_mode = getattr(row, "timing_mode", None)
+            if timing_mode == "pe" and isinstance(guide_id, str) and guide_id:
+                movable.append(guide_id)
+        clips.append(
+            {
+                "clip_id": fields["clip_id"],
+                "frame_count": _int_value(fields["frame_count"]),
+                "movable_guide_ids": tuple(movable),
+            }
+        )
+    return tuple(clips)
+
+
+def _declared_clips(scene, requested_ids) -> tuple[dict, ...]:
+    """The requested clips of one scene, in requested order, as decoder declarations."""
+    requested = [_text(item) for item in (requested_ids or ())]
+    if len(set(requested)) != len(requested):
+        raise ValidationError("coverage", "The requested clip list contains a duplicate clip id.")
+    available = {}
+    for clip in getattr(scene, "clips", ()) or ():
+        fields = _clip_fields(clip)
+        clip_id = fields["clip_id"]
+        if clip_id and clip_id not in available:
+            available[clip_id] = fields
+    declared = []
+    for clip_id in requested:
+        fields = available.get(clip_id)
+        if fields is None:
+            raise ValidationError(
+                "coverage", f"The requested clip {clip_id} is not part of this scene."
+            )
+        declared.append(
+            {
+                "clip_id": clip_id,
+                "frame_count": fields["frame_count"],
+                "guides": tuple(fields["guides"]),
+            }
+        )
+    return tuple(declared)
+
+
+def _fl2va_guide_frames(value, declared: Mapping, clip_id: str) -> tuple[tuple[str, int], ...]:
+    """One clip's ``guide_frames`` map, checked against exactly its movable guide ids.
+
+    A Fixed or unknown key is invalid, a missing movable key is invalid, ``{}`` is required
+    exactly when the clip has no movable guide, and every value is a JSON integer (never a
+    boolean, float, numeric string or ``null``) inside ``1..frame_count-2``.  The returned
+    pairs are in declared card order.  Messages name the member and the clip, never the key
+    or the value.
+    """
+    if not isinstance(value, Mapping):
+        raise InvalidResponse(
+            f'The provider answer for clip {clip_id} carried no "guide_frames" object.'
+        )
+    movable = declared["movable_guide_ids"]
+    keys = list(value.keys())
+    if any(not isinstance(key, str) for key in keys):
+        raise InvalidResponse(
+            f'The "guide_frames" map for clip {clip_id} carried a non-string key.'
+        )
+    if any(key not in movable for key in keys):
+        raise InvalidResponse(
+            f'The "guide_frames" map for clip {clip_id} named a guide that is not one of '
+            "that clip's movable guide ids."
+        )
+    if set(keys) != set(movable):
+        raise InvalidResponse(
+            f'The "guide_frames" map for clip {clip_id} did not cover exactly that clip\'s '
+            "movable guide ids."
+        )
+    frame_count = declared["frame_count"]
+    frames = []
+    for guide_id in movable:
+        index = value[guide_id]
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise InvalidResponse(
+                f'A "guide_frames" value for clip {clip_id} was not a JSON integer.'
+            )
+        if not 1 <= index <= frame_count - 2:
+            raise InvalidResponse(
+                f'A "guide_frames" value for clip {clip_id} was outside the interior '
+                f"1..{frame_count - 2}."
+            )
+        frames.append((guide_id, index))
+    return tuple(frames)
+
+
+def _fl2va_entry(raw_entry, declared: Mapping) -> FL2VAEntry:
+    """Validate one entry object against its declared clip and return the value."""
+    clip_id = declared["clip_id"]
+    if not isinstance(raw_entry, Mapping):
+        raise InvalidResponse("A provider answer entry was not an object.")
+    if any(key not in FL2VA_ENTRY_MEMBERS for key in raw_entry):
+        raise InvalidResponse("A provider answer entry carried an unknown member.")
+    value = raw_entry.get("clip_id")
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidResponse("A provider answer entry carried no clip id.")
+    if value != clip_id:
+        raise InvalidResponse(
+            "A provider answer entry's clip id was not the declared clip id for its position."
+        )
+    prompt = raw_entry.get("prompt")
+    if not isinstance(prompt, Mapping):
+        raise InvalidResponse(
+            f'The provider answer for clip {clip_id} carried no "prompt" object.'
+        )
+    if any(key not in FL2VA_PROMPT_MEMBERS for key in prompt):
+        raise InvalidResponse(f'The prompt for clip {clip_id} carried an unknown member.')
+    if any(member not in prompt for member in FL2VA_PROMPT_MEMBERS):
+        raise InvalidResponse(f'The prompt for clip {clip_id} was missing a named member.')
+    members = {}
+    for member in FL2VA_PROMPT_MEMBERS:
+        member_value = prompt[member]
+        if not isinstance(member_value, str):
+            raise InvalidResponse(
+                f'The prompt member "{member}" for clip {clip_id} was not a string.'
+            )
+        members[member] = member_value
+    description = members["integrated_multimodal_description"]
+    if not description.strip():
+        raise InvalidResponse(
+            f'The prompt for clip {clip_id} carried an empty integrated description.'
+        )
+    guide_frames = _fl2va_guide_frames(
+        raw_entry.get("guide_frames"), declared, clip_id
+    )
+    return FL2VAEntry(
+        clip_id=clip_id,
+        integrated_multimodal_description=description,
+        overall_soundscape=members["overall_soundscape"],
+        non_diegetic_music=members["non_diegetic_music"],
+        guide_frames=guide_frames,
+    )
+
+
+def _validate_fl2va_answer(object_text: str, *, request_id, declared) -> FL2VAAnswer:
+    """Decode one answer object and enforce the closed ``fl2va-enhancement/1`` table.
+
+    A structurally acceptable ``status: "refused"`` answer raises :class:`RefusedResponse`
+    with its closed-vocabulary reason; every other violation raises :class:`InvalidResponse`.
+    """
+    try:
+        raw = _loads_strict(object_text)
+    except _DuplicateKeyError:
+        raise InvalidResponse(
+            "The provider answer contained a duplicate JSON object key."
+        ) from None
+    except ValueError:
+        raise InvalidResponse("The provider answer was not readable JSON.") from None
+    if not isinstance(raw, Mapping):
+        raise InvalidResponse("The provider answer was not a JSON object.")
+    if any(key not in FL2VA_ANSWER_MEMBERS for key in raw):
+        raise InvalidResponse("The provider answer carried an unknown top-level member.")
+    schema = raw.get("schema")
+    if not isinstance(schema, str) or schema != FL2VA_SCHEMA_ID:
+        raise InvalidResponse(
+            f'The provider answer\'s "schema" member was not "{FL2VA_SCHEMA_ID}".'
+        )
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in FL2VA_STATUSES:
+        raise InvalidResponse(
+            'The provider answer\'s "status" member was not "ok" or "refused".'
+        )
+    marker = raw.get("request_id")
+    if not isinstance(marker, str) or not marker or marker != _text(request_id):
+        raise InvalidResponse(
+            'The provider answer\'s "request_id" member did not echo the request marker.'
+        )
+    if status == "refused":
+        if "entries" in raw:
+            raise InvalidResponse('A refused provider answer carried an "entries" member.')
+        reason = raw.get("reason", "other")
+        if not isinstance(reason, str) or reason not in FL2VA_REASONS:
+            raise InvalidResponse(
+                'A refused provider answer carried an unknown "reason" member.'
+            )
+        raise RefusedResponse(reason)
+    if "reason" in raw:
+        raise InvalidResponse('An accepted provider answer carried a "reason" member.')
+    raw_entries = raw.get("entries")
+    if not isinstance(raw_entries, (list, tuple)) or not raw_entries:
+        raise InvalidResponse('An accepted provider answer carried no "entries" list.')
+    declared_clips = _normalize_declared(declared)
+    if len(raw_entries) != len(declared_clips):
+        raise InvalidResponse(
+            "The provider answer's entry count did not match the requested clips."
+        )
+    entries = tuple(
+        _fl2va_entry(raw_entry, declared_clip)
+        for raw_entry, declared_clip in zip(raw_entries, declared_clips)
+    )
+    ids = [entry.clip_id for entry in entries]
+    if len(set(ids)) != len(ids):
+        raise InvalidResponse("The provider answer carried more than one entry for one clip.")
+    if ids != [declared_clip["clip_id"] for declared_clip in declared_clips]:
+        raise InvalidResponse(
+            "The provider answer's entries were not in the requested clip id order."
+        )
+    return FL2VAAnswer(entries=entries, status="ok", request_id=marker)
+
+
+def parse_fl2va_answer(body: bytes, *, request_id, declared) -> FL2VAAnswer:
+    """Decode one FL2VA provider body and decide the fixed six-row precedence.
+
+    Rows, highest first: (1) a structured provider refusal (an envelope refusal field or a
+    ``refusal``/``content_filter`` finish reason); (2) a structurally acceptable
+    ``status: "refused"`` answer with its closed-vocabulary reason; (3) an anchored refusal
+    phrase at offset 0 of a non-JSON plain reply, or at offset 0 of an otherwise valid
+    answer's integrated description; (4) a ``length`` finish reason; (5) any other structural
+    invalidity; (6) an otherwise valid answer.
+
+    The decision is staged, not an early-exit chain: the signals are collected first, the
+    exactly-one-object extraction is attempted only for JSON content, rows 1-3 are evaluated
+    against the signals and the decoded object, only then is ``length`` consulted, and only
+    then is invalidity raised.  Every rejection is a bounded typed error that names the rule
+    and never echoes provider text.
+    """
+    if isinstance(body, (bytearray, memoryview)):
+        body = bytes(body)
+    if not isinstance(body, bytes):
+        raise InvalidResponse("The provider response was not a byte sequence.")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidResponse("The provider response was not valid UTF-8 text.") from None
+    try:
+        payload = _loads_strict(text)
+    except _DuplicateKeyError:
+        raise InvalidResponse(
+            "The provider response contained a duplicate JSON object key."
+        ) from None
+    except ValueError:
+        raise InvalidResponse("The provider response was not valid JSON.") from None
+    signals = _response_signals(payload)
+    # Row 1: a structured provider refusal outranks everything, including a valid answer.
+    if signals.envelope_refused or signals.finish_reason in _REFUSAL_FINISH_REASONS:
+        raise RefusedResponse("safety")
+    if signals.content is None:
+        # Row 4 before row 5: a truncation signal outranks the structural envelope failure.
+        if signals.finish_reason == "length":
+            raise IncompleteResponse()
+        raise InvalidResponse(
+            signals.envelope_error
+            or signals.content_error
+            or "The provider response carried no message."
+        )
+    content = signals.content
+    if _is_plain_reply(content):
+        # Row 3: only a non-JSON plain reply can be an anchored refusal here.
+        if _anchored_refusal(content):
+            raise RefusedResponse("other")
+        # Row 4 before row 5: an unanchored plain reply with ``length`` is incomplete.
+        if signals.finish_reason == "length":
+            raise IncompleteResponse()
+        raise InvalidResponse("The provider answer was not one JSON object.")
+    invalid = None
+    answer = None
+    try:
+        answer = _validate_fl2va_answer(
+            _one_answer_object(content), request_id=request_id, declared=declared
+        )
+    except RefusedResponse:
+        raise
+    except InvalidResponse as error:
+        invalid = error
+    if answer is not None:
+        # Row 3's JSON branch: an anchored phrase at the start of an otherwise valid answer.
+        if any(
+            _anchored_refusal(entry.integrated_multimodal_description)
+            for entry in answer.entries
+        ):
+            raise RefusedResponse("other")
+        # Row 4 before row 6: a truncated-but-parseable answer is never accepted complete.
+        if signals.finish_reason == "length":
+            raise IncompleteResponse()
+        return answer
+    # Row 4 before row 5: ``length`` outranks the collected structural invalidity.
+    if signals.finish_reason == "length":
+        raise IncompleteResponse()
+    raise invalid
 
 
 def parse_response(body: bytes) -> tuple[ProposalEntry, ...]:
-    """Parse one provider body into ordered entries; every failure is a bounded error.
+    """Parse one Ref2VA provider body into ordered entries; every failure is bounded.
 
-    Accepts a fenced code block, a ``type == "text"`` content list and surrounding
-    prose.  Messages never include any part of the raw body.
+    The chat envelope is decoded strictly (a duplicate object key is refused), then exactly
+    one fenced block is stripped (never more), and the content must *be* one JSON object
+    with a ``prompts`` list of ``{clip_id, prompt}`` objects.  Surrounding prose is no longer
+    tolerated.  Messages never include any part of the raw body.
     """
     if isinstance(body, (bytearray, memoryview)):
         body = bytes(body)
@@ -1836,15 +2412,21 @@ def parse_response(body: bytes) -> tuple[ProposalEntry, ...]:
     except UnicodeDecodeError:
         raise ValidationError("response", "The provider response was not valid UTF-8 text.") from None
     try:
-        payload = json.loads(text)
+        payload = _loads_strict(text)
+    except _DuplicateKeyError:
+        raise ValidationError(
+            "response", "The provider response contained a duplicate JSON object key."
+        ) from None
     except ValueError:
         raise ValidationError("response", "The provider response was not valid JSON.") from None
     content = _response_content(payload)
-    object_text = _first_json_object(_FENCE_PATTERN.sub("", content))
-    if object_text is None:
-        raise ValidationError("response", "The provider response contained no JSON object.")
+    object_text = _one_answer_object(content)
     try:
-        answered = json.loads(object_text)
+        answered = _loads_strict(object_text)
+    except _DuplicateKeyError:
+        raise ValidationError(
+            "response", "The provider answer contained a duplicate JSON object key."
+        ) from None
     except ValueError:
         raise ValidationError("response", "The provider answer was not readable JSON.") from None
     if not isinstance(answered, Mapping):
@@ -1864,6 +2446,696 @@ def parse_response(body: bytes) -> tuple[ProposalEntry, ...]:
             raise ValidationError("response", "A provider prompt entry carried no prompt text.")
         entries.append(ProposalEntry(clip_id=clip_id, prompt=prompt))
     return tuple(entries)
+
+
+# --------------------------------------------------------------------------------------
+# FL2VA merged schedule feasibility and the closed cue grammar (two owned passes)
+#
+# The passes are deliberately separate and are never conflated.  The pre-request pass
+# (:func:`validate_fl2va_authored_schedule`) sees only the persisted authored rows, the
+# aligned frame counts and the actual anchors, so a locally infeasible authored schedule
+# sends zero online requests.  The post-response pass (:func:`validate_fl2va_schedule`,
+# :func:`validate_fl2va_cues`, :func:`compose_fl2va_prompt` and
+# :func:`fl2va_post_response_validation`) sees the provider's chosen integers and refuses
+# the whole merged series before anything is published, admitted or conditioned on.  A
+# provisional placement is never returned, persisted or sent.
+# --------------------------------------------------------------------------------------
+def resolve_guide_index(frame_idx, frame_count) -> int:
+    """The one index-resolution rule, mirroring the conditioner (``fl2va_engine.py:1318``).
+
+    A non-negative authored index resolves to itself; a negative one counts back from the
+    aligned length.  A result outside ``0..frame_count-1`` is refused by the caller and is
+    never clamped here, so this module and the renderer cannot disagree about one row.
+    """
+    index = _int_value(frame_idx)
+    count = _int_value(frame_count)
+    return index if index >= 0 else count + index
+
+
+def _row_field(row, name, default=None):
+    """Read one guide-row member: a :class:`GuideRow` carrier or a plain mapping row."""
+    if isinstance(row, Mapping):
+        return row.get(name, default)
+    return getattr(row, name, default)
+
+
+def _schedule_rows(clip_id: str, value) -> tuple[dict, ...]:
+    """One clip's persisted rows in card order, typed before any timing decision.
+
+    A modern row is ``{guide_id, frame_idx, timing_mode}`` validated on the raw persisted
+    values: the stable id is non-blank, ``frame_idx`` is a JSON integer (never a boolean,
+    float, numeric string or ``None``) and the mode is one of ``GUIDE_TIMING_MODES``.  A row
+    without a mode is Fixed, exactly like the legacy normalization
+    (``extender.py:3014-3037``), so both passes classify every row identically.  A
+    malformed row is refused with a bounded message naming the clip and the row position;
+    it is never repaired into a Fixed zero and never dropped.
+    """
+    rows = []
+    for position, row in enumerate(value or (), start=1):
+        if not isinstance(row, (Mapping, GuideRow)):
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} guide row {position} is malformed: it is not a guide row.",
+            )
+        guide_id = _row_field(row, "guide_id")
+        frame_idx = _row_field(row, "frame_idx")
+        timing_mode = _row_field(row, "timing_mode")
+        if not isinstance(guide_id, str) or not guide_id.strip():
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} guide row {position} is malformed: it carries no stable "
+                "guide id.",
+            )
+        if isinstance(frame_idx, bool) or not isinstance(frame_idx, int):
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} guide row {position} is malformed: its frame_idx is not an "
+                "integer.",
+            )
+        if timing_mode is None:
+            timing_mode = "fixed"
+        if timing_mode not in GUIDE_TIMING_MODES:
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} guide row {position} is malformed: its timing_mode is not "
+                "fixed or pe.",
+            )
+        rows.append(
+            {"guide_id": guide_id, "frame_idx": frame_idx, "timing_mode": timing_mode}
+        )
+    return tuple(rows)
+
+
+def _schedule_clips(clips, frame_counts) -> tuple[dict, ...]:
+    """The ordered clips as ``{clip_id, frame_count, rows}`` schedule plans."""
+    planned = []
+    seen = set()
+    for clip in clips or ():
+        fields = _clip_fields(clip)
+        clip_id = fields["clip_id"]
+        if not clip_id:
+            raise ValidationError("schedule", "A clip in the guide schedule carries no clip id.")
+        if clip_id in seen:
+            raise ValidationError("schedule", f"The clip list repeats clip id {clip_id}.")
+        seen.add(clip_id)
+        raw_count = fields["frame_count"]
+        if isinstance(frame_counts, Mapping) and clip_id in frame_counts:
+            raw_count = frame_counts[clip_id]
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            raise ValidationError("schedule", f"Clip {clip_id} frame_count is not an integer.")
+        planned.append(
+            {
+                "clip_id": clip_id,
+                "frame_count": raw_count,
+                "rows": _schedule_rows(clip_id, fields["guides"]),
+            }
+        )
+    return tuple(planned)
+
+
+def _anchor_frames(anchors, clip_id, frame_count) -> frozenset:
+    """The clip-local frames an actual First/Last image occupies (``0``/``frame_count-1``).
+
+    ``anchors`` maps a clip id to its two presence flags, given as a mapping
+    (``{"first": bool, "last": bool}``), a sequence naming the present endpoints (for
+    example ``("first", "last")``), or an object with ``first``/``last`` attributes.  A
+    missing clip has no anchors, so a row on ``0``/``frame_count-1`` is then refused by the
+    interior bound instead of the anchor rule - the two guards stay distinguishable.
+    """
+    value = anchors.get(clip_id) if isinstance(anchors, Mapping) else None
+    if value is None:
+        return frozenset()
+    if isinstance(value, Mapping):
+        first = bool(value.get("first"))
+        last = bool(value.get("last"))
+    elif isinstance(value, str):
+        first = "first" in value
+        last = "last" in value
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        first = "first" in value
+        last = "last" in value
+    else:
+        first = bool(getattr(value, "first", False))
+        last = bool(getattr(value, "last", False))
+    frames = set()
+    if frame_count > 0:
+        if first:
+            frames.add(0)
+        if last:
+            frames.add(frame_count - 1)
+    return frozenset(frames)
+
+
+def validate_fl2va_authored_schedule(clips, *, frame_counts, anchors) -> Mapping[str, Any]:
+    """The **pre-request** authored/feasibility pass; it takes no provider value at all.
+
+    It reads the persisted rows in card order and refuses, with a bounded message naming
+    the clip and the offending row ids: a duplicate ``guide_id`` inside one clip (ids are
+    per-clip; no cross-clip uniqueness is asserted), an authored Fixed index that resolves
+    outside the interior ``1..frame_count-2``, an authored Fixed row on a frame an actual
+    First/Last image occupies, contradictory order between two Fixed rows, and
+    infeasibility of the declared movable count.  Feasibility is one forward scan that
+    places each movable row at its earliest legal index (>= 1, at least
+    ``FL2VA_MIN_GUIDE_GAP_FRAMES`` frames after the previous placed row, <=
+    ``frame_count-2``) without ever using a provider value.
+
+    On success it returns ``{"feasible": True, "lower_bounds": {clip_id: [int, ...]}}``:
+    the earliest legal bound per movable row, in card order.  It never returns a placement,
+    so there is no provisional schedule for anything downstream to leak, and an infeasible
+    schedule returns nothing at all.  Zero-guide clips, Fixed-only clips and an empty series
+    are legal.  No environment read, no file I/O, no network, no provider call.
+    """
+    planned = _schedule_clips(clips, frame_counts)
+    lower_bounds = {}
+    for plan in planned:
+        clip_id = plan["clip_id"]
+        frame_count = plan["frame_count"]
+        rows = plan["rows"]
+        occupied = _anchor_frames(anchors, clip_id, frame_count)
+        seen = set()
+        for row in rows:
+            if row["guide_id"] in seen:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} repeats guide id {row['guide_id']} in its card rows.",
+                )
+            seen.add(row["guide_id"])
+        if rows and frame_count < 3:
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} has {frame_count} frames, so its {len(rows)} guide rows "
+                "have no interior frame to occupy.",
+            )
+        upper = frame_count - 2
+        cursor = None
+        cursor_id = ""
+        last_fixed = None
+        last_fixed_id = ""
+        bounds = []
+        for row in rows:
+            guide_id = row["guide_id"]
+            if row["timing_mode"] == "pe":
+                earliest = 1 if cursor is None else cursor + FL2VA_MIN_GUIDE_GAP_FRAMES
+                if earliest > upper:
+                    raise ValidationError(
+                        "schedule",
+                        f"Clip {clip_id} movable guide {guide_id} has no legal frame at or "
+                        f"after {earliest} inside 1..{upper} with the "
+                        f"{FL2VA_MIN_GUIDE_GAP_FRAMES}-frame gap.",
+                    )
+                bounds.append(earliest)
+                cursor = earliest
+                cursor_id = guide_id
+                continue
+            resolved = resolve_guide_index(row["frame_idx"], frame_count)
+            if resolved in occupied:
+                endpoint = "First" if resolved == 0 else "Last"
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} Fixed guide {guide_id} resolves to frame {resolved}, "
+                    f"which holds the clip's {endpoint} image.",
+                )
+            if not 1 <= resolved <= upper:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} Fixed guide {guide_id} resolves to frame {resolved}, "
+                    f"outside the interior 1..{upper}.",
+                )
+            if last_fixed is not None and resolved <= last_fixed:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} Fixed guides are not in strictly increasing card "
+                    f"order: {last_fixed_id} resolves to {last_fixed} before {guide_id} at "
+                    f"{resolved}.",
+                )
+            if cursor is not None and resolved - cursor < FL2VA_MIN_GUIDE_GAP_FRAMES:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} guide {guide_id} at {resolved} cannot follow guide "
+                    f"{cursor_id} at {cursor} with the {FL2VA_MIN_GUIDE_GAP_FRAMES}-frame "
+                    "gap.",
+                )
+            cursor = resolved
+            cursor_id = guide_id
+            last_fixed = resolved
+            last_fixed_id = guide_id
+        lower_bounds[clip_id] = bounds
+    return {"feasible": True, "lower_bounds": lower_bounds}
+
+
+def _provider_indices(provider_frames, clip_id) -> dict:
+    """One clip's provider-chosen ``guide_id -> integer`` map, typed and bounded.
+
+    ``provider_frames`` is keyed by clip id (a guide id is unique only within its clip) and
+    each value is either a mapping of movable guide id to index or a sequence of
+    ``(guide_id, index)`` pairs.  The decode already enforced the closed member table; this
+    re-types the values so a malformed value can never become a timing input.
+    """
+    if provider_frames is None:
+        return {}
+    if not isinstance(provider_frames, Mapping):
+        raise ValidationError("schedule", "The provider guide frames are not a mapping.")
+    value = provider_frames.get(clip_id)
+    if value is None:
+        return {}
+    if isinstance(value, Mapping):
+        pairs = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        pairs = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} provider guide frames are not guide id and index pairs.",
+                )
+            pairs.append((item[0], item[1]))
+    else:
+        raise ValidationError(
+            "schedule", f"Clip {clip_id} provider guide frames are not a guide id map."
+        )
+    indices = {}
+    for key, raw in pairs:
+        guide_id = _text(key)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} guide {guide_id} provider index is not an integer.",
+            )
+        if guide_id in indices:
+            raise ValidationError(
+                "schedule",
+                f"Clip {clip_id} repeats a provider index for guide {guide_id}.",
+            )
+        indices[guide_id] = raw
+    return indices
+
+
+def validate_fl2va_schedule(
+    clips, *, provider_frames, frame_counts, anchors, lower_bounds=None
+) -> Mapping[str, Any]:
+    """The **post-response** merged-series decision over Fixed *and* movable rows.
+
+    It runs the authored pass first (so duplicate ids, malformed rows, invalid Fixed
+    indices and authored infeasibility are refused before a provider value is placed),
+    then places the provider-chosen indices in card order and re-validates the whole
+    series: interior ``1..frame_count-2``, strictly increasing, at least
+    ``FL2VA_MIN_GUIDE_GAP_FRAMES`` frames between neighbours, no row on an actual
+    First/Last frame, and no provider value below the pre-request lower bound for its row.
+    A series legal only as the provider-returned subset is therefore refused, because the
+    scan always covers the whole series.
+
+    ``lower_bounds`` is the pre-request handoff: it carries numbers only and can only
+    tighten the authored scan's own bound (the authored bound always applies), so a caller
+    can neither invert the passes nor substitute the scan's placement for the provider's
+    chosen index.  On success it returns
+    ``{"resolved": {clip_id: [{guide_id, frame_idx, timing_mode, resolved_index}, ...]},
+    "merged": [...]}`` in request order then card order; on any refusal it raises
+    :class:`ValidationError` with category ``"schedule"`` and returns no placement at all,
+    so a provisional schedule can never reach conditioning or be persisted.  Pure.
+    """
+    planned = _schedule_clips(clips, frame_counts)
+    authored = validate_fl2va_authored_schedule(
+        clips, frame_counts=frame_counts, anchors=anchors
+    )
+    declared_bounds = lower_bounds if isinstance(lower_bounds, Mapping) else {}
+    resolved = {}
+    merged = []
+    for plan in planned:
+        clip_id = plan["clip_id"]
+        frame_count = plan["frame_count"]
+        rows = plan["rows"]
+        occupied = _anchor_frames(anchors, clip_id, frame_count)
+        upper = frame_count - 2
+        values = _provider_indices(provider_frames, clip_id)
+        movable_ids = [row["guide_id"] for row in rows if row["timing_mode"] == "pe"]
+        positions = {guide_id: position for position, guide_id in enumerate(movable_ids)}
+        for guide_id in values:
+            if guide_id not in positions:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} provider indices name guide {guide_id}, which is not a "
+                    "movable guide of that clip.",
+                )
+        for guide_id in movable_ids:
+            if guide_id not in values:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} movable guide {guide_id} has no provider index.",
+                )
+        bounds = list(authored["lower_bounds"][clip_id])
+        handoff = declared_bounds.get(clip_id)
+        if handoff is not None:
+            if not isinstance(handoff, (list, tuple)) or len(handoff) != len(bounds):
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} lower bounds do not match its {len(bounds)} movable "
+                    "rows.",
+                )
+            for position, value in enumerate(handoff):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValidationError(
+                        "schedule",
+                        f"Clip {clip_id} lower bound {position + 1} is not an integer.",
+                    )
+                bounds[position] = max(bounds[position], value)
+        placed = []
+        cursor = None
+        cursor_id = ""
+        for row in rows:
+            guide_id = row["guide_id"]
+            if row["timing_mode"] == "pe":
+                index = values[guide_id]
+                bound = bounds[positions[guide_id]]
+                if index < bound:
+                    raise ValidationError(
+                        "schedule",
+                        f"Clip {clip_id} movable guide {guide_id} is at frame {index}, "
+                        f"before the earliest legal frame {bound}.",
+                    )
+                frame_idx = index
+                resolved_index = index
+            else:
+                frame_idx = row["frame_idx"]
+                resolved_index = resolve_guide_index(frame_idx, frame_count)
+            if resolved_index in occupied:
+                endpoint = "First" if resolved_index == 0 else "Last"
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} guide {guide_id} resolves to frame {resolved_index}, "
+                    f"which holds the clip's {endpoint} image.",
+                )
+            if not 1 <= resolved_index <= upper:
+                raise ValidationError(
+                    "schedule",
+                    f"Clip {clip_id} guide {guide_id} resolves to frame {resolved_index}, "
+                    f"outside the interior 1..{upper}.",
+                )
+            if cursor is not None:
+                if resolved_index <= cursor:
+                    raise ValidationError(
+                        "schedule",
+                        f"Clip {clip_id} guides are not in strictly increasing card order: "
+                        f"{cursor_id} at {cursor} before {guide_id} at {resolved_index}.",
+                    )
+                if resolved_index - cursor < FL2VA_MIN_GUIDE_GAP_FRAMES:
+                    raise ValidationError(
+                        "schedule",
+                        f"Clip {clip_id} guides {cursor_id} at {cursor} and {guide_id} at "
+                        f"{resolved_index} are {resolved_index - cursor} frames apart; the "
+                        f"minimum guide gap is {FL2VA_MIN_GUIDE_GAP_FRAMES} frames.",
+                    )
+            placed.append(
+                {
+                    "guide_id": guide_id,
+                    "frame_idx": frame_idx,
+                    "timing_mode": row["timing_mode"],
+                    "resolved_index": resolved_index,
+                }
+            )
+            cursor = resolved_index
+            cursor_id = guide_id
+        resolved[clip_id] = placed
+        merged.extend(dict(item, clip_id=clip_id) for item in placed)
+    return {"resolved": resolved, "merged": merged}
+
+
+def validate_fl2va_cues(prompt_text, *, clip_id, guide_rows) -> str:
+    """The closed cue grammar over one clip's ``integrated_multimodal_description``.
+
+    Every declared row's beat token ``[G<n>]`` (``n`` the row's 1-based card position, the
+    spelling step 02 declared) appears exactly once, in card order.  Refused with a bounded
+    message naming the clip and, where one exists, the offending row: a missing, unknown,
+    repeated or misplaced token, a noncanonical spelling (``[G01]``/``[g1]``), any
+    undeclared bracket token (``[Subject 2]``, ``[G#]``), an unresolved placeholder, a cut
+    token, a raw ``N.NN s``/``frame N``/``#N`` assertion, an angle tag outside the declared
+    ``<Picture n>``/``<Video n>``/``<Audio n>`` families, and no second schedule block (a
+    second contiguous run of declared tokens is a repeated token).  An isolated
+    ``[G...]``-like fragment in ordinary prose is therefore refused, while ordinary
+    dialogue or an isolated word never matches.  The per-clip declared-slot membership of
+    the accepted tag families stays with :func:`validate_entries`.
+
+    Returns the prompt text unchanged when it is legal; the timestamp substitution is the
+    separate :func:`compose_fl2va_prompt`, so the decision and the emitted copy can be
+    tested independently.  Pure: no provider call, no environment read, no file I/O.
+    """
+    text = _text(prompt_text)
+    declared = [_text(_row_field(row, "guide_id")) for row in guide_rows or ()]
+    if PLACEHOLDER_PATTERN.search(text):
+        raise ValidationError("cues", f"Clip {clip_id} carries an unresolved placeholder.")
+    if CUT_TOKEN_PATTERN.search(text):
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id} carries a cut token; there is no free-standing cut grammar.",
+        )
+    for pattern in RAW_TIME_ASSERTION_PATTERNS:
+        if pattern.search(text):
+            raise ValidationError(
+                "cues",
+                f"Clip {clip_id} asserts a raw time or frame value; guide times are "
+                "supplied by the server, never asserted.",
+            )
+    if FOREIGN_BRACKET_PATTERN.search(text):
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id} carries an undeclared bracket token; only the declared [G<n>] "
+            "beats are accepted.",
+        )
+    for match in ANGLE_TAG_PATTERN.finditer(text):
+        declared_tag = DECLARED_ANGLE_TAG_PATTERN.fullmatch(match.group(0))
+        if declared_tag is None or int(declared_tag.group(1)) < 1:
+            raise ValidationError(
+                "cues",
+                f"Clip {clip_id} carries a tag that is not one of the clip's declared "
+                "Picture, Video or Audio tags.",
+            )
+    expected = list(range(1, len(declared) + 1))
+    observed = []
+    for match in CUE_TOKEN_PATTERN.finditer(text):
+        ordinal = int(match.group(1))
+        if match.group(0) != f"[G{ordinal}]":
+            raise ValidationError(
+                "cues",
+                f"Clip {clip_id} carries a noncanonical beat token; the accepted spelling "
+                "is [G<n>] for a declared card position.",
+            )
+        if ordinal not in expected:
+            raise ValidationError(
+                "cues",
+                f"Clip {clip_id} carries unknown beat token number {ordinal}; only "
+                f"{len(expected)} declared beat token(s) are accepted.",
+            )
+        observed.append(ordinal)
+    seen = set()
+    for ordinal in observed:
+        if ordinal in seen:
+            raise ValidationError(
+                "cues",
+                f"Clip {clip_id} repeats beat token number {ordinal} for guide "
+                f"{declared[ordinal - 1]}; every declared beat appears exactly once.",
+            )
+        seen.add(ordinal)
+    missing = [ordinal for ordinal in expected if ordinal not in seen]
+    if missing:
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id} is missing beat token number {missing[0]} for guide "
+            f"{declared[missing[0] - 1]}.",
+        )
+    if observed != expected:
+        position = next(
+            index for index, value in enumerate(observed) if value != expected[index]
+        )
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id} places beat token number {observed[position]} out of card "
+            f"order; beat token number {expected[position]} is expected at that position.",
+        )
+    return text
+
+
+def compose_fl2va_prompt(prompt_text, *, guide_rows) -> str:
+    """The server substitution: each validated ``[G<n>]`` becomes ``[G<n> @ X.XX s]``.
+
+    ``<seconds> = f"{resolved_index / FPS:.2f}"`` (24 fps clip-local; index 114 -> ``4.75``,
+    132 -> ``5.50``, 264 -> ``11.00``), so the accepted guide and the emitted time agree by
+    construction.  ``guide_rows`` carries the schedule pass's resolved rows in card order
+    (each with an integer ``resolved_index``); every other byte of the prompt is returned
+    unchanged, and no regex is claimed to prove narrative consistency.  Applied only after
+    :func:`validate_fl2va_schedule` and :func:`validate_fl2va_cues` both accept.  Pure.
+    """
+    text = _text(prompt_text)
+    rows = tuple(guide_rows or ())
+
+    def substitute(match):
+        ordinal = int(match.group(1))
+        if not 1 <= ordinal <= len(rows):
+            raise ValidationError(
+                "cues", f"The guide rows carry no beat number {ordinal} to substitute."
+            )
+        resolved_index = _row_field(rows[ordinal - 1], "resolved_index")
+        if isinstance(resolved_index, bool) or not isinstance(resolved_index, int):
+            raise ValidationError(
+                "schedule", "A guide row has no resolved index to substitute."
+            )
+        return f"[G{ordinal} @ {resolved_index / FPS:.2f} s]"
+
+    return CUE_TOKEN_PATTERN.sub(substitute, text)
+
+
+def _post_entries(value) -> tuple:
+    """The post-response entry sequence, from a decoded answer or a raw-answer mapping."""
+    if isinstance(value, FL2VAProposal):
+        value = value.answer
+    if isinstance(value, FL2VAAnswer):
+        return value.entries
+    if isinstance(value, Mapping):
+        if any(key in CUT_KEYS for key in value):
+            raise ValidationError(
+                "cues",
+                "The provider answer carries a cuts member; there is no free-standing cut "
+                "grammar.",
+            )
+        entries = value.get("entries")
+        if not isinstance(entries, (list, tuple)) or not entries:
+            raise InvalidResponse("The FL2VA provider answer carried no entries.")
+        return tuple(entries)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise InvalidResponse("The FL2VA provider answer carried no entries.")
+        return tuple(value)
+    raise InvalidResponse("The FL2VA provider answer was not decoded as a FL2VA answer.")
+
+
+def _post_guide_frames(value, clip_id: str) -> tuple:
+    """One entry's ``guide_frames`` as ordered ``(guide_id, index)`` pairs."""
+    if value is None:
+        return ()
+    if isinstance(value, Mapping):
+        pairs = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        pairs = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise InvalidResponse(
+                    f'The "guide_frames" for clip {clip_id} was not guide id and index '
+                    "pairs."
+                )
+            pairs.append((item[0], item[1]))
+    else:
+        raise InvalidResponse(
+            f'The provider answer for clip {clip_id} carried no "guide_frames" object.'
+        )
+    frames = []
+    seen = set()
+    for key, index in pairs:
+        guide_id = _text(key)
+        if guide_id in seen:
+            raise InvalidResponse(
+                f'The "guide_frames" map for clip {clip_id} repeated a guide id.'
+            )
+        seen.add(guide_id)
+        frames.append((guide_id, index))
+    return tuple(frames)
+
+
+def _post_entry(raw) -> FL2VAEntry:
+    """One decoded or raw-answer-shaped entry, closed against the entry/prompt members."""
+    if isinstance(raw, FL2VAEntry):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise InvalidResponse("A provider answer entry was not an object.")
+    clip_id = _text(raw.get("clip_id"))
+    if any(key in CUT_KEYS for key in raw):
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id or 'the answer'} carries a cuts member; there is no "
+            "free-standing cut grammar.",
+        )
+    if any(key not in FL2VA_ENTRY_MEMBERS for key in raw):
+        raise InvalidResponse("A provider answer entry carried an unknown member.")
+    if not clip_id:
+        raise InvalidResponse("A provider answer entry carried no clip id.")
+    prompt = raw.get("prompt")
+    if not isinstance(prompt, Mapping):
+        raise InvalidResponse(
+            f'The provider answer for clip {clip_id} carried no "prompt" object.'
+        )
+    if any(key in CUT_KEYS for key in prompt):
+        raise ValidationError(
+            "cues",
+            f"Clip {clip_id} carries a cuts member; there is no free-standing cut grammar.",
+        )
+    if any(key not in FL2VA_PROMPT_MEMBERS for key in prompt):
+        raise InvalidResponse(f'The prompt for clip {clip_id} carried an unknown member.')
+    for member in FL2VA_PROMPT_MEMBERS:
+        if member not in prompt:
+            raise InvalidResponse(f'The prompt for clip {clip_id} was missing a named member.')
+        if not isinstance(prompt[member], str):
+            raise InvalidResponse(
+                f'The prompt member "{member}" for clip {clip_id} was not a string.'
+            )
+    description = prompt["integrated_multimodal_description"]
+    if not description.strip():
+        raise InvalidResponse(
+            f'The prompt for clip {clip_id} carried an empty integrated description.'
+        )
+    return FL2VAEntry(
+        clip_id=clip_id,
+        integrated_multimodal_description=description,
+        overall_soundscape=prompt["overall_soundscape"],
+        non_diegetic_music=prompt["non_diegetic_music"],
+        guide_frames=_post_guide_frames(raw.get("guide_frames"), clip_id),
+    )
+
+
+def fl2va_post_response_validation(
+    answer, *, clips, frame_counts, anchors, lower_bounds=None
+) -> Mapping[str, Any]:
+    """One entry point for the post-response chain, run after exactly one POST.
+
+    It accepts the decoded :class:`FL2VAAnswer` (or its entry sequence, or an
+    already-validated :class:`FL2VAProposal`) plus the ordered clip declarations, runs
+    :func:`validate_fl2va_schedule` over the whole merged series, then
+    :func:`validate_fl2va_cues` for every clip and only then :func:`compose_fl2va_prompt`,
+    and returns ``{"prompts": {clip_id: composed_text}, "resolved": ..., "merged": ...}``.
+    On every refusal family it raises before returning, so a refused answer publishes
+    nothing, admits nothing and reaches no conditioner.
+
+    It reads no environment at all (the credential is unreachable from here by
+    construction), opens no file and performs no provider call; its pre-request
+    counterpart is :func:`validate_fl2va_authored_schedule`, which takes no answer and no
+    provider value.
+    """
+    entries = tuple(_post_entry(raw) for raw in _post_entries(answer))
+    planned = _schedule_clips(clips, frame_counts)
+    if [plan["clip_id"] for plan in planned] != [entry.clip_id for entry in entries]:
+        raise InvalidResponse(
+            "The provider answer's entries were not in the declared clip id order."
+        )
+    schedule = validate_fl2va_schedule(
+        clips,
+        provider_frames={entry.clip_id: dict(entry.guide_frames) for entry in entries},
+        frame_counts=frame_counts,
+        anchors=anchors,
+        lower_bounds=lower_bounds,
+    )
+    for plan, entry in zip(planned, entries):
+        validate_fl2va_cues(
+            entry.integrated_multimodal_description,
+            clip_id=entry.clip_id,
+            guide_rows=plan["rows"],
+        )
+    prompts = {}
+    for plan, entry in zip(planned, entries):
+        prompts[entry.clip_id] = compose_fl2va_prompt(
+            entry.integrated_multimodal_description,
+            guide_rows=schedule["resolved"][entry.clip_id],
+        )
+    return {
+        "prompts": prompts,
+        "resolved": schedule["resolved"],
+        "merged": schedule["merged"],
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -1892,6 +3164,75 @@ def _reject_audio_tags(clip_id, prompt, allowed) -> None:
 
 
 def validate_entries(
+    entries,
+    *,
+    scene,
+    requested_ids,
+    accounting_check=None,
+):
+    """Validate one decoded response against the scene it was requested for.
+
+    The branch is selected by ``scene.schema_id``, never by sniffing the payload: an FL2VA
+    scene converts and validates the decoded :class:`FL2VAAnswer` and returns an
+    :class:`FL2VAProposal`; every other scene keeps the Ref2VA ``prompts`` validation
+    byte-for-byte.  There is no cross-decoder fallback.
+    """
+    if getattr(scene, "schema_id", "") == FL2VA_SCHEMA_ID:
+        return _validate_fl2va_entries(
+            entries,
+            scene=scene,
+            requested_ids=requested_ids,
+            accounting_check=accounting_check,
+        )
+    return _validate_ref2va_entries(
+        entries,
+        scene=scene,
+        requested_ids=requested_ids,
+        accounting_check=accounting_check,
+    )
+
+
+def _validate_fl2va_entries(
+    entries,
+    *,
+    scene,
+    requested_ids,
+    accounting_check=None,
+) -> FL2VAProposal:
+    """Convert one decoded FL2VA answer into proposal entries plus per-clip guide maps.
+
+    The decode already enforced the closed member table against the declared clips; this
+    step re-checks the requested-id order (the caller's authority), copies each accepted
+    description into a :class:`ProposalEntry`, runs the shared local clip/tag validation on
+    those entries and returns each clip's accepted ``(guide_id, index)`` map for the
+    publication step.  An already validated :class:`FL2VAProposal` is idempotent.
+    """
+    answer = entries.answer if isinstance(entries, FL2VAProposal) else entries
+    if not isinstance(answer, FL2VAAnswer):
+        raise InvalidResponse("The FL2VA provider answer was not decoded as a FL2VA answer.")
+    requested = [_text(item) for item in (requested_ids or ())]
+    if len(set(requested)) != len(requested):
+        raise ValidationError("coverage", "The requested clip list contains a duplicate clip id.")
+    answer_ids = [entry.clip_id for entry in answer.entries]
+    if answer_ids != requested:
+        raise ValidationError(
+            "coverage", "The provider answer's entries were not in the requested clip id order."
+        )
+    copied = tuple(
+        ProposalEntry(clip_id=entry.clip_id, prompt=entry.integrated_multimodal_description)
+        for entry in answer.entries
+    )
+    validated = _validate_ref2va_entries(
+        copied,
+        scene=scene,
+        requested_ids=requested_ids,
+        accounting_check=accounting_check,
+    )
+    guide_frames = {entry.clip_id: entry.guide_frames for entry in answer.entries}
+    return FL2VAProposal(entries=validated, guide_frames=guide_frames, answer=answer)
+
+
+def _validate_ref2va_entries(
     entries,
     *,
     scene,
@@ -1986,13 +3327,19 @@ def request_proposal(
     transport=None,
     env=None,
     timeout=DEFAULT_TIMEOUT_SECONDS,
-) -> tuple[ProposalEntry, ...]:
+) -> tuple[ProposalEntry, ...] | FL2VAProposal:
     """One bounded POST to the fixed destination, returning validated entries.
 
     ``transport`` and ``env`` are injection points for the brokered suite; the
     production call site passes neither.  The payload is built and bounded first, so a
     locally rejected scene never reads the credential; the credential is then read once,
     immediately before the single call.  There is no retry.
+
+    After that one response the decoder is selected by ``getattr(scene, "schema_id", "")``:
+    an ``fl2va-enhancement/1`` scene is decoded by :func:`parse_fl2va_answer` against the
+    scene's declared clip ids and guide rows and validated into an :class:`FL2VAProposal`;
+    every other scene keeps :func:`parse_response` and the Ref2VA ``prompts`` entry shape.
+    There is no second POST, no retry and no fallback from one decoder to the other.
     """
     body = build_request_body(scene, requested_ids)
     api_key, url = resolve_provider_config(getattr(scene, "model", ""), env=_environment(env))
@@ -2005,6 +3352,13 @@ def request_proposal(
     response = _single_post(
         sender, url, headers, body, _timeout_seconds(timeout), api_key
     )
+    if getattr(scene, "schema_id", "") == FL2VA_SCHEMA_ID:
+        answer = parse_fl2va_answer(
+            response,
+            request_id=getattr(scene, "request_id", ""),
+            declared=_declared_clips(scene, requested_ids),
+        )
+        return validate_entries(answer, scene=scene, requested_ids=requested_ids)
     return validate_entries(parse_response(response), scene=scene, requested_ids=requested_ids)
 
 
