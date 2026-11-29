@@ -61,7 +61,7 @@ Categorization: TestType `integration` (a real browser against a real local page
 ### RED first (required before any implementation)
 
 1. Author the lane harness and the named successor first.
-2. Run `node --test tests/browser-lane/` and record RED: the harness module does not exist; with a hand-written minimal harness in place, the hit tests fail against the pre-step-11 overlay panel (the panel covers the clip column at the narrow width) and the Resume/timing controls are absent.
+2. Run `node --test tests/browser-lane/` and record RED in two classes: **creation/collection sanity** (the lane, shim and test modules do not exist) and **assertion-level falsification** — the permanent controlled negative overlay must fail its hit test while the real page passes, and the geometry assertions on the two shipped templates must fail until the in-flow layout lands. This step runs in wave 4 after steps 10-12 and 14, so it may not claim a RED that depends on their absence: the earlier draft's "pre-step-11 overlay panel is still in place and the Resume/timing controls are absent" is unreachable here and is withdrawn (review finding R2-N5). The permanent negative control, not the pre-landing panel, is this lane's falsifiable oracle.
 3. Implement, then confirm GREEN at both viewports and record the receipt.
 
 ### Test Scenarios

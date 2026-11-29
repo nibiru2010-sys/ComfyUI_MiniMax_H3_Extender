@@ -6,9 +6,9 @@
 - Wave: 4 (frontend acceptance lanes)
 - Complexity: `expert`
 - Touches: `tests/browser-lane/fl2va_a3_lane.mjs`, `tests/browser-lane/fl2va-a3-lane.test.mjs`, `tests/fl2va_a3_host.py`
-- Depends on: steps 04, 09, 12, 14
-- Dependency reason: `behavior+harness` — the lane needs the stand-in host and fixtures (04), the admission decision and its counters (09), the delivered FE controls and states (12) and the shipped Review-first template (14); it is distinct from the A6 geometry lane (13)
-- Parallel: none (level C of wave 4)
+- Depends on: steps 04, 09, 12, 13, 14
+- Dependency reason: `behavior+harness` — the lane needs the stand-in host and fixtures (04), the admission decision and its counters (09), the delivered FE controls and states (12) and the shipped Review-first template (14); it **imports step 13's** browser discovery, isolated profile/temp roots, CDP driver and `web/extender.js` host shim (`tests/browser-lane/fl2va_host_shim.mjs`) instead of duplicating them, so 13 is a real producer edge even though the two lanes assert different contracts (13 geometry, 16 composition)
+- Parallel: none (level C of wave 4, after 13 at level B)
 
 ## Objective
 
@@ -42,13 +42,13 @@ The browser driver + the sequence oracle:
    e. click **Approve** and assert `provider_calls` is still **1**, `admissions` is exactly **1**, `renderer_entries` is exactly **1**, and the renderer received the approved text and the resolved guide indices unchanged;
    f. the **interrupted** variant: replay the sequence against a host configured to interrupt after the first committed clip, assert the plan state is `interrupted` and the **Resume** control is discovered and clickable, click it, and assert the resume admission costs **0** provider calls and resumes the committed clip from the snapshot.
 4. **Explicit media variants** — one run with First/Last/guide media loaded (synthetic bytes only) and one with the media empty, so the "media loaded / empty as appropriate" requirement is exercised rather than assumed; both use the shipped template plus the lane's in-temp-root variant.
-5. **Result contract** — `runA3Lane()` returns (and writes inside the temp root) `{lane_version: 1, sequence: [{step, pass, evidence}], counters: {provider_calls, admissions, renderer_entries, publications}, dependency_set: [{path, sha256}] (the real `web/extender.js`, the shipped Review-first template, `tests/fl2va_a3_host.py`, the stand-in document), unavailable: null | {reason}}`. **Fail-closed:** a missing browser, a missing host, a static page or an unexercised Resume is reported as a named unavailability or a failed step — never a skip and never a pass.
+5. **Result contract** — `runA3Lane()` returns (and writes inside the temp root) `{lane_version: 1, sequence: [{step, pass, evidence}], counters: {provider_calls, admissions, renderer_entries, publications}, render_inputs_used: {per_step: [{step, names}]}, dependency_set: [{path, sha256}] (the real `web/extender.js`, the shipped Review-first template, `tests/fl2va_a3_host.py`, the stand-in document), unavailable: null | {reason}}`. **Fail-closed:** a missing browser, a missing host, a static page or an unexercised Resume is reported as a named unavailability or a failed step — never a skip and never a pass.
 6. **Receipt command:** `node --test tests/browser-lane/fl2va-a3-lane.test.mjs` (and `node --test tests/browser-lane/` runs both lanes).
 
 ### File: tests/browser-lane/fl2va-a3-lane.test.mjs (create)
 
 1. **`test_review_first_prepare_review_expand_copy_approve`** — the named A3 successor for the whole sequence, asserting the counters and the immutable admitted inputs at every step.
-2. **`test_prepare_has_no_render_only_dependency`** — the Prepare pass records zero renderer entries and its dependency set does not include a render-only model, encoder, VAE, `clip`, `sigmas`, continuation input or export; the render inputs the hook resolves for a non-Prepare carrier are exercised separately (the admission boundary's "resolved inputs, zero samples" case is step 09's).
+2. **`test_prepare_has_no_render_only_dependency`** — the Prepare pass records zero renderer entries, and the host publishes a separate **render-input ledger** `render_inputs_used` (the names the FL2VA render boundary actually resolved: `model`, `clip`, `vae`, `sigmas`, the continuation inputs, `export_profile`) which must be empty after Prepare while the lane's `dependency_set` file list (the real `web/extender.js`, the shipped template, the host module, the generated page) stays non-empty. The two artifacts are asserted separately: the receipt's `dependency_set` is a file-and-hash list, not a render-input list (review finding R2-N7). The render inputs the hook resolves for a non-Prepare carrier are exercised separately (the admission boundary's "resolved inputs, zero samples" case is step 09's).
 3. **`test_resume_control_is_exercised`** — the interrupted variant must find and click Resume; a lane run that never exercises it fails.
 4. **`test_lane_is_fail_closed`** — with `H3_BROWSER_PATH` pointing at a missing file and with the host refusing to start, the lane reports its named reason and the test fails with it.
 5. **`test_confinement`** — every child (browser, Python host) is terminated by the lane, every temp/profile artefact resolves inside the run temp root, the browser navigated only to `127.0.0.1`, and no credential exists in either child's environment.
