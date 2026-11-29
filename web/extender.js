@@ -10726,9 +10726,10 @@ function buildUi(node) {
     generalSettings.append(generalBriefLabel, enhancementBrief, bulkSeedRow, bulkSeedGuidance);
 
     // --- Prompt enhancement region (AC5) -----------------------------------
-    // One compact strip between the general row and the refine panel. The strip keeps
-    // its flow height whether it is open or closed (the body is an overlay), so the
-    // reference strip and the card row never reflow or clip.
+    // One compact strip between the general row and the refine panel. The body is in flow
+    // (`position: static`, capped by its own max-height and scroll), so opening the strip
+    // grows the node body height instead of drawing over the reference strip and the card
+    // row below.
     const enhancementPanel = document.createElement("details");
     enhancementPanel.dataset.aiNav = "extender.prompt-enhancement.panel";
     setEnhancementAttribute(enhancementPanel, "role", "group");
