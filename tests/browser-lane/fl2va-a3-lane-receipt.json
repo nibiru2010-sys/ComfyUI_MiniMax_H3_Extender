@@ -1,0 +1,552 @@
+{
+  "lane_version": 1,
+  "sequence": [
+    {
+      "step": "prepare",
+      "pass": true,
+      "evidence": {
+        "prompt_id": "d04cde6ee60441c697d4156f93f238d9",
+        "provider_calls": 1,
+        "renderer_entries": 0,
+        "publications": 1,
+        "admissions": 0,
+        "request_sha256": "bf614165d56ed2eaf857dec21c5a1883a7f39241d8cdd556b370f6d66ba19040",
+        "frame_counts": {
+          "clip_1": 362,
+          "clip_2": 192
+        },
+        "committed_guide_frames": {
+          "clip_1": {
+            "g1": 114,
+            "g2": 131,
+            "g3": 264
+          },
+          "clip_2": {
+            "g1": 60,
+            "g2": 96
+          }
+        },
+        "approval_generation": 1
+      }
+    },
+    {
+      "step": "prepare_again_costs_nothing",
+      "pass": true,
+      "evidence": {
+        "provider_calls": 0,
+        "record_changed": false
+      }
+    },
+    {
+      "step": "approve_renders_the_admitted_inputs",
+      "pass": true,
+      "evidence": {
+        "plan_state_observed": "applied",
+        "plan_state_expected": "applied",
+        "admissions": 1,
+        "renderer_entries": 1,
+        "applied_bundle": [
+          {
+            "clip_id": "clip_1",
+            "frame_count": 362,
+            "guide_indices": [
+              114,
+              131,
+              264
+            ]
+          },
+          {
+            "clip_id": "clip_2",
+            "frame_count": 192,
+            "guide_indices": [
+              60,
+              96
+            ]
+          }
+        ],
+        "render_inputs_used": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ]
+      }
+    },
+    {
+      "step": "identical_regeneration_keeps_the_digest",
+      "pass": true,
+      "evidence": {
+        "approval_generation": 2,
+        "reuse_samples": 0,
+        "reuse_conditioning_calls": 0
+      }
+    },
+    {
+      "step": "guide_move_misses_the_reuse_digest",
+      "pass": true,
+      "evidence": {
+        "baseline_indices": {
+          "g1": 131,
+          "g2": 176,
+          "g3": 264
+        },
+        "moved_indices": {
+          "g1": 132,
+          "g2": 176,
+          "g3": 264
+        },
+        "cue_changed": {
+          "from": "[G1 @ 5.46 s]",
+          "to": "[G1 @ 5.50 s]"
+        },
+        "moved_samples": 1,
+        "moved_conditioning_calls": 1,
+        "peer_reused": true
+      }
+    },
+    {
+      "step": "empty_media_variant",
+      "pass": true,
+      "evidence": {
+        "frame_counts": {
+          "clip_1": 362,
+          "clip_2": 192
+        },
+        "guide_indices": {
+          "clip_1": [],
+          "clip_2": []
+        },
+        "media_present": false
+      }
+    },
+    {
+      "step": "refusal_spends_no_render_and_writes_nothing",
+      "pass": true,
+      "evidence": {
+        "status": "refused",
+        "plan_state": "refused",
+        "provider_calls": 1,
+        "renderer_entries": 0,
+        "admissions": 0,
+        "record_sha256_unchanged": true
+      }
+    },
+    {
+      "step": "invalid_answer_spends_no_render_and_writes_nothing",
+      "pass": true,
+      "evidence": {
+        "status": "invalid",
+        "plan_state": "invalid",
+        "provider_calls": 1,
+        "renderer_entries": 0,
+        "admissions": 0,
+        "record_sha256_unchanged": true
+      }
+    },
+    {
+      "step": "untyped_prepare_is_refused_before_any_call",
+      "pass": true,
+      "evidence": {
+        "refused": true,
+        "error": "MiniMax H3 Extender: an FL2VA enhancement action must be started from the Prompt Enhancement panel and carry the head revision and the authored-input fingerprint."
+      }
+    },
+    {
+      "step": "browser_prepare",
+      "pass": true,
+      "evidence": {
+        "provider_calls": 1,
+        "renderer_entries": 0,
+        "plan_state": "ready",
+        "status": "ready",
+        "shown_text_matches_descriptor": true
+      }
+    },
+    {
+      "step": "browser_expand_copy_are_side_effect_free",
+      "pass": true,
+      "evidence": {
+        "clipboard_matches_shown_text": true,
+        "expanded_text_unchanged": true,
+        "authored_clips_unchanged": true,
+        "head_unchanged": true,
+        "plan_state": "ready"
+      }
+    },
+    {
+      "step": "browser_approve",
+      "pass": true,
+      "evidence": {
+        "provider_calls": 1,
+        "admissions": 1,
+        "renderer_entries": 1,
+        "decision": "render",
+        "guide_indices": [
+          114,
+          131,
+          264
+        ]
+      }
+    },
+    {
+      "step": "browser_resume",
+      "pass": true,
+      "evidence": {
+        "resume_visible": true,
+        "provider_calls": 1,
+        "admissions": 2,
+        "plan_state": "interrupted",
+        "interrupt": "a real host interrupt after the first committed clip",
+        "provider_calls_after_resume": 1
+      }
+    }
+  ],
+  "counters": {
+    "admissions": 5,
+    "approval_generation": 5,
+    "approval_generations": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "conditioner_calls": 6,
+    "head_revision": 4,
+    "provider_calls": 7,
+    "publications": 5,
+    "renderer_entries": 5,
+    "sampler_calls": 6,
+    "transport_calls": 7
+  },
+  "render_inputs_used": {
+    "per_step": [
+      {
+        "names": [],
+        "step": 0
+      },
+      {
+        "names": [],
+        "step": 1
+      },
+      {
+        "names": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ],
+        "step": 2
+      },
+      {
+        "names": [],
+        "step": 3
+      },
+      {
+        "names": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ],
+        "step": 4
+      },
+      {
+        "names": [],
+        "step": 5
+      },
+      {
+        "names": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ],
+        "step": 6
+      },
+      {
+        "names": [],
+        "step": 7
+      },
+      {
+        "names": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ],
+        "step": 8
+      },
+      {
+        "names": [],
+        "step": 9
+      },
+      {
+        "names": [
+          "audio_context_length",
+          "audio_vae",
+          "bulk_randomize_seeds",
+          "clip",
+          "context_length",
+          "continue_existing_video",
+          "continue_video_resize",
+          "denoise",
+          "export_profile",
+          "height",
+          "kwargs",
+          "megapixels",
+          "model",
+          "ref_image_size",
+          "ref_pack",
+          "refine_denoise",
+          "refine_enabled",
+          "refine_scale",
+          "refine_steps",
+          "refs_json",
+          "resolution_mode",
+          "run_mode",
+          "sampler_name",
+          "scheduler",
+          "sigmas",
+          "steps",
+          "vae",
+          "width"
+        ],
+        "step": 10
+      },
+      {
+        "names": [],
+        "step": 11
+      },
+      {
+        "names": [],
+        "step": 12
+      },
+      {
+        "names": [],
+        "step": 13
+      }
+    ]
+  },
+  "dependency_set": [
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\web\\extender.js",
+      "sha256": "c9ff08054e0891252c2d983c873bb9493903aca04a39333c47ac9c34fb326cc1"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\Workflow\\H3 FL2VA PE test 1 - review first.json",
+      "sha256": "ed8ba448868cef36a98db042ab5fd8d3cb4dd68c8c3e075e69c4d40b0af4678e"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\fl2va_a3_host.py",
+      "sha256": "d8f2731239080d21de5dcb416fd216ab47c16e62420e3e707c7e69f80d18e749"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\browser-lane\\fl2va_a3_lane.mjs",
+      "sha256": "fe58f05d8809391b5f3fbb9535d13291c5f356721d3bb47c7171de9d0f354131"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\browser-lane\\fl2va-a3-lane.test.mjs",
+      "sha256": "85cbe588c32e31641359d512bffbdf5f4c7ebd09cb5cda94ed4cbfc8b0f78333"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\fl2va_host_standin.py",
+      "sha256": "0f01235fb4309f8e8d2d536827304a97dff8bd3f88291da54278f6083d153b8e"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\tests\\fl2va_fixtures.py",
+      "sha256": "a7bc9f8eab8a8566dba4655a0ea8003a29b7891006680ef823f4a03d003882d7"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\extender.py",
+      "sha256": "80e462b10b71ebcf73e10ab46abf0655217e19e27c41eae4d5a70121b1b26e05"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\prompt_enhancement.py",
+      "sha256": "046ac8e6f7d55509268333c0658b28038ff9c54de4bc33ba3c3fcba9f3f30af6"
+    },
+    {
+      "path": "G:\\My-projects\\ComfyUI_MiniMax_H3_Extender\\.harness\\untracked\\worktrees\\ca-03-fl2va-guide-enhancement\\fl2va_engine.py",
+      "sha256": "adb31462f3ae1bb21b955801af7cc870b9e41d8b64908170f774c60c88761335"
+    }
+  ],
+  "unavailable": null,
+  "browser": {
+    "attempted": true,
+    "unavailable": null,
+    "sequence": [
+      {
+        "step": "browser_prepare",
+        "pass": true,
+        "evidence": {
+          "provider_calls": 1,
+          "renderer_entries": 0,
+          "plan_state": "ready",
+          "status": "ready",
+          "shown_text_matches_descriptor": true
+        }
+      },
+      {
+        "step": "browser_expand_copy_are_side_effect_free",
+        "pass": true,
+        "evidence": {
+          "clipboard_matches_shown_text": true,
+          "expanded_text_unchanged": true,
+          "authored_clips_unchanged": true,
+          "head_unchanged": true,
+          "plan_state": "ready"
+        }
+      },
+      {
+        "step": "browser_approve",
+        "pass": true,
+        "evidence": {
+          "provider_calls": 1,
+          "admissions": 1,
+          "renderer_entries": 1,
+          "decision": "render",
+          "guide_indices": [
+            114,
+            131,
+            264
+          ]
+        }
+      },
+      {
+        "step": "browser_resume",
+        "pass": true,
+        "evidence": {
+          "resume_visible": true,
+          "provider_calls": 1,
+          "admissions": 2,
+          "plan_state": "interrupted",
+          "interrupt": "a real host interrupt after the first committed clip",
+          "provider_calls_after_resume": 1
+        }
+      }
+    ]
+  },
+  "ok": true,
+  "browser_ok": true,
+  "defects_observed": []
+}
