@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 // The prompt-enhancement region and the per-card review surface are exercised through the
@@ -583,6 +585,22 @@ async function fixture(options = {}) {
         queue() {
             jsonWidget.beforeQueued?.({ isPartialExecution: false });
             const approval = widget("enhancement_approval").value;
+            const submitted = JSON.parse(jsonWidget.value);
+            jsonWidget.afterQueued({ isPartialExecution: false });
+            return { approval, clips: submitted.clips, payload: submitted };
+        },
+        // The pinned frontend's own serialization order (app-CfkZixD5.js): drain
+        // `beforeQueued`, then await every widget's `serializeValue` (`let n = i.serializeValue
+        // ? await i.serializeValue(e, r) : i.value`), then drain `afterQueued`. The Automatic
+        // FL2VA carrier's typed pair is resolved inside that awaited call, so it is read from
+        // the serializer's answer, not from the native widget value.
+        async queueSerialized() {
+            jsonWidget.beforeQueued?.({ isPartialExecution: false });
+            const approvalWidget = widget("enhancement_approval");
+            const index = node.widgets.indexOf(approvalWidget);
+            const approval = approvalWidget.serializeValue
+                ? await approvalWidget.serializeValue(node, index)
+                : approvalWidget.value;
             const submitted = JSON.parse(jsonWidget.value);
             jsonWidget.afterQueued({ isPartialExecution: false });
             return { approval, clips: submitted.clips, payload: submitted };
@@ -2916,6 +2934,82 @@ test("the four server states render as themselves and Approve is unavailable", a
     assert.equal(f.byNav(APPROVE).disabled, true);
 });
 
+test("the adopted plan state is the closed member, never the raw payload token", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+
+    // A bogus token is reduced to the closed stale member on adoption, not held raw.
+    f.complete(fl2vaPayload({ plan_state: "totally-bogus" }));
+    assert.equal(f.enhancement().planState, "stale");
+
+    // An unknown Automatic member keeps the Automatic family's stale member.
+    f.complete(fl2vaPayload({ plan_state: "automatic-bogus" }));
+    assert.equal(f.enhancement().planState, "automatic-stale");
+
+    // A closed member is adopted as itself.
+    f.complete(fl2vaPayload({ plan_state: "interrupted" }));
+    assert.equal(f.enhancement().planState, "interrupted");
+});
+
+test("an Automatic-mode plan state carries its qualifying prefix and never automatic-ready", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "automatic",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+
+    // A payload stating the unqualified cycle member still lands qualified in the UI.
+    f.complete(fl2vaPayload({ enhancement_mode: "automatic", plan_state: "preparing" }));
+    assert.equal(f.enhancement().planState, "automatic-preparing");
+
+    // There is no `automatic-ready`: the Automatic cycle has no ready arm.
+    f.complete(fl2vaPayload({ enhancement_mode: "automatic", plan_state: "ready" }));
+    assert.equal(f.enhancement().planState, "automatic-stale");
+
+    // An unknown token is a qualified stale member, never a raw token.
+    f.complete(fl2vaPayload({ enhancement_mode: "automatic", plan_state: "mystery" }));
+    assert.equal(f.enhancement().planState, "automatic-stale");
+
+    // A member already carrying its prefix stays itself.
+    f.complete(fl2vaPayload({ enhancement_mode: "automatic", plan_state: "automatic-generating" }));
+    assert.equal(f.enhancement().planState, "automatic-generating");
+
+    // A mode switch re-qualifies the held member instead of exposing it unqualified.
+    const select = f.byNav(MODE);
+    select.value = "review_first";
+    select.dispatch("change");
+    assert.equal(f.enhancement().planState, "generating");
+    select.value = "automatic";
+    select.dispatch("change");
+    assert.equal(f.enhancement().planState, "automatic-generating");
+
+    // The state-route readback adopts through the same normalizer, so a bare member in an
+    // Automatic readback is held qualified as well.
+    f.complete(fl2vaPayload({ enhancement_mode: "automatic", plan_state: "applied" }));
+    assert.equal(f.enhancement().planState, "automatic-applied");
+    f.run(`adoptEnhancementHead(node.__h3Extender, ${JSON.stringify({ plan_state: "preparing", revision: 6 })})`);
+    assert.equal(f.enhancement().planState, "automatic-preparing");
+
+    // The Resume transition also holds Automatic's own member, never the bare one.
+    f.complete(fl2vaPayload({
+        enhancement_mode: "automatic",
+        enhancement_status: "ready",
+        plan_state: "interrupted",
+        snapshot_id: "s".repeat(64),
+        resume_available: true,
+        revision: 5,
+    }));
+    assert.equal(f.enhancement().planState, "automatic-interrupted");
+    f.app.queuePrompt = () => Promise.resolve(true);
+    assert.equal(await f.run("submitEnhancementResume(node, node.__h3Extender)"), true);
+    assert.equal(f.enhancement().planState, "automatic-resuming");
+});
+
 test("Resume is offered only for a recoverable interrupted snapshot and submits the bounded carrier", async () => {
     const f = await fixture({
         generationMode: "fl2va",
@@ -3032,4 +3126,316 @@ test("the JS fingerprint mirror reproduces the backend recipe", async () => {
         f.run("pythonJsonValue({ brief: '中文' })"),
         "{\"brief\":\"\\u4e2d\\u6587\"}",
     );
+});
+
+// ---------------------------------------------------------------- FL2VA submission pair
+//
+// The backend requires the typed revision + fingerprint pair on every FL2VA enhancement
+// submission (`extender.py:7687-7697`) and re-derives the fingerprint from the resolved
+// authored inputs in the same operation (`extender.py:7698`). These tests read the carrier
+// the real node path emits (the prompt-only API copy and the host's awaited
+// `serializeValue`), then hand that exact carrier text to the backend's own grammar and
+// admission rule (`prompt_enhancement.parse_carrier` / `fl2va_submission_verdict`) run from
+// the Python module. The oracle never restates either rule, so a drift between the JS mirror
+// and the backend is a failure here instead of a literal-string mismatch.
+
+const PYTHON = process.env.H3_EXTENDER_PYTHON || process.env.PYTHON || "python";
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+function backendOracle(request) {
+    const script = String.raw`
+import json
+import sys
+from types import SimpleNamespace
+
+import prompt_enhancement as pe
+
+request = json.load(sys.stdin)
+op = request.get("op")
+if op == "fingerprint":
+    digest = pe.fl2va_input_fingerprint(**request["authored"])
+    answer = {"fingerprint": digest, "canonical": pe.fl2va_fingerprint_is_canonical(digest)}
+elif op == "admit":
+    carrier = pe.parse_carrier(request["carrier_text"])
+    revision = carrier.get("revision")
+    fingerprint = carrier.get("fingerprint")
+    record = request.get("record")
+    head = (
+        SimpleNamespace(
+            head_revision=int(record["head_revision"]),
+            fingerprint=str(record["fingerprint"]),
+        )
+        if record
+        else None
+    )
+    answer = {
+        "carrier": dict(carrier),
+        "canonical": pe.fl2va_fingerprint_is_canonical(fingerprint),
+        "matches_recomputed": fingerprint == request.get("recomputed_fingerprint"),
+        "verdict": dict(
+            pe.fl2va_submission_verdict(
+                head, carried_revision=revision, fingerprint=fingerprint
+            )
+        ),
+    }
+else:
+    raise SystemExit("unknown oracle op: " + str(op))
+print(json.dumps(answer))
+`;
+    // A spawn that never started (a transient Windows process-creation failure) is retried
+    // once; a process that ran and failed is a real oracle failure and is reported as one.
+    let result = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        result = spawnSync(PYTHON, ["-c", script], {
+            cwd: REPO_ROOT,
+            input: JSON.stringify(request),
+            encoding: "utf8",
+            env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+        });
+        if (result.status !== null) break;
+    }
+    assert.equal(
+        result.status,
+        0,
+        `the backend oracle failed: ${String(result.stderr || result.error || "")}`,
+    );
+    return JSON.parse(result.stdout);
+}
+
+const FL2VA_BRIEF = "Harbour at dawn — 中文 scene";
+const FL2VA_SYSTEM_PROMPT = "You are a cinematic prompt writer.";
+const FL2VA_MODEL = "example-enhancement-model";
+
+// The authored inputs of the fixture below, in the backend recipe's own member names. The
+// digest these produce is the backend's answer for the same authored inputs, not a constant.
+function fl2vaAuthored(mode) {
+    return {
+        mode,
+        brief: FL2VA_BRIEF,
+        system_prompt: FL2VA_SYSTEM_PROMPT,
+        model: FL2VA_MODEL,
+        clip_ids: ["clip_1"],
+        timing: { clip_1: { frame_count: 362, fps: 24 } },
+        anchors: { clip_1: { first: false, last: false } },
+        guide_rows: {
+            clip_1: [{ guide_id: "g1", frame_asset: HASH_A, frame_idx: 114, timing_mode: "fixed" }],
+        },
+    };
+}
+
+async function fl2vaEnhancementFixture(enhancementMode) {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode,
+        motionContext: false,
+        systemPrompt: FL2VA_SYSTEM_PROMPT,
+        model: FL2VA_MODEL,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+    f.widget("scene_brief").value = FL2VA_BRIEF;
+    return f;
+}
+
+function promptOnlyCarrier(f, index) {
+    return JSON.parse(f.submissions[index].payload.output["7"].inputs.enhancement_approval);
+}
+
+test("an FL2VA Prepare, Regenerate and Automatic carrier carries the pair the backend admits", async () => {
+    const expected = backendOracle({ op: "fingerprint", authored: fl2vaAuthored("review_first") });
+    assert.equal(expected.canonical, true, "the backend's digest is a canonical carrier value");
+
+    const f = await fl2vaEnhancementFixture("review_first");
+    f.runtime().enhancementHead.revision = 3;
+    // The head fingerprint the browser last read, from the backend's own recipe.
+    f.runtime().enhancementHead.fingerprint = expected.fingerprint;
+
+    const admitted = (carrier) => backendOracle({
+        op: "admit",
+        carrier_text: JSON.stringify(carrier),
+        recomputed_fingerprint: expected.fingerprint,
+        record: { head_revision: 3, fingerprint: expected.fingerprint },
+    });
+
+    // Prepare.
+    assert.equal(await f.submit("prepare", "all"), true);
+    assert.equal(f.submissions.length, 1);
+    const prepare = promptOnlyCarrier(f, 0);
+    assert.deepEqual(Object.keys(prepare).sort(), ["fingerprint", "kind", "nonce", "revision", "scope"]);
+    assert.equal(prepare.kind, "prepare");
+    assert.equal(prepare.scope, "all");
+    assert.equal(prepare.revision, 3, "the carrier carries the head revision the browser read");
+    assert.equal(prepare.fingerprint, expected.fingerprint,
+        "the carrier carries the backend's own digest for the authored inputs");
+    let verdict = admitted(prepare);
+    assert.equal(verdict.canonical, true);
+    assert.equal(verdict.matches_recomputed, true);
+    assert.equal(verdict.verdict.kind, "admit");
+    assert.equal(verdict.verdict.advance, false);
+    f.executed("prompt-1");
+
+    // Regenerate all.
+    assert.equal(await f.submit("regenerate", "all"), true);
+    assert.equal(f.submissions.length, 2);
+    const regenerateAll = promptOnlyCarrier(f, 1);
+    assert.deepEqual(Object.keys(regenerateAll).sort(), ["fingerprint", "kind", "nonce", "revision", "scope"]);
+    assert.equal(regenerateAll.kind, "regenerate");
+    assert.equal(regenerateAll.scope, "all");
+    assert.equal(regenerateAll.revision, 3);
+    assert.equal(regenerateAll.fingerprint, expected.fingerprint);
+    verdict = admitted(regenerateAll);
+    assert.equal(verdict.verdict.kind, "admit");
+    f.executed("prompt-2");
+
+    // Per-clip Regenerate.
+    assert.equal(await f.submit("regenerate", "clip_1"), true);
+    assert.equal(f.submissions.length, 3);
+    const regenerateOne = promptOnlyCarrier(f, 2);
+    assert.equal(regenerateOne.kind, "regenerate");
+    assert.equal(regenerateOne.scope, "clip_1");
+    assert.equal(regenerateOne.revision, 3);
+    assert.equal(regenerateOne.fingerprint, expected.fingerprint);
+    verdict = admitted(regenerateOne);
+    assert.equal(verdict.verdict.kind, "admit");
+
+    // Automatic: the host's Queue, whose awaited `serializeValue` is the submission step.
+    const automaticExpected = backendOracle({ op: "fingerprint", authored: fl2vaAuthored("automatic") });
+    const automatic = await fl2vaEnhancementFixture("automatic");
+    automatic.runtime().enhancementHead.revision = 3;
+    const queued = await automatic.queueSerialized();
+    const automaticCarrier = JSON.parse(queued.approval);
+    assert.deepEqual(Object.keys(automaticCarrier).sort(), ["fingerprint", "kind", "revision", "token"]);
+    assert.equal(automaticCarrier.kind, "auto");
+    assert.equal(automaticCarrier.revision, 3);
+    assert.equal(automaticCarrier.fingerprint, automaticExpected.fingerprint);
+    const automaticVerdict = backendOracle({
+        op: "admit",
+        carrier_text: queued.approval,
+        recomputed_fingerprint: automaticExpected.fingerprint,
+        record: { head_revision: 3, fingerprint: automaticExpected.fingerprint },
+    });
+    assert.equal(automaticVerdict.canonical, true);
+    assert.equal(automaticVerdict.matches_recomputed, true);
+    assert.equal(automaticVerdict.verdict.kind, "admit");
+    assert.equal(automaticVerdict.verdict.advance, false);
+    assert.equal(automatic.submissions.length, 0,
+        "an Automatic Run is the host's Queue, never a prompt-only pass");
+
+    // The pair is resolved inside the serializer, not when the Queue starts: an authored edit
+    // between `beforeQueued` and the host's awaited `serializeValue` is what this submission
+    // carries, and it matches the backend's digest for the post-edit inputs.
+    const editedExpected = backendOracle({
+        op: "fingerprint",
+        authored: { ...fl2vaAuthored("automatic"), brief: "The harbour at dusk" },
+    });
+    automatic.jsonWidget.beforeQueued({ isPartialExecution: false });
+    automatic.widget("scene_brief").value = "The harbour at dusk";
+    const approvalWidget = automatic.widget("enhancement_approval");
+    const editedCarrier = JSON.parse(await approvalWidget.serializeValue(
+        automatic.node,
+        automatic.node.widgets.indexOf(approvalWidget),
+    ));
+    automatic.jsonWidget.afterQueued({ isPartialExecution: false });
+    assert.equal(editedCarrier.fingerprint, editedExpected.fingerprint);
+    assert.equal(editedCarrier.revision, 3);
+    const editedVerdict = backendOracle({
+        op: "admit",
+        carrier_text: JSON.stringify(editedCarrier),
+        recomputed_fingerprint: editedExpected.fingerprint,
+        record: { head_revision: 3, fingerprint: editedExpected.fingerprint },
+    });
+    assert.equal(editedVerdict.verdict.kind, "admit");
+});
+
+test("a head moved before admission makes the submitted carrier stale, never silently accepted", async () => {
+    const authored = fl2vaAuthored("review_first");
+    const fingerprintBefore = backendOracle({ op: "fingerprint", authored }).fingerprint;
+    const fingerprintAfter = backendOracle({
+        op: "fingerprint",
+        authored: { ...authored, brief: "The harbour at dusk" },
+    }).fingerprint;
+    assert.match(fingerprintBefore, /^[0-9a-f]{64}$/);
+    assert.match(fingerprintAfter, /^[0-9a-f]{64}$/);
+    assert.notEqual(fingerprintAfter, fingerprintBefore);
+
+    const f = await fl2vaEnhancementFixture("review_first");
+    f.runtime().enhancementHead.revision = 3;
+    f.runtime().enhancementHead.fingerprint = fingerprintBefore;
+
+    // The carrier this submission assembles is current against the head it read.
+    assert.equal(await f.submit("prepare", "all"), true);
+    const current = backendOracle({
+        op: "admit",
+        carrier_text: JSON.stringify(promptOnlyCarrier(f, 0)),
+        recomputed_fingerprint: fingerprintBefore,
+        record: { head_revision: 3, fingerprint: fingerprintBefore },
+    });
+    assert.equal(current.verdict.kind, "admit");
+    f.executed("prompt-1");
+
+    // A concurrent publication advances the head while this submission's POST is in flight:
+    // its carrier was already assembled from revision 3 and the old authored digest.
+    const realQueuePrompt = f.api.queuePrompt;
+    let releasePost;
+    const postGate = new Promise((resolve) => { releasePost = resolve; });
+    let posted = false;
+    f.api.queuePrompt = async (...args) => {
+        posted = true;
+        await postGate;
+        return realQueuePrompt.apply(f.api, args);
+    };
+    const pending = f.submit("prepare", "all");
+    for (let attempt = 0; attempt < 100 && !posted; attempt += 1) await flush();
+    assert.equal(posted, true, "the assembled carrier reached the POST");
+    assert.notEqual(f.runtime().enhancementReservation, null,
+        "the reservation is held across the POST");
+    f.runtime().enhancementHead.revision = 4;
+    f.runtime().enhancementHead.fingerprint = fingerprintAfter;
+    releasePost();
+    assert.equal(await pending, true);
+    f.api.queuePrompt = realQueuePrompt;
+
+    const stale = promptOnlyCarrier(f, 1);
+    assert.equal(stale.revision, 3,
+        "the emitted carrier is not silently re-stamped with the newer revision");
+    assert.equal(stale.fingerprint, fingerprintBefore);
+    const verdict = backendOracle({
+        op: "admit",
+        carrier_text: JSON.stringify(stale),
+        recomputed_fingerprint: fingerprintBefore,
+        record: { head_revision: 4, fingerprint: fingerprintAfter },
+    });
+    assert.equal(verdict.matches_recomputed, true,
+        "the submission's own authored inputs still hash to its carrier");
+    assert.equal(verdict.verdict.kind, "stale",
+        "a moved head refuses the carrier instead of silently accepting it");
+    assert.equal(verdict.verdict.reason, "revision");
+    assert.equal(f.submissions.length, 2, "the stale carrier is submitted once, never retried");
+    assert.equal(f.runtime().enhancementReservation, null,
+        "the reservation is released exactly once");
+});
+
+test("a Ref2VA carrier stays pair-free and an unavailable fingerprint refuses instead of sending an empty pair", async () => {
+    const ref2va = await fixture({ enhancementMode: "review_first", motionContext: false });
+    assert.equal(await ref2va.submit("prepare", "all"), true);
+    const carrierText = ref2va.submissions[0].payload.output["7"].inputs.enhancement_approval;
+    const carrier = JSON.parse(carrierText);
+    assert.deepEqual(Object.keys(carrier), ["kind", "scope", "nonce"],
+        "the Ref2VA envelope keeps its exact shape");
+    assert.equal("revision" in carrier, false, "no empty revision member is added");
+    assert.equal("fingerprint" in carrier, false, "no empty fingerprint member is added");
+    assert.equal(
+        backendOracle({ op: "admit", carrier_text: carrierText }).verdict.kind,
+        "stale",
+        "a pair-free carrier is exactly what the FL2VA admission refuses; Ref2VA never reaches it",
+    );
+
+    // An FL2VA action that cannot compute the authored digest refuses locally: it never
+    // posts a pair-less (or empty-pair) envelope the backend would reject from the queue.
+    const fl2va = await fl2vaEnhancementFixture("review_first");
+    fl2va.context.crypto = {};
+    assert.equal(await fl2va.submit("prepare", "all"), false);
+    assert.equal(fl2va.submissions.length, 0, "no pair-less FL2VA envelope is ever posted");
+    assert.equal(fl2va.runtime().enhancementReservation, null,
+        "the refused action releases its reservation");
+    assert.match(fl2va.noticeText(), /fingerprint/i);
 });

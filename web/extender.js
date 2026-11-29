@@ -6429,7 +6429,13 @@ function adoptEnhancementHead(runtime, payload) {
     const enhancement = enhancementRuntimeState(runtime);
     const planState = payload.plan_state ?? payload.planState;
     if (typeof planState === "string") {
-        enhancement.planState = planState;
+        // The one adoption point normalizes: a status payload and the state-route readback
+        // travel through here, and neither may put a raw token (or an unqualified Automatic
+        // member) into the state the region holds.
+        enhancement.planState = normalizeFl2vaPlanState(
+            planState,
+            normalizeEnhancementMode(enhancement.mode) === "automatic",
+        );
         enhancement.hasPayload = true;
     }
 }
@@ -8350,6 +8356,11 @@ const ENHANCEMENT_PROMPT_ONLY_MISSING_MESSAGE =
     "The prompt-only pass returned no proposal. Queue to try again.";
 const ENHANCEMENT_PROMPT_ONLY_INTERRUPTED_MESSAGE =
     "The prompt-only pass was interrupted. Queue to try again.";
+// The FL2VA typed pair cannot be invented: without the authored-input digest the action is
+// refused locally instead of posting an envelope the backend would refuse before any request.
+const ENHANCEMENT_PAIR_UNAVAILABLE_MESSAGE =
+    "The FL2VA prompt pass needs the current authored-input fingerprint, which this browser "
+    + "could not compute. Reload the page, then try again.";
 
 // A fresh one-shot value per submission. A repeated carrier value would be served from the
 // host's node cache without re-running the Extender, which is exactly the silent-cache-hit
@@ -8364,24 +8375,80 @@ function freshEnhancementNonce() {
 }
 
 // One pure builder per accepted carrier shape (prompt_enhancement.parse_carrier's grammar).
-function enhancementPrepareEnvelope(nonce) {
-    return { kind: "prepare", scope: PROMPT_ONLY_SCOPE_ALL, nonce: String(nonce) };
+//
+// The FL2VA typed pair (the head revision plus the authored-input fingerprint) is the bounded
+// additive extension on the Manual and Automatic envelopes. It is both-or-neither, and a
+// Ref2VA envelope carries neither member at all - not an empty one - so its text stays
+// byte-identical to before this extension.
+function enhancementFl2vaMode(runtime) {
+    return String(runtime?.state?.generation_mode || "ref2va") === "fl2va";
 }
 
-function enhancementRegenerateEnvelope(scope, nonce) {
-    return {
+function enhancementFingerprintIsCanonical(value) {
+    return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function attachEnhancementTypedPair(envelope, pair) {
+    if (!envelope || typeof envelope !== "object" || !pair) return envelope;
+    envelope.revision = pair.revision;
+    envelope.fingerprint = pair.fingerprint;
+    return envelope;
+}
+
+// The async pair one submission carries: the revision is read first, then the authored inputs
+// are hashed, so a head that moved while the digest was computed leaves the carrier behind the
+// head instead of silently adopting the newer revision. `null` means the browser cannot
+// compute the digest (no WebCrypto), and the caller refuses rather than inventing one.
+async function enhancementSubmissionPair(runtime) {
+    const revision = enhancementHeadRevision(runtime);
+    const fingerprint = await enhancementFingerprint(runtime);
+    if (!Number.isInteger(revision) || revision < 0) return null;
+    if (!enhancementFingerprintIsCanonical(fingerprint)) return null;
+    return { revision, fingerprint };
+}
+
+function enhancementPrepareEnvelope(nonce, pair = null) {
+    return attachEnhancementTypedPair(
+        { kind: "prepare", scope: PROMPT_ONLY_SCOPE_ALL, nonce: String(nonce) },
+        pair,
+    );
+}
+
+function enhancementRegenerateEnvelope(scope, nonce, pair = null) {
+    return attachEnhancementTypedPair({
         kind: "regenerate",
         scope: String(scope ?? "").trim() || PROMPT_ONLY_SCOPE_ALL,
         nonce: String(nonce),
-    };
+    }, pair);
 }
 
-function enhancementAutomaticEnvelope(token) {
-    return { kind: "auto", token: String(token) };
+function enhancementAutomaticEnvelope(token, pair = null) {
+    return attachEnhancementTypedPair({ kind: "auto", token: String(token) }, pair);
 }
 
 function enhancementCarrierText(envelope) {
     return JSON.stringify(envelope);
+}
+
+// The Automatic envelope is assembled by the host's own serializer, not by `beforeQueued`:
+// that hook is synchronous, while the FL2VA pair needs the async authored digest. The pending
+// intent is one-shot per Queue, becomes a full carrier inside the approval widget's awaited
+// `serializeValue`, and is cleared by `afterQueued` (and at the start of the next Queue).
+function pendingAutomaticEnhancement(runtime) {
+    const record = runtime?.enhancementPendingAutomatic;
+    return record && typeof record === "object" ? record : null;
+}
+
+function beginAutomaticEnhancementCarrier(runtime, token) {
+    if (!runtime) return null;
+    runtime.enhancementPendingAutomatic = enhancementFl2vaMode(runtime)
+        ? { token: String(token), consumed: false }
+        : null;
+    return runtime.enhancementPendingAutomatic;
+}
+
+function clearAutomaticEnhancementCarrier(runtime) {
+    if (runtime) runtime.enhancementPendingAutomatic = null;
 }
 
 // The per-node in-flight registry: one Map from the transport prompt id to the record of
@@ -8768,14 +8835,20 @@ function normalizeEnhancementStatus(value) {
     return ENHANCEMENT_STATUSES.includes(text) ? text : "";
 }
 
-// One closed plan state: a missing/unknown token is `stale`, never `ready`. Automatic uses
-// only its nine prefixed members and never `automatic-ready`.
-function normalizeFl2vaPlanState(value) {
+// One closed plan state. It returns exactly one member of the closed set, never the raw
+// token: a missing/unknown token is `stale`, never `ready`, and an unknown `automatic-*`
+// token is `automatic-stale`. In Automatic mode an unqualified member gains its qualifying
+// prefix, so the UI can never hold or render an unqualified Automatic state; the Automatic
+// cycle has no `ready` arm, so an unqualified `ready` there is out of set and becomes
+// `automatic-stale`.
+function normalizeFl2vaPlanState(value, automatic = false) {
     const token = String(value ?? "").trim();
     if (!token) return "";
     if (FL2VA_AUTOMATIC_PLAN_STATES.includes(token)) return token;
     if (token.startsWith("automatic-")) return "automatic-stale";
-    return FL2VA_PLAN_STATES.includes(token) ? token : "stale";
+    const base = FL2VA_PLAN_STATES.includes(token) ? token : "stale";
+    if (!automatic) return base;
+    return base === "ready" ? "automatic-stale" : `automatic-${base}`;
 }
 
 function fl2vaPlanStateBase(state) {
@@ -9073,6 +9146,15 @@ function setEnhancementMode(node, runtime, mode) {
     if (next !== previous) invalidatePendingEnhancement(node, runtime, "mode switched");
     const enhancement = enhancementRuntimeState(runtime);
     enhancement.mode = next;
+    // The held plan state is re-qualified for the new mode: the closed cycle member stays the
+    // same, but an Automatic-mode state carries its `automatic-` prefix (and has no `ready`
+    // arm), so a mode switch cannot leave an unqualified member in the UI either.
+    if (enhancement.planState) {
+        enhancement.planState = normalizeFl2vaPlanState(
+            fl2vaPlanStateBase(enhancement.planState),
+            next === "automatic",
+        );
+    }
     if (runtime.enhancementModeSelect && runtime.enhancementModeSelect.value !== next) {
         runtime.enhancementModeSelect.value = next;
     }
@@ -9099,6 +9181,8 @@ function clearEnhancementUi(node, runtime) {
     runtime.enhancementSupersededIdentities = new Set();
     runtime.enhancementSettledIdentities = new Set();
     runtime.enhancementPromptOnlyIdentities = new Set();
+    // A region turned Off has no pending Automatic carrier to serialize.
+    clearAutomaticEnhancementCarrier(runtime);
     clearDeferredPromptOnlyActions(runtime);
     const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
     if (approvalWidget) approvalWidget.value = "";
@@ -9121,9 +9205,12 @@ function markEnhancementChanged(runtime, category) {
     const label = capEnhancementText(category, 40).trim() || "inputs changed";
     enhancement.status = "changed";
     if (runtime?.state?.generation_mode === "fl2va" && enhancement.planState) {
-        enhancement.planState = String(enhancement.planState).startsWith("automatic-")
-            ? "automatic-stale"
-            : "stale";
+        // The mode decides the family: an Automatic edit is stale in Automatic's own cycle,
+        // so the held state can never fall back to an unqualified member.
+        enhancement.planState = normalizeFl2vaPlanState(
+            "stale",
+            normalizeEnhancementMode(enhancement.mode) === "automatic",
+        );
     }
     enhancement.applied = false;
     enhancement.superseded = false;
@@ -9571,7 +9658,13 @@ function publishEnhancementPayload(runtime, info) {
     // The typed FL2VA display half. A payload without it (every Ref2VA payload) clears the
     // rows, so a clip outside the current proposal can never keep a stale label.
     enhancement.clips = normalizeEnhancementClipRows(info.enhancement_clips ?? info.enhancementClips);
-    enhancement.planState = normalizeFl2vaPlanState(info.plan_state ?? info.planState);
+    // The plan state is normalized for this payload's own mode (an Automatic payload can
+    // never leave an unqualified member in the held state); `adoptEnhancementHead` below
+    // applies the same closed normalizer on its own path.
+    enhancement.planState = normalizeFl2vaPlanState(
+        info.plan_state ?? info.planState,
+        normalizeEnhancementMode(enhancement.mode) === "automatic",
+    );
     const reasonClass = String(info.reason_class ?? info.reasonClass ?? "");
     enhancement.reasonClass = reasonClass;
     enhancement.previousProposal = normalizePreviousProposal(
@@ -9932,7 +10025,10 @@ async function submitEnhancementResume(node, runtime) {
     });
     enhancement.submission = "approve";
     enhancement.status = "generating";
-    enhancement.planState = "resuming";
+    enhancement.planState = normalizeFl2vaPlanState(
+        "resuming",
+        normalizeEnhancementMode(enhancement.mode) === "automatic",
+    );
     enhancement.message = "";
     approvalWidget.value = carrier;
     paintEnhancementRegion(node, runtime);
@@ -9953,7 +10049,10 @@ async function submitEnhancementResume(node, runtime) {
     }
     if (!accepted) {
         enhancement.submission = "";
-        enhancement.planState = "interrupted";
+        enhancement.planState = normalizeFl2vaPlanState(
+            "interrupted",
+            normalizeEnhancementMode(enhancement.mode) === "automatic",
+        );
         enhancement.status = "ready";
         enhancement.message = capEnhancementText(failure, ENHANCEMENT_MESSAGE_LIMIT);
         if (restorePendingSeedAdmission(runtime)) updateHidden(node, runtime);
@@ -10083,6 +10182,8 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     }
     // Every submission gets its own one-shot identity; a retry never reuses one.
     const nonce = freshEnhancementNonce();
+    // The typed pair is only for FL2VA: a Ref2VA envelope keeps exactly its three members.
+    const typedPair = enhancementFl2vaMode(runtime);
     const envelope = actionKind === "prepare"
         ? enhancementPrepareEnvelope(nonce)
         : enhancementRegenerateEnvelope(scope, nonce);
@@ -10106,7 +10207,7 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     // an outstanding render admission of an ordinary submission.
     rememberPromptOnlyEnhancementIdentity(runtime, nonce);
 
-    // Everything from the serializer wait through the POST is one guarded region: the
+    // Everything from the authored-digest wait through the POST is one guarded region: the
     // reservation is released on every exit path — including a throw in the copy assembly
     // (for example a non-JSON-serializable serialized output) and a serializer that never
     // settles — so no failure can leave Prepare, Regenerate and Approve disabled forever.
@@ -10114,29 +10215,46 @@ async function submitPromptOnlyAction(node, runtime, kind, scope) {
     let submitted = null;
     let failure = "";
     try {
-        copy = await awaitBoundedSerializerCopy(
-            promptOnlyApiCopy(node, enhancementCarrierText(envelope)),
-        );
-        // Retired while the host serialized: the user has already changed the inputs, so the
-        // stale copy is never posted. The invalidation released this reservation.
-        if (enhancementReservation(runtime) !== reservation) return false;
-        if (copy.error) {
-            failure = String(copy.error);
-        } else {
-            enhancement.message = "";
-            try {
-                submitted = await client.queuePrompt(
-                    0,
-                    { output: copy.output, workflow: copy.workflow },
-                    { partialExecutionTargets: [PROMPT_ONLY_SINK_ID] },
-                );
-            } catch (_) {
-                submitted = null;
-            }
-            // Retired while the POST was in flight: the host may already be executing it, so
-            // the returned prompt id is dropped here and its nonce stays retired. Nothing is
-            // bound.
+        // The FL2VA pair is resolved here, inside the reserved region: the reservation is
+        // already held, so a second click or an Approve during the digest await starts
+        // nothing, and a retirement during the await has released it (the stale action then
+        // returns without serializing or posting). The revision is read as the action begins
+        // and the authored inputs are hashed in the same call, so the pair describes this one
+        // submission and a head that moves mid-assembly leaves the carrier behind it.
+        if (typedPair) {
+            const pair = await enhancementSubmissionPair(runtime);
             if (enhancementReservation(runtime) !== reservation) return false;
+            if (!pair) {
+                failure = ENHANCEMENT_PAIR_UNAVAILABLE_MESSAGE;
+            } else {
+                attachEnhancementTypedPair(envelope, pair);
+            }
+        }
+        if (!failure) {
+            copy = await awaitBoundedSerializerCopy(
+                promptOnlyApiCopy(node, enhancementCarrierText(envelope)),
+            );
+            // Retired while the host serialized: the user has already changed the inputs, so
+            // the stale copy is never posted. The invalidation released this reservation.
+            if (enhancementReservation(runtime) !== reservation) return false;
+            if (copy.error) {
+                failure = String(copy.error);
+            } else {
+                enhancement.message = "";
+                try {
+                    submitted = await client.queuePrompt(
+                        0,
+                        { output: copy.output, workflow: copy.workflow },
+                        { partialExecutionTargets: [PROMPT_ONLY_SINK_ID] },
+                    );
+                } catch (_) {
+                    submitted = null;
+                }
+                // Retired while the POST was in flight: the host may already be executing it,
+                // so the returned prompt id is dropped here and its nonce stays retired.
+                // Nothing is bound.
+                if (enhancementReservation(runtime) !== reservation) return false;
+            }
         }
     } catch (_) {
         // A throw outside the serializer's own inner guard is still a bounded submission
@@ -11087,6 +11205,9 @@ function buildUi(node) {
         seedAdmissions: [],
         // The one-shot reservation taken before the prompt-only serializer is awaited.
         enhancementReservation: null,
+        // The one-shot Automatic intent whose FL2VA typed pair is resolved by the host's
+        // awaited `serializeValue`; never persisted, cleared with the submission.
+        enhancementPendingAutomatic: null,
         enhancementNode: node,
         refineSettingsOpen: initialRefineSettingsOpen,
         refineScaleInput,
@@ -11224,6 +11345,39 @@ function buildUi(node) {
         return raw && typeof raw.then === "function" ? raw.then(attach) : attach(raw);
     };
 
+    // The Automatic FL2VA carrier's typed pair is resolved by the host's own serializer: the
+    // pinned frontend awaits every widget's `serializeValue` before it posts (`app-CfkZixD5.js`:
+    // `let n = i.serializeValue ? await i.serializeValue(e, r) : i.value`). `beforeQueued` is
+    // synchronous, so it can only mint the one-shot token and record the intent; the pair is
+    // awaited here, inside the submission the host is already serializing. A Ref2VA run and
+    // every ordinary Queue return the native value unchanged.
+    if (enhancementApprovalWidget) {
+        const previousApprovalSerializeValue = enhancementApprovalWidget.serializeValue;
+        enhancementApprovalWidget.serializeValue = function (...args) {
+            const nativeValue = previousApprovalSerializeValue
+                ? previousApprovalSerializeValue.apply(this, args)
+                : this.value;
+            const pending = pendingAutomaticEnhancement(runtime);
+            if (!pending || pending.consumed) return nativeValue;
+            pending.consumed = true;
+            return enhancementSubmissionPair(runtime).then((pair) => {
+                if (!pair) {
+                    // Never post an empty pair: the backend refuses a pair-less FL2VA action
+                    // before any request, so the region states the bounded reason instead.
+                    enhancementRuntimeState(runtime).message = capEnhancementText(
+                        ENHANCEMENT_PAIR_UNAVAILABLE_MESSAGE,
+                        ENHANCEMENT_MESSAGE_LIMIT,
+                    );
+                    paintEnhancementRegion(node, runtime);
+                    return String(nativeValue ?? "");
+                }
+                return enhancementCarrierText(
+                    enhancementAutomaticEnvelope(pending.token, pair),
+                );
+            });
+        };
+    }
+
     // One deliberate Automatic Run carries a fresh token in the native carrier. The host
     // drains beforeQueued immediately before it serializes this submission, so the value
     // can only ever belong to the submission being serialized; the afterQueued clear below
@@ -11238,11 +11392,14 @@ function buildUi(node) {
         const enhancement = enhancementRuntimeState(runtime);
         const mode = currentEnhancementMode(node, runtime);
         const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
+        // One Automatic intent per Queue, and never one inherited from an earlier submission.
+        clearAutomaticEnhancementCarrier(runtime);
         if (mode === "automatic" && approvalWidget) {
             const token = freshEnhancementNonce();
             approvalWidget.value = enhancementCarrierText(enhancementAutomaticEnvelope(token));
             rememberEnhancementIdentity(runtime, token);
             enhancement.submission = "auto";
+            beginAutomaticEnhancementCarrier(runtime, token);
         }
         runtime.seedAdmissionPrepared = false;
         const submission = String(enhancement.submission || "");
@@ -11269,6 +11426,9 @@ function buildUi(node) {
     const oldAfterQueued = jsonWidget.afterQueued;
     jsonWidget.afterQueued = function (...args) {
         oldAfterQueued?.apply(this, args);
+        // The Automatic intent is one-shot: this submission has been serialized and posted
+        // (or its POST has failed), so a later Queue can never reuse its token or its pair.
+        clearAutomaticEnhancementCarrier(runtime);
         // Prompt enhancement (F22): classify THIS submission from the one-shot intent,
         // never from the enhancement_approval widget (the approval's finally-clear may
         // run before or after this hook). The predicate is the server's own: mode plus
