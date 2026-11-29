@@ -4,8 +4,17 @@ This module is the single authoritative, import-clean contract for prompt
 enhancement: the mode vocabulary and typed errors, the scene/request and proposal
 data model, the immutable base fingerprint, the persisted per-component digest
 record, the coverage set and proposal identity, the coverage-expansion merge, the
-approval comparison with sanitized change categories, and the bounded, atomically
-written, owner-scoped proposal record store.
+approval comparison with sanitized change categories, the bounded, atomically
+written, owner-scoped proposal record store, and - for FL2VA - the distinct
+versioned head record, its one non-evictable per-owner transaction and the pure
+revision/admission transitions behind the working-state arrival channel.
+
+The FL2VA record's ``project_token`` is a server-minted opaque binding: the backend
+mints it once when an execution first creates the record and the browser only learns
+it from the server's readback.  It is deliberately **not** an authentication claim -
+ComfyUI has no per-user authentication, so the token binds *project/session
+continuity* from server state only.  A caller-supplied owner or project string is
+never treated as proof of ownership.
 
 The online provider adapter is the single external boundary of this module: one
 bounded HTTPS POST to a fixed Chat Completions destination, with the credential read
@@ -23,12 +32,15 @@ no environment read, no file I/O.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import math
 import os
 import re
+import secrets
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -124,11 +136,86 @@ PLACEHOLDER_PATTERN = re.compile(
 ANGLE_TAG_PATTERN = re.compile(r"<[^<>]*>")
 DECLARED_ANGLE_TAG_PATTERN = re.compile(r"<(?:Picture|Video|Audio)\s+(\d+)>", re.IGNORECASE)
 
+# The FL2VA head record: a distinct, versioned store beside the Ref2VA proposal file.
+# ``FL2VA_RECORD_KEEP`` is the same newest-wins ring depth the proposal store uses, and
+# ``FL2VA_RECORD_MAX_BYTES`` bounds one payload exactly like ``PROPOSAL_MAX_BYTES``.
+# ``FL2VA_ACTION_STATES`` is the persisted subset of the closed plan-state set (the
+# view-derived members are never persisted); ``FL2VA_PLAN_STATES`` is the whole closed set
+# the typed contract declares, and ``FL2VA_AUTOMATIC_PLAN_STATES`` is the same set with the
+# ``automatic-`` prefix and deliberately **no** ``automatic-ready`` member.
+FL2VA_RECORD_SCHEMA = 1
+FL2VA_RECORD_SUFFIX = ".fl2va.json"
+FL2VA_RECORD_KEEP = 2
+FL2VA_RECORD_MAX_BYTES = 2_000_000
+FL2VA_ACTION_STATES = (
+    "idle",
+    "preparing",
+    "ready",
+    "generating",
+    "applied",
+    "interrupted",
+    "stale",
+)
+FL2VA_PLAN_STATES = (
+    "idle",
+    "preparing",
+    "ready",
+    "refused",
+    "invalid",
+    "generating",
+    "applied",
+    "interrupted",
+    "stale",
+    "resuming",
+)
+FL2VA_AUTOMATIC_PLAN_STATES = tuple(
+    f"automatic-{name}"
+    for name in (
+        "preparing",
+        "refused",
+        "invalid",
+        "generating",
+        "applied",
+        "interrupted",
+        "idle",
+        "stale",
+        "resuming",
+    )
+)
+MAX_PROCESSED_REQUEST_IDS = 8
+
+# The one non-evictable arrival/commit arbiter.  The lease file is a sibling of the
+# record, created ``O_CREAT|O_EXCL`` and carrying the holder PID plus a lease timestamp;
+# a second entrant polls to a bounded deadline and then refuses with a named ``busy``
+# outcome, so it never waits forever and never proceeds unlocked.  A lock is taken over
+# only when its recorded PID is provably not alive.
+FL2VA_LOCK_SUFFIX = ".fl2va.lock"
+FL2VA_LOCK_WAIT_SECONDS = 2.0
+FL2VA_LOCK_POLL_SECONDS = 0.01
+FL2VA_FINGERPRINT_VERSION = 1
+
+# The FL2VA approval generation and the head revision are small integers; the token is an
+# opaque server-minted binding (32 hex characters) and the runtime identity is a sha256.
+FL2VA_PROJECT_TOKEN_BYTES = 16
+_FL2VA_APPLIED_KEYS = ("image_id", "frame_idx")
+_FL2VA_GUIDE_KEYS = ("guide_id", "frame_asset", "authored_frame_idx", "timing_mode")
+_FL2VA_ENTRY_KEYS = (
+    "clip_id",
+    "prompt",
+    "guides",
+    "frame_count",
+    "guide_frames",
+)
+_MISSING = object()
+
 # Closed grammar of the one-shot ``enhancement_approval`` carrier envelope.  A carrier is
 # either empty (an ordinary cacheable submission), a current proposal identity (an approved
 # Manual render), an Automatic Run token, or exactly one Manual prompt-only action.  Every
 # other non-empty value is a named configuration refusal; the bounds below keep a hand-edited
-# widget value from becoming an unbounded message or a provider request.
+# widget value from becoming an unbounded message or a provider request.  The FL2VA typed
+# pair (``revision`` + ``fingerprint``) is a bounded additive extension of exactly these
+# kinds: it is accepted as a both-or-neither pair on a Manual and an Automatic envelope and
+# never becomes a new member any other value may invent.
 CARRIER_KINDS = ("prepare", "regenerate", "auto")
 SCOPE_ALL = "all"
 MAX_CARRIER_CHARS = 4096
@@ -246,6 +333,22 @@ class InvalidResponse(ValidationError):
 
     def __init__(self, message: Any, category: Any = "response") -> None:
         super().__init__(category, message)
+
+
+class Fl2vaHeadBusy(EnhancementError):
+    """The per-owner FL2VA head transaction is held by another arrival.
+
+    Raised by :func:`_fl2va_head_transaction` when the bounded wait elapses: the caller
+    answers a named ``busy`` outcome and writes nothing, so a second arrival can never
+    proceed unlocked.  The category is ``busy`` and the message is fixed text.
+    """
+
+    def __init__(self, message: Any = None) -> None:
+        super().__init__(
+            "busy",
+            message
+            or "Another FL2VA enhancement action is in progress for this project. Try again.",
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -409,6 +512,79 @@ class FL2VAProposal:
     entries: tuple[ProposalEntry, ...]
     guide_frames: Mapping[str, tuple[tuple[str, int], ...]]
     answer: FL2VAAnswer
+
+
+@dataclass(frozen=True)
+class Fl2vaGuideEntry:
+    """The immutable per-guide member of one accepted FL2VA proposal entry.
+
+    ``guide_id`` is the stable opaque row identity (unique only within its clip),
+    ``frame_asset`` is the guide image's content identity under the same convention
+    :attr:`RequestImage.asset_id` already uses (never a path, URL or filename),
+    ``authored_frame_idx`` is the authored integer exactly as persisted (it may be negative
+    and is never rewritten by a render) and ``timing_mode`` is one of
+    :data:`GUIDE_TIMING_MODES`.  A proposer value never becomes an authored value here.
+    """
+
+    guide_id: str
+    frame_asset: str
+    authored_frame_idx: Any
+    timing_mode: str
+
+
+@dataclass(frozen=True)
+class Fl2vaEntry:
+    """One immutable published FL2VA proposal entry for one clip.
+
+    ``prompt`` is the composed final text the conditioner consumes, ``guides`` is the ordered
+    authored row list in card order, ``frame_count`` is the aligned integer timing authority
+    the proposal was validated against, and ``guide_frames`` is the ordered
+    ``(guide_id, resolved_index)`` map the schedule pass resolved - published in the same
+    atomic write as the text, so no reader can ever see the text without its indices.
+    """
+
+    clip_id: str
+    prompt: str
+    guides: tuple[Fl2vaGuideEntry, ...]
+    frame_count: int
+    guide_frames: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class Fl2vaRecord:
+    """The owner-scoped FL2VA head: the only authority over publication and admission.
+
+    ``project_token`` is the server-minted opaque binding (minted once, when an execution
+    first creates the record) and ``head_revision`` is monotonic, persisted in the same
+    atomic write as the state it accompanies.  ``last_declaration_seq`` is the persisted
+    freshness fence of the arrival channel (a declaration whose ``seq`` is not greater is a
+    replay/stale arrival and writes nothing), ``processed_request_ids`` is the bounded
+    submission replay ring (newest last, at most :data:`MAX_PROCESSED_REQUEST_IDS`) and
+    ``applied`` is a non-authoritative display mirror of the committed applied frames - the
+    authoritative applied frame lives in the FL2VA manifest segment descriptor.
+    ``snapshot`` stays ``None`` until the resume snapshot is written.
+    """
+
+    schema: int
+    mode: str
+    schema_id: str
+    project_token: str
+    head_revision: int
+    record_identity: str
+    approval_generation: int
+    action_state: str
+    fingerprint: str
+    coverage: tuple[str, ...]
+    entries: tuple[Fl2vaEntry, ...]
+    applied: Mapping[str, Mapping[str, Mapping[str, Any]]]
+    snapshot: Mapping | None
+    processed_request_ids: tuple[str, ...]
+    last_declaration_seq: int
+
+    @property
+    def identity(self) -> str:
+        """The record identity under the name the read-only UI payload already reads."""
+        return self.record_identity
 
 
 # --------------------------------------------------------------------------------------
@@ -880,6 +1056,51 @@ def _carrier_member(value, limit: int, label: str) -> str:
     return value
 
 
+def _carrier_revision(value):
+    """The FL2VA carried head revision: a JSON integer ``>= 0``, never a boolean or string."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigurationError(
+            "carrier",
+            "The enhancement approval envelope carries a revision that is not a "
+            "non-negative integer.",
+        )
+    return value
+
+
+def _carrier_fingerprint(value):
+    """The FL2VA carried authored-input fingerprint: exactly 64 lowercase hex characters."""
+    if not fl2va_fingerprint_is_canonical(value):
+        raise ConfigurationError(
+            "carrier",
+            "The enhancement approval envelope carries a fingerprint that is not a canonical "
+            "64-character digest.",
+        )
+    return value
+
+
+def _carrier_typed_pair(payload):
+    """The bounded FL2VA ``revision``/``fingerprint`` pair: both or neither.
+
+    Returns ``{}`` when neither member is present and ``{"revision": int, "fingerprint": str}``
+    when both are.  A partial pair, and every wrong-typed member, is a bounded
+    ``ConfigurationError("carrier", ...)`` whose message never echoes the value.
+    """
+    revision = payload.get("revision", _MISSING)
+    fingerprint = payload.get("fingerprint", _MISSING)
+    if revision is _MISSING and fingerprint is _MISSING:
+        return {}
+    if revision is _MISSING or fingerprint is _MISSING:
+        raise ConfigurationError(
+            "carrier",
+            "The enhancement approval envelope carries only one of revision and fingerprint; "
+            "the pair is both or neither.",
+        )
+    return {
+        "revision": _carrier_revision(revision),
+        "fingerprint": _carrier_fingerprint(fingerprint),
+    }
+
+
 def parse_carrier(value) -> Mapping[str, str]:
     """Parse the one-shot ``enhancement_approval`` carrier into its closed-set shape.
 
@@ -889,6 +1110,13 @@ def parse_carrier(value) -> Mapping[str, str]:
     Automatic Run, and ``{"kind": "prepare"|"regenerate", "scope": ..., "nonce": ...}`` for
     the Manual prompt-only action.  Every other non-empty value is refused as a bounded
     ``ConfigurationError("carrier", ...)`` whose message never echoes the value.
+
+    The FL2VA typed pair is the one bounded additive extension: a Manual or an Automatic
+    envelope may additionally carry ``revision`` (a JSON integer ``>= 0``) together with
+    ``fingerprint`` (a canonical 64-hex digest), and a partial pair is refused.  The
+    ``approval`` shape stays exactly the naked digest, because its revision/record-identity/
+    approval-generation binding lives inside the opaque token itself; a Ref2VA request sends
+    neither member, so its carrier behaviour is unchanged.
 
     This is usable from the Extender's lazy hook: it reads no environment, writes no file,
     makes no provider call, and a JSON-decodable but semantically unknown value can only
@@ -922,28 +1150,33 @@ def parse_carrier(value) -> Mapping[str, str]:
         raise ConfigurationError(
             "carrier", "The enhancement approval envelope names an unrecognised action."
         )
+    pair = _carrier_typed_pair(payload)
     if kind == "auto":
-        if set(payload) - {"kind", "token"}:
+        if set(payload) - {"kind", "token", "revision", "fingerprint"}:
             raise ConfigurationError(
                 "carrier", "The Automatic enhancement envelope carries an unexpected member."
             )
-        return {
+        parsed = {
             "kind": "auto",
             "token": _carrier_member(
                 payload.get("token"), MAX_CARRIER_TOKEN_CHARS, "Automatic run token"
             ),
         }
-    if set(payload) - {"kind", "scope", "nonce"}:
+        parsed.update(pair)
+        return parsed
+    if set(payload) - {"kind", "scope", "nonce", "revision", "fingerprint"}:
         raise ConfigurationError(
             "carrier",
-            "The Manual enhancement envelope carries a member outside its kind, scope and "
-            "nonce.",
+            "The Manual enhancement envelope carries a member outside its kind, scope, "
+            "nonce, revision and fingerprint.",
         )
-    return {
+    parsed = {
         "kind": kind,
         "scope": _carrier_member(payload.get("scope"), MAX_CARRIER_SCOPE_CHARS, "action scope"),
         "nonce": _carrier_member(payload.get("nonce"), MAX_CARRIER_TOKEN_CHARS, "action nonce"),
     }
+    parsed.update(pair)
+    return parsed
 
 
 def _record_identity(record) -> str | None:
@@ -1230,6 +1463,793 @@ def publish_proposal(cache_root, owner, proposal, *, expected_identity) -> bool:
         return False
     write_proposal(cache_root, owner, proposal)
     return True
+
+
+# --------------------------------------------------------------------------------------
+# FL2VA head record: distinct store, one non-evictable transaction, pure transitions
+# --------------------------------------------------------------------------------------
+def fl2va_record_path(cache_root, owner) -> Path:
+    """``<cache_root>/prompt_enhancement/<owner-stem>.fl2va.json``.
+
+    Same owner-scoped directory as the Ref2VA proposal record and a distinct file, so the
+    two modes never read each other and an FL2VA approval can never admit a Ref2VA render.
+    """
+    return proposal_root(cache_root) / (record_stem(owner) + FL2VA_RECORD_SUFFIX)
+
+
+def fl2va_fingerprint_is_canonical(value) -> bool:
+    """Exactly 64 lowercase hex characters, nothing else.
+
+    A hex-shaped string is not enough: the declaration route validates this shape, and the
+    execution path *recomputes* the fingerprint from the resolved authored inputs and
+    compares it with the submitted value inside the same operation, so a shape-valid but
+    wrong fingerprint is refused as stale instead of trusted.
+    """
+    if not isinstance(value, str) or len(value) != _DIGEST_CHARS:
+        return False
+    return all(character in _HEX_DIGITS for character in value)
+
+
+def _fl2va_recipe_index(value):
+    """One authored integer in the fingerprint recipe: never coerced from text or a float.
+
+    A numeric string and a float are recorded as a tagged pair, so a caller that passes
+    ``"131"`` or ``131.0`` can never produce the digest of the integer ``131``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return ["not-an-integer", _text(value)]
+    return value
+
+
+def _fl2va_recipe_anchor(value) -> dict:
+    """One clip's First/Last presence flags from a mapping, a sequence or an attribute pair."""
+    if isinstance(value, Mapping):
+        return {"first": bool(value.get("first")), "last": bool(value.get("last"))}
+    if isinstance(value, str):
+        return {"first": "first" in value, "last": "last" in value}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {"first": "first" in value, "last": "last" in value}
+    return {
+        "first": bool(getattr(value, "first", False)),
+        "last": bool(getattr(value, "last", False)),
+    }
+
+
+def fl2va_input_fingerprint(
+    *, mode, brief, system_prompt, model, clip_ids, timing, anchors, guide_rows
+) -> str:
+    """The **one** authored-input fingerprint recipe (the FL2VA base fingerprint).
+
+    sha256 over the canonical JSON (sorted keys, compact separators, ASCII) of a versioned
+    mapping that covers exactly the authored values a proposal depends on: the enhancement
+    mode, the brief, the system instructions/model, the ordered clip ids, each clip's aligned
+    integer timing, the role-bound First/Last presence and the ordered guide rows with their
+    ownership and authored indices.
+
+    It excludes seeds, validation/lock state, generated prompts, the proposal identity, the
+    approval generation and every render/cache transient, so a reformat that changes no
+    authored value cannot advance the head.  The canonical form covers ``frame_count`` (the
+    aligned authority) and never a raw duration, so ``15.00`` and ``15.01`` seconds produce
+    the same digest while a numeric string never stands in for an integer.
+    """
+    timing_view = {}
+    for clip_id in (clip_ids or ()):
+        key = _text(clip_id)
+        value = timing.get(key) if isinstance(timing, Mapping) else None
+        fields = value if isinstance(value, Mapping) else {}
+        timing_view[key] = {
+            "frame_count": _fl2va_recipe_index(fields.get("frame_count", 0)),
+            "fps": _fl2va_recipe_index(fields.get("fps", FPS)),
+        }
+    anchor_view = {}
+    for clip_id in (clip_ids or ()):
+        key = _text(clip_id)
+        value = anchors.get(key) if isinstance(anchors, Mapping) else None
+        anchor_view[key] = _fl2va_recipe_anchor(value) if value is not None else {
+            "first": False,
+            "last": False,
+        }
+    guide_view = {}
+    for clip_id in (clip_ids or ()):
+        key = _text(clip_id)
+        value = guide_rows.get(key) if isinstance(guide_rows, Mapping) else None
+        guide_view[key] = [
+            [
+                row.guide_id,
+                row.frame_asset,
+                _fl2va_recipe_index(row.frame_idx),
+                row.timing_mode,
+            ]
+            for row in _guide_rows(value)
+        ]
+    payload = {
+        "v": FL2VA_FINGERPRINT_VERSION,
+        "mode": normalize_mode(mode),
+        "brief": normalize_brief(brief),
+        "system_prompt": _text(system_prompt),
+        "model": _text(model),
+        "clip_ids": [_text(item) for item in (clip_ids or ())],
+        "timing": timing_view,
+        "anchors": anchor_view,
+        "guides": guide_view,
+    }
+    return _digest(payload)
+
+
+def _fl2va_guide_payload(guide) -> dict:
+    return {
+        "guide_id": _text(getattr(guide, "guide_id", "")),
+        "frame_asset": _text(getattr(guide, "frame_asset", "")),
+        "authored_frame_idx": getattr(guide, "authored_frame_idx", None),
+        "timing_mode": _text(getattr(guide, "timing_mode", "")),
+    }
+
+
+def _fl2va_entry_payload(entry) -> dict:
+    return {
+        "clip_id": _text(getattr(entry, "clip_id", "")),
+        "prompt": _text(getattr(entry, "prompt", "")),
+        "guides": [_fl2va_guide_payload(guide) for guide in (getattr(entry, "guides", ()) or ())],
+        "frame_count": _int_value(getattr(entry, "frame_count", 0)),
+        "guide_frames": [
+            [_text(pair[0]), _int_value(pair[1])]
+            for pair in (getattr(entry, "guide_frames", ()) or ())
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ],
+    }
+
+
+def fl2va_record_identity(
+    *, schema, mode, schema_id, head_revision, fingerprint, coverage, entries
+) -> str:
+    """sha256 over the canonical JSON of exactly the published-content members.
+
+    ``entries`` may be :class:`Fl2vaEntry` values or the plain mapping form the record
+    payload stores; both normalize to the same canonical entry shape, so the writer and the
+    tolerant reader compute one identity from one recipe.
+    """
+    payload = {
+        "v": FL2VA_RECORD_SCHEMA,
+        "schema": _int_value(schema),
+        "mode": _text(mode),
+        "schema_id": _text(schema_id),
+        "head_revision": _int_value(head_revision),
+        "fingerprint": _text(fingerprint),
+        "coverage": [_text(item) for item in (coverage or ())],
+        "entries": [
+            entry if isinstance(entry, Mapping) else _fl2va_entry_payload(entry)
+            for entry in (entries or ())
+        ],
+    }
+    return _digest(payload)
+
+
+def _fl2va_payload(record) -> dict:
+    """The canonical record payload: no timestamp, no runtime digest, deterministic bytes."""
+    return {
+        "schema": FL2VA_RECORD_SCHEMA,
+        "mode": _text(record.mode),
+        "schema_id": _text(record.schema_id),
+        "project_token": _text(record.project_token),
+        "head_revision": _int_value(record.head_revision),
+        "record_identity": _text(record.record_identity),
+        "approval_generation": _int_value(record.approval_generation),
+        "action_state": _text(record.action_state),
+        "fingerprint": _text(record.fingerprint),
+        "coverage": [_text(item) for item in (record.coverage or ())],
+        "entries": [_fl2va_entry_payload(entry) for entry in (record.entries or ())],
+        "applied": _jsonable(dict(record.applied or {})),
+        "snapshot": _jsonable(dict(record.snapshot)) if isinstance(record.snapshot, Mapping) else None,
+        "processed_request_ids": [_text(item) for item in (record.processed_request_ids or ())],
+        "last_declaration_seq": _int_value(record.last_declaration_seq),
+    }
+
+
+def _fl2va_ring_files(root: Path, stem: str) -> list:
+    """``(index, path)`` for the ``<stem>.fl2va.<n>.json`` history ring."""
+    prefix = stem + FL2VA_RECORD_SUFFIX[:-len(".json")] + "."
+    found = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return found
+    for name in names:
+        if not name.startswith(prefix) or not name.endswith(_RECORD_SUFFIX):
+            continue
+        middle = name[len(prefix): -len(_RECORD_SUFFIX)]
+        if middle.isdigit():
+            found.append((int(middle), root / name))
+    return found
+
+
+def _rotate_fl2va_records(root: Path, stem: str, keep: int) -> None:
+    """Shift the newest-wins FL2VA ring so at most ``keep`` records remain after a write."""
+    base = stem + FL2VA_RECORD_SUFFIX[:-len(".json")]
+    for index, path in sorted(_fl2va_ring_files(root, stem), reverse=True):
+        if index + 1 >= keep:
+            _unlink_quietly(path)
+        else:
+            os.replace(path, root / f"{base}.{index + 1}{_RECORD_SUFFIX}")
+    newest = root / (stem + FL2VA_RECORD_SUFFIX)
+    if keep <= 1:
+        _unlink_quietly(newest)
+    elif newest.exists():
+        os.replace(newest, root / f"{base}.1{_RECORD_SUFFIX}")
+
+
+def read_fl2va_record(cache_root, owner) -> Fl2vaRecord | None:
+    """Read the newest FL2VA record for ``owner``; every hostile input reads as ``None``.
+
+    A missing record, unreadable bytes, invalid JSON, an unknown schema, a non-mapping or
+    wrong-typed payload, an oversized file and a payload whose recomputed identity does not
+    match the stored one all return ``None``.  It never raises into the node and never
+    repairs a damaged payload into a plausible record.
+    """
+    path = fl2va_record_path(cache_root, owner)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(FL2VA_RECORD_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    if len(raw) > FL2VA_RECORD_MAX_BYTES:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return _fl2va_record_from_payload(payload)
+
+
+def _fl2va_record_from_payload(payload) -> Fl2vaRecord | None:
+    if not isinstance(payload, Mapping):
+        return None
+    if _int_value(payload.get("schema")) != FL2VA_RECORD_SCHEMA:
+        return None
+    if isinstance(payload.get("schema"), bool) or not isinstance(payload.get("schema"), int):
+        return None
+    mode = payload.get("mode")
+    schema_id = payload.get("schema_id")
+    token = payload.get("project_token")
+    revision = payload.get("head_revision")
+    identity = payload.get("record_identity")
+    generation = payload.get("approval_generation")
+    action_state = payload.get("action_state")
+    fingerprint = payload.get("fingerprint")
+    coverage = payload.get("coverage")
+    raw_entries = payload.get("entries")
+    applied = payload.get("applied")
+    snapshot = payload.get("snapshot")
+    processed = payload.get("processed_request_ids")
+    declaration = payload.get("last_declaration_seq")
+    if mode != "fl2va" or not isinstance(schema_id, str) or not schema_id:
+        return None
+    if not isinstance(token, str) or not token or len(token) > MAX_CARRIER_TOKEN_CHARS:
+        return None
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        return None
+    if not fl2va_fingerprint_is_canonical(identity):
+        return None
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+        return None
+    if action_state not in FL2VA_ACTION_STATES:
+        return None
+    if not fl2va_fingerprint_is_canonical(fingerprint):
+        return None
+    if not isinstance(coverage, (list, tuple)) or not all(
+        isinstance(item, str) and item for item in coverage
+    ):
+        return None
+    if not isinstance(raw_entries, (list, tuple)):
+        return None
+    entries = []
+    for raw in raw_entries:
+        entry = _fl2va_entry_from_payload(raw)
+        if entry is None:
+            return None
+        entries.append(entry)
+    if not isinstance(applied, Mapping):
+        return None
+    applied_view = {}
+    for clip_id, guides in applied.items():
+        if not isinstance(clip_id, str) or not clip_id or not isinstance(guides, Mapping):
+            return None
+        guide_view = {}
+        for guide_id, frame in guides.items():
+            if not isinstance(guide_id, str) or not guide_id or not isinstance(frame, Mapping):
+                return None
+            image_id = frame.get("image_id")
+            frame_idx = frame.get("frame_idx")
+            if not isinstance(image_id, str):
+                return None
+            if isinstance(frame_idx, bool) or not isinstance(frame_idx, int):
+                return None
+            guide_view[guide_id] = {"image_id": image_id, "frame_idx": frame_idx}
+        applied_view[clip_id] = guide_view
+    if snapshot is not None and not isinstance(snapshot, Mapping):
+        return None
+    if not isinstance(processed, (list, tuple)) or len(processed) > MAX_PROCESSED_REQUEST_IDS:
+        return None
+    if not all(isinstance(item, str) and item for item in processed):
+        return None
+    if isinstance(declaration, bool) or not isinstance(declaration, int) or declaration < 0:
+        return None
+    expected_identity = fl2va_record_identity(
+        schema=FL2VA_RECORD_SCHEMA,
+        mode=mode,
+        schema_id=schema_id,
+        head_revision=revision,
+        fingerprint=fingerprint,
+        coverage=coverage,
+        entries=payload.get("entries") or (),
+    )
+    if not hmac.compare_digest(expected_identity, identity):
+        return None
+    return Fl2vaRecord(
+        schema=FL2VA_RECORD_SCHEMA,
+        mode="fl2va",
+        schema_id=schema_id,
+        project_token=token,
+        head_revision=revision,
+        record_identity=identity,
+        approval_generation=generation,
+        action_state=action_state,
+        fingerprint=fingerprint,
+        coverage=tuple(coverage),
+        entries=tuple(entries),
+        applied=applied_view,
+        snapshot=dict(snapshot) if isinstance(snapshot, Mapping) else None,
+        processed_request_ids=tuple(processed),
+        last_declaration_seq=declaration,
+    )
+
+
+def _fl2va_entry_from_payload(raw) -> Fl2vaEntry | None:
+    if not isinstance(raw, Mapping):
+        return None
+    clip_id = raw.get("clip_id")
+    prompt = raw.get("prompt")
+    guides = raw.get("guides")
+    frame_count = raw.get("frame_count")
+    guide_frames = raw.get("guide_frames", ())
+    if not isinstance(clip_id, str) or not clip_id or not isinstance(prompt, str):
+        return None
+    if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count < 0:
+        return None
+    if not isinstance(guides, (list, tuple)):
+        return None
+    guide_rows = []
+    for guide in guides:
+        if not isinstance(guide, Mapping):
+            return None
+        guide_id = guide.get("guide_id")
+        frame_asset = guide.get("frame_asset")
+        timing_mode = guide.get("timing_mode")
+        if not isinstance(guide_id, str) or not guide_id:
+            return None
+        if not isinstance(frame_asset, str) or not isinstance(timing_mode, str):
+            return None
+        guide_rows.append(
+            Fl2vaGuideEntry(
+                guide_id=guide_id,
+                frame_asset=frame_asset,
+                authored_frame_idx=guide.get("authored_frame_idx"),
+                timing_mode=timing_mode,
+            )
+        )
+    if not isinstance(guide_frames, (list, tuple)):
+        return None
+    pairs = []
+    for pair in guide_frames:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        guide_id, index = pair
+        if not isinstance(guide_id, str) or not guide_id:
+            return None
+        if isinstance(index, bool) or not isinstance(index, int):
+            return None
+        pairs.append((guide_id, index))
+    return Fl2vaEntry(
+        clip_id=clip_id,
+        prompt=prompt,
+        guides=tuple(guide_rows),
+        frame_count=frame_count,
+        guide_frames=tuple(pairs),
+    )
+
+
+def write_fl2va_record(cache_root, owner, record) -> Fl2vaRecord:
+    """Atomically write one FL2VA record, rotating the newest-wins ring exactly once.
+
+    Canonical JSON, bounded by :data:`FL2VA_RECORD_MAX_BYTES`, temp file in the same
+    directory plus ``flush``/``fsync``/``os.replace``, so a reader never sees a partial
+    record; a failed write leaves no partial file and no ``.tmp`` residue.  The payload
+    carries no timestamp and no digest of a runtime value, so an unchanged record serializes
+    byte-identically.
+    """
+    payload = _fl2va_payload(record)
+    try:
+        data = _canonical_json(payload).encode("utf-8")
+    except (TypeError, ValueError):
+        raise EnhancementError("write", "FL2VA record could not be serialized.") from None
+    if len(data) > FL2VA_RECORD_MAX_BYTES:
+        raise EnhancementError("write", "FL2VA record exceeds the maximum size.")
+    root = proposal_root(cache_root)
+    stem = record_stem(owner)
+    temp_path = root / (stem + FL2VA_RECORD_SUFFIX + ".tmp")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(temp_path, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _rotate_fl2va_records(root, stem, FL2VA_RECORD_KEEP)
+            os.replace(temp_path, root / (stem + FL2VA_RECORD_SUFFIX))
+        finally:
+            _unlink_quietly(temp_path)
+    except OSError:
+        raise EnhancementError("write", "FL2VA record could not be written.") from None
+    return record
+
+
+def _fl2va_pid_is_alive(pid) -> bool:
+    """Whether ``pid`` provably refers to a running process (never a signal-sending probe)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _fl2va_lock_is_stale(path: Path) -> bool:
+    """Whether an existing lock file may be taken over: unreadable, or its holder is dead."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return True
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return True
+    if not isinstance(payload, Mapping):
+        return True
+    return not _fl2va_pid_is_alive(payload.get("pid"))
+
+
+@contextlib.contextmanager
+def _fl2va_head_transaction(cache_root, owner):
+    """The one non-evictable arrival/commit arbiter for one owner.
+
+    An exclusive lock file ``<owner-stem>.fl2va.lock`` is created ``O_CREAT|O_EXCL`` and
+    carries the holder PID plus a lease timestamp; it is held for the whole read-compare-write
+    of the record, so declarations, submissions and terminal results are one total arrival
+    order per owner.  A second entrant polls to :data:`FL2VA_LOCK_WAIT_SECONDS` and then
+    refuses with :class:`Fl2vaHeadBusy` - it never waits forever and never proceeds unlocked.
+    The lease is refreshed only by its holder and is taken over only when the recorded PID is
+    provably not alive (or the lock file is unreadable), so a holder that dies leaves a lock
+    file the next entrant recovers deterministically and a live holder is never evicted.
+    """
+    root = proposal_root(cache_root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (record_stem(owner) + FL2VA_LOCK_SUFFIX)
+    deadline = time.monotonic() + FL2VA_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if _fl2va_lock_is_stale(path):
+                _unlink_quietly(path)
+                continue
+            if time.monotonic() >= deadline:
+                raise Fl2vaHeadBusy() from None
+            time.sleep(FL2VA_LOCK_POLL_SECONDS)
+            continue
+        except OSError:
+            raise EnhancementError(
+                "transaction", "The FL2VA enhancement transaction could not be opened."
+            ) from None
+        try:
+            lease = _canonical_json({"pid": os.getpid(), "lease": time.time()}).encode("utf-8")
+            os.write(handle, lease)
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+        break
+    try:
+        yield path
+    finally:
+        _unlink_quietly(path)
+
+
+def new_fl2va_record(
+    *,
+    mode,
+    schema_id,
+    fingerprint,
+    coverage,
+    action_state,
+    project_token=None,
+) -> Fl2vaRecord:
+    """One freshly created head: revision 0, a server-minted token, no entries yet.
+
+    The token is minted here, once, by the backend; the browser only ever learns it from the
+    server's readback.  It is an opaque continuity binding, explicitly not an authentication
+    claim (ComfyUI has no per-user authentication).
+    """
+    token = _text(project_token)
+    if not token:
+        token = secrets.token_hex(FL2VA_PROJECT_TOKEN_BYTES)
+    entries: tuple[Fl2vaEntry, ...] = ()
+    covered = tuple(_text(item) for item in (coverage or ()))
+    return Fl2vaRecord(
+        schema=FL2VA_RECORD_SCHEMA,
+        mode="fl2va",
+        schema_id=_text(schema_id) or FL2VA_SCHEMA_ID,
+        project_token=token,
+        head_revision=0,
+        record_identity=fl2va_record_identity(
+            schema=FL2VA_RECORD_SCHEMA,
+            mode="fl2va",
+            schema_id=_text(schema_id) or FL2VA_SCHEMA_ID,
+            head_revision=0,
+            fingerprint=_text(fingerprint),
+            coverage=covered,
+            entries=entries,
+        ),
+        approval_generation=0,
+        action_state=action_state if action_state in FL2VA_ACTION_STATES else "idle",
+        fingerprint=_text(fingerprint),
+        coverage=covered,
+        entries=entries,
+        applied={},
+        snapshot=None,
+        processed_request_ids=(),
+        last_declaration_seq=0,
+    )
+
+
+def advance_fl2va_head(
+    record,
+    *,
+    mode,
+    schema_id,
+    fingerprint,
+    coverage,
+    action_state,
+    last_declaration_seq=None,
+) -> Fl2vaRecord:
+    """One head-advancing arrival: a new record, or the same record when nothing moved.
+
+    A changed fingerprint returns a **new** record with ``head_revision + 1``, a recomputed
+    identity, the given action state (validated against the persisted subset) and every
+    entry/applied/snapshot member carried over; an unchanged fingerprint with no new
+    declaration sequence returns the record byte-identically, so the caller's identity
+    comparison decides "no write" and the stored bytes are untouched.  ``record=None`` is a
+    creation and delegates to :func:`new_fl2va_record`.
+    """
+    if record is None:
+        return new_fl2va_record(
+            mode=mode,
+            schema_id=schema_id,
+            fingerprint=fingerprint,
+            coverage=coverage,
+            action_state=action_state,
+        )
+    resolved_state = action_state if action_state in FL2VA_ACTION_STATES else record.action_state
+    sequence = record.last_declaration_seq
+    if isinstance(last_declaration_seq, int) and not isinstance(last_declaration_seq, bool):
+        sequence = max(sequence, last_declaration_seq)
+    if str(record.fingerprint) == _text(fingerprint):
+        # An unchanged fingerprint writes nothing at all: the caller's identity comparison
+        # is the one "changed?" decision, and the stored bytes stay untouched.
+        return record
+    revision = int(record.head_revision) + 1
+    covered = tuple(_text(item) for item in (coverage if coverage is not None else record.coverage))
+    schema = _text(schema_id) or record.schema_id
+    return Fl2vaRecord(
+        schema=FL2VA_RECORD_SCHEMA,
+        mode="fl2va",
+        schema_id=schema,
+        project_token=record.project_token,
+        head_revision=revision,
+        record_identity=fl2va_record_identity(
+            schema=FL2VA_RECORD_SCHEMA,
+            mode="fl2va",
+            schema_id=schema,
+            head_revision=revision,
+            fingerprint=_text(fingerprint),
+            coverage=covered,
+            entries=record.entries,
+        ),
+        approval_generation=int(record.approval_generation),
+        action_state=resolved_state,
+        fingerprint=_text(fingerprint),
+        coverage=covered,
+        entries=record.entries,
+        applied=dict(record.applied or {}),
+        snapshot=record.snapshot,
+        processed_request_ids=tuple(record.processed_request_ids),
+        last_declaration_seq=sequence,
+    )
+
+
+def fl2va_record_published(
+    record,
+    *,
+    mode,
+    schema_id,
+    fingerprint,
+    coverage,
+    action_state,
+    entries,
+    applied=None,
+    request_id=None,
+) -> Fl2vaRecord:
+    """The one publication transition: entries, resolved indices and the advanced head.
+
+    An accepted publication derived from the current head advances record identity and the
+    revision in **one** record, so it is impossible to persist the text without its resolved
+    indices and impossible to publish two records for one acceptance.  The bounded
+    submission replay ring gains ``request_id`` (newest last) when one is supplied, and the
+    project token is preserved (or minted when the record is a creation).
+    """
+    published_entries = tuple(entries or ())
+    covered = tuple(_text(item) for item in (coverage or ()))
+    schema = _text(schema_id) or (record.schema_id if record is not None else FL2VA_SCHEMA_ID)
+    if record is None:
+        base = new_fl2va_record(
+            mode=mode,
+            schema_id=schema,
+            fingerprint=fingerprint,
+            coverage=covered,
+            action_state=action_state,
+        )
+    else:
+        revision = int(record.head_revision) + 1
+        base = Fl2vaRecord(
+            schema=FL2VA_RECORD_SCHEMA,
+            mode="fl2va",
+            schema_id=schema,
+            project_token=record.project_token,
+            head_revision=revision,
+            record_identity=record.record_identity,
+            approval_generation=int(record.approval_generation),
+            action_state=(
+                action_state if action_state in FL2VA_ACTION_STATES else record.action_state
+            ),
+            fingerprint=_text(fingerprint),
+            coverage=covered,
+            entries=record.entries,
+            applied=dict(record.applied or {}),
+            snapshot=record.snapshot,
+            processed_request_ids=tuple(record.processed_request_ids),
+            last_declaration_seq=int(record.last_declaration_seq),
+        )
+    processed = base.processed_request_ids
+    identifier = _text(request_id)
+    if identifier and identifier not in processed:
+        processed = (processed + (identifier,))[-MAX_PROCESSED_REQUEST_IDS:]
+    revision = int(base.head_revision)
+    return Fl2vaRecord(
+        schema=FL2VA_RECORD_SCHEMA,
+        mode="fl2va",
+        schema_id=schema,
+        project_token=base.project_token,
+        head_revision=revision,
+        record_identity=fl2va_record_identity(
+            schema=FL2VA_RECORD_SCHEMA,
+            mode="fl2va",
+            schema_id=schema,
+            head_revision=revision,
+            fingerprint=base.fingerprint,
+            coverage=covered,
+            entries=published_entries,
+        ),
+        approval_generation=int(base.approval_generation),
+        action_state=base.action_state,
+        fingerprint=base.fingerprint,
+        coverage=covered,
+        entries=published_entries,
+        applied=_jsonable(dict(applied)) if isinstance(applied, Mapping) else dict(base.applied or {}),
+        snapshot=base.snapshot,
+        processed_request_ids=processed,
+        last_declaration_seq=int(base.last_declaration_seq),
+    )
+
+
+def fl2va_submission_verdict(record, *, carried_revision, fingerprint) -> Mapping[str, Any]:
+    """The content-plus-revision admission table, pure and total (six rows).
+
+    Equal revision with the head's fingerprint admits with no advance; equal revision with a
+    different fingerprint admits and advances the head first; a behind revision with a
+    different fingerprint is stale as ``revision``; a behind revision with the head's
+    fingerprint is admitted with no new revision (the Prepare -> edit -> Prepare case);
+    a revision ahead of the head is stale as ``ahead`` with a re-read requirement; and a
+    missing or invalid carried revision is stale as ``revision``.  A missing record is head
+    revision 0 with no fingerprint, so only a carried ``0`` can create it.
+    """
+    head_revision = 0 if record is None else int(record.head_revision)
+    head_fingerprint = "" if record is None else _text(record.fingerprint)
+    if (
+        isinstance(carried_revision, bool)
+        or not isinstance(carried_revision, int)
+        or carried_revision < 0
+    ):
+        return {"kind": "stale", "reason": "revision"}
+    if carried_revision > head_revision:
+        return {"kind": "stale", "reason": "ahead", "reread": True}
+    if carried_revision == head_revision:
+        if _text(fingerprint) == head_fingerprint:
+            return {"kind": "admit", "advance": False}
+        return {"kind": "admit", "advance": True}
+    if _text(fingerprint) == head_fingerprint:
+        return {"kind": "admit", "advance": False}
+    return {"kind": "stale", "reason": "revision"}
+
+
+def fl2va_request_is_replay(record, request_id) -> bool:
+    """Whether this request id was already processed by the record (a separate refusal)."""
+    identifier = _text(request_id)
+    if record is None or not identifier:
+        return False
+    return identifier in tuple(record.processed_request_ids or ())
+
+
+def fl2va_record_processed(record, request_id) -> Fl2vaRecord:
+    """The record with one request id appended to the bounded replay ring.
+
+    Newest last, evicting the oldest at :data:`MAX_PROCESSED_REQUEST_IDS`; a duplicate id is
+    a no-op, so the ring can never grow past its bound.  The head revision is unchanged:
+    replay bookkeeping is not a revision event.
+    """
+    if record is None:
+        return record
+    identifier = _text(request_id)
+    processed = tuple(record.processed_request_ids or ())
+    if not identifier or identifier in processed:
+        return record
+    processed = (processed + (identifier,))[-MAX_PROCESSED_REQUEST_IDS:]
+    return Fl2vaRecord(
+        schema=record.schema,
+        mode=record.mode,
+        schema_id=record.schema_id,
+        project_token=record.project_token,
+        head_revision=int(record.head_revision),
+        record_identity=record.record_identity,
+        approval_generation=int(record.approval_generation),
+        action_state=record.action_state,
+        fingerprint=record.fingerprint,
+        coverage=tuple(record.coverage),
+        entries=tuple(record.entries),
+        applied=dict(record.applied or {}),
+        snapshot=record.snapshot,
+        processed_request_ids=processed,
+        last_declaration_seq=int(record.last_declaration_seq),
+    )
+
+
+def fl2va_next_approval_generation(record) -> int:
+    """``approval_generation + 1``: monotonic, never reused, advanced only by publication."""
+    current = 0 if record is None else int(record.approval_generation)
+    return current + 1
 
 
 # --------------------------------------------------------------------------------------

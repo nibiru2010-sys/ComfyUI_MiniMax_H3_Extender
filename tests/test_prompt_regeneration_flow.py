@@ -152,11 +152,16 @@ EXTRACTED_FUNCTIONS = (
     "_build_standalone_audio_clip_plan",
     "_require_execution_blocker",
     "_enhancement_mode",
+    "_enhancement_generation_is_fl2va",
     "_enhancement_scope_error",
+    "_enhancement_submitted_link",
     "_enhancement_ref_identity",
     "_enhancement_media_identity",
     "_enhancement_identity_keys",
     "_enhancement_slot_facts",
+    "_enhancement_fl2va_facts",
+    "_enhancement_fl2va_frame_identity",
+    "_enhancement_fl2va_authored_inputs",
     "_enhancement_request_images",
     "_enhancement_load_ref_bytes",
     "_enhancement_scene_request",
@@ -175,12 +180,14 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_render_decision",
     "_auto_admitted",
     "_resolve_enhancement_execution",
+    "_resolve_fl2va_enhancement_execution",
     "_extend_enhanced",
 )
 
 EXTRACTED_ASSIGNMENTS = (
     "_AUDIO_TAG_RE",
     "_ENHANCEMENT_SCOPE_SUPPORTED",
+    "_ENHANCEMENT_FL2VA_SCOPE_SUPPORTED",
     "_ENHANCEMENT_BLOCKED_COUNT",
     "_AUTO_ADMITTED",
     "_AUTO_ADMITTED_MAX_OWNERS",
@@ -345,6 +352,7 @@ def _absent_function(name):
 NS = build_namespace()
 _extend_enhanced = NS["_extend_enhanced"]
 _resolve_enhancement_execution = NS["_resolve_enhancement_execution"]
+_enhancement_scope_error = NS["_enhancement_scope_error"]
 
 
 # --------------------------------------------------------------------------------------
@@ -2028,8 +2036,7 @@ def test_an_empty_carrier_queue_still_resolves_the_render_only_inputs():
 # scenario 16: unsupported combinations still win over a valid carrier
 # --------------------------------------------------------------------------------------
 SCOPE_CASES = (
-    ("fl2va", {"generation_mode": "fl2va"}, "MODE: FL2VA"),
-    ("motion", {"motion_context": True}, "MOTION: ON"),
+    ("motion", {"generation_mode": "ref2va", "motion_context": True}, "MOTION: ON"),
     ("clip_by_clip", {"run_mode": "clip_by_clip"}, "run_mode=clip_by_clip"),
     ("prompt_pack", {"prompt_pack_connected": True}, "Prompt Pack"),
 )
@@ -2094,3 +2101,39 @@ def test_a_prompt_only_pass_writes_nothing_back_into_the_cards(tmp_path):
     )
     exported = json.loads(scene.state(regenerated)["clips_json"])["clips"]
     assert [clip["seed"] for clip in exported] == [11, 22]
+
+# --------------------------------------------------------------------------------------
+# scenario 18: FL2VA is admitted by the gate; Ref2VA keeps every refusal it had
+# --------------------------------------------------------------------------------------
+def test_the_scope_gate_admits_fl2va_and_keeps_ref2va_motion_refused():
+    assert (
+        _enhancement_scope_error(
+            mode="review_first",
+            generation_mode="fl2va",
+            motion_context=True,
+            run_mode="full_batch",
+            prompt_pack_connected=False,
+            first_source=False,
+            continue_existing_video=False,
+            latent_refine=False,
+        )
+        is None
+    ), "a dormant Motion flag is inert for FL2VA and may never be refused"
+    assert (
+        _enhancement_scope_error(
+            mode="off",
+            generation_mode="fl2va",
+            motion_context=False,
+            run_mode="full_batch",
+            prompt_pack_connected=False,
+        )
+        is None
+    )
+    message = _enhancement_scope_error(
+        mode="review_first",
+        generation_mode="ref2va",
+        motion_context=True,
+        run_mode="full_batch",
+        prompt_pack_connected=False,
+    )
+    assert message is not None and "MOTION: ON" in message

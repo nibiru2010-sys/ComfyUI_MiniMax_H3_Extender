@@ -18,6 +18,7 @@ import copy
 import datetime as _datetime
 import hashlib
 import functools
+import hmac
 import inspect
 import json
 import logging
@@ -5170,6 +5171,12 @@ def _auto_save_full_batch_project(cache, output_path, final_id, settings, clip_c
 # by AST extraction exactly as ``tests/test_project_autosave.py`` already does.  The Off
 # path never calls any helper below: no record read, no credential read, no cache-root touch.
 _ENHANCEMENT_SCOPE_SUPPORTED = "MODE: REF2VA with MOTION: OFF and run_mode=full_batch"
+# FL2VA is admitted by the enhancement scope gate; these are its supported inputs and the
+# five combinations refused before any credential read (a dormant Motion flag is inert).
+_ENHANCEMENT_FL2VA_SCOPE_SUPPORTED = (
+    "FL2VA with a manual First source, no Continue Existing Video, no Prompt Pack, "
+    "Latent Refine off and run_mode=full_batch"
+)
 _ENHANCEMENT_BLOCKED_COUNT = 6
 
 
@@ -5189,19 +5196,72 @@ def _enhancement_mode(value):
     return pe.normalize_mode(value)
 
 
-def _enhancement_scope_error(*, mode, generation_mode, motion_context, run_mode, prompt_pack_connected):
+def _enhancement_generation_is_fl2va(value):
+    """Whether this execution renders the FL2VA timeline (the one mode selector)."""
+    return str(value or "").strip().lower() == "fl2va"
+
+
+def _enhancement_submitted_link(prompt, owner, name):
+    """Whether the submitted node wires one named input as a link (pure, no host import).
+
+    The submitted prompt is the only place a *wired but not yet resolved* input can be
+    observed: a Prepare pass deliberately resolves neither the continuation nor a Prompt
+    Pack, so the loaded value alone would miss both.  A link is the ``[node_id, slot]``
+    pair the host puts in the node's ``inputs`` map; anything else is not a link.
+    """
+    node = prompt.get(str(owner)) if isinstance(prompt, Mapping) else None
+    inputs = node.get("inputs") if isinstance(node, Mapping) else None
+    if not isinstance(inputs, Mapping):
+        return False
+    value = inputs.get(name)
+    return isinstance(value, (list, tuple)) and len(value) >= 2
+
+
+def _enhancement_scope_error(
+    *,
+    mode,
+    generation_mode,
+    motion_context,
+    run_mode,
+    prompt_pack_connected,
+    first_source=None,
+    continue_existing_video=False,
+    latent_refine=False,
+):
     """The first unsupported enabled-mode combination, or ``None``.
 
-    Pure and side-effect free: it reads only widget values, so the enabled path can call it
-    before any credential read, proposal-record read, request build or sampling.  Each
-    message names the offending combination and the supported one; it never contains a key,
-    a prompt, a path or a reference digest.
+    Pure and side-effect free: it reads only widget values and the submitted graph facts, so
+    the enabled path can call it before any credential read, proposal-record read, request
+    build or sampling.  Each message names the offending combination and the supported one;
+    it never contains a key, a prompt, a path or a reference digest.
+
+    Off is evaluated first, so every Off combination - FL2VA included - keeps today's
+    behaviour.  FL2VA is **admitted**; its five unsupported inputs are refused in the fixed
+    order Previous-clip First source, Continue Existing Video, Prompt Pack, Latent Refine,
+    run_mode, and a dormant ``motion_context`` is inert for FL2VA.  Ref2VA keeps exactly its
+    current set and order (Motion On, run_mode, Prompt Pack), so no other-mode precedence
+    moves.
     """
     if _enhancement_mode(mode) == pe.MODE_OFF:
         return None
+    if _enhancement_generation_is_fl2va(generation_mode):
+        prefix = f"MiniMax H3 Extender: prompt enhancement requires {_ENHANCEMENT_FL2VA_SCOPE_SUPPORTED}."
+        if first_source is True or (
+            isinstance(first_source, str)
+            and first_source.strip().lower() == "previous_clip"
+        ):
+            return prefix + " Current: a Previous-clip First frame."
+        if continue_existing_video:
+            return prefix + " Current: Continue existing video."
+        if prompt_pack_connected:
+            return prefix + " Current: a Prompt Pack is connected."
+        if latent_refine:
+            return prefix + " Current: Latent Refine is active."
+        if str(run_mode or "").strip() != "full_batch":
+            current = str(run_mode or "").strip() or "unset"
+            return prefix + f" Current: run_mode={current}."
+        return None
     prefix = f"MiniMax H3 Extender: prompt enhancement requires {_ENHANCEMENT_SCOPE_SUPPORTED}."
-    if str(generation_mode or "").strip().lower() == "fl2va":
-        return prefix + " Current: MODE: FL2VA."
     if bool(motion_context):
         return prefix + " Current: MOTION: ON."
     if str(run_mode or "").strip() != "full_batch":
@@ -5302,6 +5362,94 @@ def _enhancement_slot_facts(
     return facts
 
 
+def _enhancement_fl2va_frame_identity(row):
+    """The content identity of one raw guide row's frame descriptor (never a path)."""
+    frame = row.get("frame") if isinstance(row, Mapping) else None
+    return _enhancement_ref_identity(frame) or _enhancement_media_identity(frame) or ""
+
+
+def _enhancement_fl2va_facts(
+    *,
+    clips,
+    refs,
+    ref_videos,
+    ref_video_audios,
+    local_picture_slots,
+    standalone_audio_plan,
+    assignments,
+):
+    """The FL2VA facts: the shared slot facts plus timing, raw guide rows and anchor presence.
+
+    Per clip it adds ``frame_count`` - the **same** ``_duration_to_frames`` call the run uses
+    (``extender.py:7162``), never a re-derived arithmetic - the persisted guide rows in card
+    order **without coercion** (shape validation belongs to the guide-row step; the producer
+    never repairs a row into a legal-looking one) and the First/Last presence facts the
+    schedule pass needs.  It decodes nothing and reads no media byte.
+    """
+    facts = _enhancement_slot_facts(
+        clips=clips,
+        refs=refs,
+        ref_videos=ref_videos,
+        ref_video_audios=ref_video_audios,
+        local_picture_slots=local_picture_slots,
+        standalone_audio_plan=standalone_audio_plan,
+        assignments=assignments,
+    )
+    for index, fact in enumerate(facts):
+        data = clips[index] if index < len(clips or ()) and isinstance(clips[index], Mapping) else {}
+        duration = data.get("duration", DEFAULT_DURATION)
+        try:
+            fact["frame_count"] = _duration_to_frames(
+                DEFAULT_DURATION if duration is None else duration
+            )
+        except (TypeError, ValueError):
+            fact["frame_count"] = _duration_to_frames(DEFAULT_DURATION)
+        fact["guides"] = [
+            dict(row) for row in (data.get("guides") or ()) if isinstance(row, Mapping)
+        ]
+        fact["first"] = data.get("first_frame") is not None
+        fact["last"] = data.get("last_frame") is not None
+    return facts
+
+
+def _enhancement_fl2va_authored_inputs(*, mode, brief, system_prompt, model, clips, facts):
+    """The one authored-input recipe for the FL2VA fingerprint, from the resolved facts.
+
+    It names no seed, lock state, generated prompt, proposal identity or render transient, so
+    a reformat that changes no authored value cannot advance the head.  The guide rows carry
+    the frame descriptor's *identity* (never a path) beside the authored index exactly as
+    persisted, so a negative or out-of-range authored value survives to the fingerprint.
+    """
+    clip_ids = tuple(str(fact.get("id") or "") for fact in facts or ())
+    timing = {}
+    anchors = {}
+    guide_rows = {}
+    for fact in facts or ():
+        clip_id = str(fact.get("id") or "")
+        timing[clip_id] = {"frame_count": fact.get("frame_count"), "fps": FPS}
+        anchors[clip_id] = {"first": bool(fact.get("first")), "last": bool(fact.get("last"))}
+        guide_rows[clip_id] = [
+            {
+                "guide_id": str(row.get("guide_id") or ""),
+                "frame_asset": _enhancement_fl2va_frame_identity(row),
+                "frame_idx": row.get("frame_idx"),
+                "timing_mode": str(row.get("timing_mode") or ""),
+            }
+            for row in (fact.get("guides") or ())
+            if isinstance(row, Mapping)
+        ]
+    return {
+        "mode": mode,
+        "brief": brief,
+        "system_prompt": system_prompt,
+        "model": model,
+        "clip_ids": clip_ids,
+        "timing": timing,
+        "anchors": anchors,
+        "guide_rows": guide_rows,
+    }
+
+
 def _enhancement_request_images(facts, *, loader):
     """The bounded, deduplicated picture payloads for one request.
 
@@ -5350,19 +5498,36 @@ def _enhancement_load_ref_bytes(asset_id):
     return _ref_path(asset_id).read_bytes()
 
 
-def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
+def _enhancement_scene_request(
+    *, brief, system_prompt, model, facts, images, schema_id="", request_id=""
+):
     """The immutable request scene, built from resolved values only (no path, no media id).
 
     Each clip carries its picture slots **and** the content identity of the image each slot
     resolves to, so the request manifest can name which attached image a slot uses even when
     two clips hold different local pictures at the same logical slot.  The identity itself
     never reaches the wire: the payload builder turns it into an opaque ordinal label.
+
+    ``schema_id``/``request_id`` are the FL2VA declarations and stay empty on the Ref2VA path;
+    a FL2VA fact list additionally populates each clip's aligned ``frame_count`` and its
+    ordered ``GuideRow`` values, while a Ref2VA fact list passes nothing (a zero count and no
+    rows), so every Ref2VA fingerprint, proposal identity and request body is unchanged.
     """
     clips = []
     for fact in facts or ():
         data = fact if isinstance(fact, Mapping) else {}
         clip_id = str(data.get("id") or "")
         pictures = tuple(data.get("pictures") or ())
+        guides = tuple(
+            pe.GuideRow(
+                guide_id=str(row.get("guide_id") or ""),
+                frame_asset=_enhancement_fl2va_frame_identity(row),
+                frame_idx=row.get("frame_idx"),
+                timing_mode=str(row.get("timing_mode") or ""),
+            )
+            for row in (data.get("guides") or ())
+            if isinstance(row, Mapping)
+        )
         clips.append(
             pe.RequestClip(
                 clip_id=clip_id,
@@ -5372,6 +5537,8 @@ def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
                 video_slots=tuple(int(slot) for slot, _identity in (data.get("videos") or ())),
                 audio_slots=tuple(int(slot) for slot in (data.get("audio_slots") or ())),
                 picture_assets=tuple(str(identity or "") for _slot, identity in pictures),
+                frame_count=int(data.get("frame_count") or 0),
+                guides=guides,
             )
         )
     return pe.SceneRequest(
@@ -5380,10 +5547,14 @@ def _enhancement_scene_request(*, brief, system_prompt, model, facts, images):
         model=str(model if model is not None else ""),
         clips=tuple(clips),
         images=tuple(images or ()),
+        schema_id=str(schema_id or ""),
+        request_id=str(request_id or ""),
     )
 
 
-def _enhancement_scene_factory(*, brief, system_prompt, model, facts, loader):
+def _enhancement_scene_factory(
+    *, brief, system_prompt, model, facts, loader, schema_id="", request_id=""
+):
     """A zero-argument scene builder: reference image bytes are read only on demand.
 
     A pass that performs no request (zero-call reuse, an approved render, a stale approval)
@@ -5400,6 +5571,8 @@ def _enhancement_scene_factory(*, brief, system_prompt, model, facts, loader):
             model=model,
             facts=facts,
             images=_enhancement_request_images(facts, loader=loader),
+            schema_id=schema_id,
+            request_id=request_id,
         )
 
     return build_scene
@@ -6207,6 +6380,276 @@ def _resolve_enhancement_execution(
     )
 
 
+def _resolve_fl2va_enhancement_execution(
+    *,
+    mode,
+    brief,
+    system_prompt,
+    model,
+    carrier,
+    request_id,
+    owner,
+    cache_root,
+    clips,
+    facts,
+    scene_factory,
+    transport=None,
+    env=None,
+):
+    """The FL2VA proposal lifecycle: authored pass, exactly one request, one publication.
+
+    The order is the contract.  (1) The **pre-request** authored/feasibility pass runs before
+    anything stateful, so an infeasible authored schedule sends zero requests.  (2) The
+    carried head claim is resolved under the one non-evictable per-owner transaction: the
+    typed ``revision``/``fingerprint`` pair is required (a FL2VA enhancement action is a typed
+    submission; an ordinary unapproved Queue therefore never reaches a request or a render),
+    the submission fingerprint is compared with the value recomputed from the resolved
+    authored inputs, and the content-plus-revision admission table decides admit, advance or
+    stale.  (3) Outside the lock, exactly one ``request_proposal`` runs and
+    :func:`prompt_enhancement.fl2va_post_response_validation` runs over the whole merged
+    series **before** anything is published.  (4) Back under the transaction, one atomic
+    record write publishes the composed text together with its resolved indices, advancing
+    the head exactly once; a head that moved while the request was in flight makes that
+    publication stale, and then nothing is written and nothing is published.
+
+    It returns the same decision shape the Ref2VA path returns.  No FL2VA renderer is wired
+    by this step: an accepted proposal is returned as a ready (blocked) pass, and admission
+    and the enhanced render are the later steps' contract.
+    """
+    resolved_mode = _enhancement_mode(mode)
+    carrier_view = dict(carrier or {})
+    carrier_kind = str(carrier_view.get("kind") or "")
+    request_identity = str(
+        request_id or carrier_view.get("nonce") or carrier_view.get("token") or ""
+    )
+    authored = _enhancement_fl2va_authored_inputs(
+        mode=resolved_mode,
+        brief=brief,
+        system_prompt=system_prompt,
+        model=model,
+        clips=clips,
+        facts=facts,
+    )
+    fingerprint = pe.fl2va_input_fingerprint(**authored)
+    clip_ids = tuple(authored["clip_ids"])
+    anchors = dict(authored["anchors"])
+    frame_counts = {
+        clip_id: int(authored["timing"][clip_id]["frame_count"])
+        for clip_id in clip_ids
+        if clip_id in authored["timing"]
+    }
+
+    def payload(status, message, *, proposal=None):
+        return _enhancement_payload(
+            mode=resolved_mode,
+            status=status,
+            clips=clips,
+            proposal=proposal,
+            message=message,
+            request_id=request_identity,
+        )
+
+    def stale(message):
+        return {"kind": "stale", "payload": payload("stale", message)}
+
+    def error(message):
+        return {"kind": "error", "payload": payload("error", message)}
+
+    # (1) the pre-request authored pass: zero online requests on an infeasible schedule.
+    try:
+        authored_scan = pe.validate_fl2va_authored_schedule(
+            clips, frame_counts=frame_counts, anchors=anchors
+        )
+    except pe.ValidationError as exc:
+        return error(exc.message)
+
+    # (2) the typed head claim.  A FL2VA enhancement action is always a typed submission; an
+    # ordinary unapproved Queue carries none and is refused before any record or credential
+    # read, so it can never reach a request let alone a render.
+    explicit = carrier_kind in pe.CARRIER_KINDS
+    carried_revision = carrier_view.get("revision")
+    carried_fingerprint = str(carrier_view.get("fingerprint") or "")
+    if not explicit or isinstance(carried_revision, bool) or not isinstance(
+        carried_revision, int
+    ) or carried_revision < 0 or not pe.fl2va_fingerprint_is_canonical(carried_fingerprint):
+        raise pe.ConfigurationError(
+            "configuration",
+            "MiniMax H3 Extender: an FL2VA enhancement action must be started from the Prompt "
+            "Enhancement panel and carry the head revision and the authored-input fingerprint.",
+        )
+    if carried_fingerprint != fingerprint:
+        return stale(
+            "The FL2VA review does not match the current authored inputs: prepare the scene "
+            "again."
+        )
+
+    expected_revision = 0
+    expected_identity = ""
+    advance = False
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is not None and pe.fl2va_request_is_replay(record, request_identity):
+                return {
+                    "kind": "prepare",
+                    "payload": payload(
+                        "ready",
+                        "This enhancement action was already processed and its proposal is "
+                        "unchanged.",
+                        proposal=record,
+                    ),
+                }
+            verdict = pe.fl2va_submission_verdict(
+                record, carried_revision=carried_revision, fingerprint=fingerprint
+            )
+            if verdict.get("kind") != "admit":
+                return stale(
+                    "The FL2VA review is out of date: "
+                    + (
+                        "re-read the head and prepare again."
+                        if verdict.get("reason") == "ahead"
+                        else "prepare the scene again."
+                    )
+                )
+            advance = bool(verdict.get("advance"))
+            expected_revision = 0 if record is None else int(record.head_revision)
+            expected_identity = "" if record is None else str(record.record_identity)
+            eligible = set(pe.eligible_clip_ids(clips))
+            if (
+                record is not None
+                and not advance
+                and bool(record.entries)
+                and eligible <= set(record.coverage)
+            ):
+                return {
+                    "kind": "prepare",
+                    "payload": payload(
+                        "ready",
+                        f"Prompt enhancement ready: {len(record.entries)} prompt(s). "
+                        "Review and approve to generate.",
+                        proposal=record,
+                    ),
+                }
+    except pe.Fl2vaHeadBusy:
+        return error(
+            "Another FL2VA enhancement action is in progress for this project. Try again."
+        )
+
+    # (3) exactly one request, then the merged post-response validation before publication.
+    requested_ids = tuple(
+        clip_id for clip_id in clip_ids if clip_id in set(pe.eligible_clip_ids(clips))
+    )
+    if not requested_ids:
+        return {
+            "kind": "prepare",
+            "payload": payload(
+                "ready",
+                "No clip is eligible ("
+                + _enhancement_no_work_reason(clips)
+                + "), so nothing was requested.",
+            ),
+        }
+    post_clips = [
+        clip
+        for clip in (clips or ())
+        if str(clip.get("id") or "") in set(requested_ids)
+    ]
+    try:
+        scene = scene_factory()
+        decoded = pe.request_proposal(scene, requested_ids, transport=transport, env=env)
+        answer = pe.validate_entries(decoded, scene=scene, requested_ids=requested_ids)
+        validated = pe.fl2va_post_response_validation(
+            answer,
+            clips=post_clips,
+            frame_counts=frame_counts,
+            anchors=anchors,
+            lower_bounds=authored_scan.get("lower_bounds"),
+        )
+    except pe.EnhancementError as exc:
+        return error(exc.message)
+
+    entries = []
+    coverage = []
+    frame_counts_by_id = {str(clip.get("id") or ""): clip for clip in post_clips}
+    for clip_id in requested_ids:
+        clip = frame_counts_by_id.get(clip_id) or {}
+        composed = str((validated.get("prompts") or {}).get(clip_id) or "")
+        resolved_rows = tuple(
+            (str(row.get("guide_id") or ""), int(row.get("resolved_index")))
+            for row in ((validated.get("resolved") or {}).get(clip_id) or ())
+            if isinstance(row, Mapping)
+        )
+        guides = tuple(
+            pe.Fl2vaGuideEntry(
+                guide_id=str(row.get("guide_id") or ""),
+                frame_asset=_enhancement_fl2va_frame_identity(row),
+                authored_frame_idx=row.get("frame_idx"),
+                timing_mode=str(row.get("timing_mode") or ""),
+            )
+            for row in (clip.get("guides") or ())
+            if isinstance(row, Mapping)
+        )
+        entries.append(
+            pe.Fl2vaEntry(
+                clip_id=clip_id,
+                prompt=composed,
+                guides=guides,
+                frame_count=int(frame_counts.get(clip_id, 0)),
+                guide_frames=resolved_rows,
+            )
+        )
+        coverage.append(clip_id)
+
+    # (4) one atomic publication of the text plus its resolved indices, or nothing at all.
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner):
+            current = pe.read_fl2va_record(cache_root, owner)
+            current_revision = 0 if current is None else int(current.head_revision)
+            current_identity = "" if current is None else str(current.record_identity)
+            if (current_revision, current_identity) != (expected_revision, expected_identity):
+                return stale(
+                    "The FL2VA review changed while the request was running: review it again."
+                )
+            if current is not None and pe.fl2va_request_is_replay(
+                current, request_identity
+            ):
+                return {
+                    "kind": "prepare",
+                    "payload": payload(
+                        "ready",
+                        "This enhancement action was already published and its proposal is "
+                        "unchanged.",
+                        proposal=current,
+                    ),
+                }
+            published = pe.fl2va_record_published(
+                current,
+                mode="fl2va",
+                schema_id=pe.FL2VA_SCHEMA_ID,
+                fingerprint=fingerprint,
+                coverage=tuple(coverage),
+                action_state="ready",
+                entries=tuple(entries),
+                request_id=request_identity,
+            )
+            pe.write_fl2va_record(cache_root, owner, published)
+    except pe.Fl2vaHeadBusy:
+        return error(
+            "Another FL2VA enhancement action is in progress for this project. Try again."
+        )
+    except pe.EnhancementError as exc:
+        return error(exc.message)
+    return {
+        "kind": "prepare",
+        "payload": payload(
+            "ready",
+            f"Prompt enhancement ready: {len(entries)} prompt(s). Review and approve to "
+            "generate.",
+            proposal=published,
+        ),
+    }
+
+
 def _extend_enhanced(
     *,
     extender_instance,
@@ -6227,6 +6670,7 @@ def _extend_enhanced(
     approval,
     prompt=None,
     refine_enabled=False,
+    continue_existing_video=None,
     cache_root,
     manifest,
     render_inputs,
@@ -6242,13 +6686,29 @@ def _extend_enhanced(
     combination gate, so no credential read, proposal-record read, request build, prompt-pack
     synchronization or sampling can precede it.  The submitted graph (``prompt``) is only
     read for the two prompt-side configuration refusals below; it is never transmitted.
+
+    The gate's facts are computed from values this pass already holds and from the submitted
+    graph: the First-source values of the parsed clips, the loaded continuation value, the
+    *wired* continuation/Prompt Pack links in the submitted node, the Latent Refine flag and
+    the run mode.  All five FL2VA unsupported inputs are therefore refused before any
+    stateful work, and a Prepare/Regenerate pass - which by design resolves neither a
+    continuation nor a Prompt Pack - cannot slip past a wired one.
     """
     scope_error = _enhancement_scope_error(
         mode=mode,
         generation_mode=generation_mode,
         motion_context=motion_context,
         run_mode=run_mode,
-        prompt_pack_connected=prompt_pack_connected,
+        prompt_pack_connected=prompt_pack_connected
+        or _enhancement_submitted_link(prompt, owner, "prompt_pack"),
+        first_source=any(
+            str(clip.get("first_source") or "manual") == "previous_clip"
+            for clip in (clips or ())
+            if isinstance(clip, Mapping)
+        ),
+        continue_existing_video=continue_existing_video is not None
+        or _enhancement_submitted_link(prompt, owner, "continue_existing_video"),
+        latent_refine=bool(refine_enabled),
     )
     if scope_error is not None:
         raise pe.ConfigurationError("configuration", scope_error)
@@ -6356,45 +6816,79 @@ def _extend_enhanced(
         max_items=MAX_MIXED_REF_ITEMS,
     )
 
-    facts = _enhancement_slot_facts(
-        clips=clips,
-        refs=refs,
-        ref_videos=ref_videos,
-        ref_video_audios=ref_video_audios,
-        local_picture_slots=local_picture_slots,
-        standalone_audio_plan=standalone_audio_plan,
-        assignments=assignments,
+    fl2va_request = _enhancement_generation_is_fl2va(generation_mode)
+    facts = (
+        _enhancement_fl2va_facts(
+            clips=clips,
+            refs=refs,
+            ref_videos=ref_videos,
+            ref_video_audios=ref_video_audios,
+            local_picture_slots=local_picture_slots,
+            standalone_audio_plan=standalone_audio_plan,
+            assignments=assignments,
+        )
+        if fl2va_request
+        else _enhancement_slot_facts(
+            clips=clips,
+            refs=refs,
+            ref_videos=ref_videos,
+            ref_video_audios=ref_video_audios,
+            local_picture_slots=local_picture_slots,
+            standalone_audio_plan=standalone_audio_plan,
+            assignments=assignments,
+        )
     )
     # The scene is built on demand: a pass that sends no request (zero-call reuse, an
-    # approved render, a stale approval) reads no reference bytes at all.
+    # approved render, a stale approval) reads no reference bytes at all.  Only the FL2VA
+    # path declares a schema id and the carrier's request marker; the Ref2VA path passes
+    # nothing, so its scenes are byte-identical to before.
     scene_factory = _enhancement_scene_factory(
         brief=brief,
         system_prompt=system_prompt,
         model=model,
         facts=facts,
         loader=image_loader,
+        schema_id=pe.FL2VA_SCHEMA_ID if fl2va_request else "",
+        request_id=request_id if fl2va_request else "",
     )
 
-    decision = _resolve_enhancement_execution(
-        mode=mode,
-        approval=approval,
-        brief=brief,
-        system_prompt=system_prompt,
-        model=model,
-        refresh_revision=refresh_revision,
-        clips=clips,
-        facts=facts,
-        scene_factory=scene_factory,
-        cache_root=cache_root,
-        owner=owner,
-        accounting_check=_enhancement_accounting_check(
-            assignments, MAX_MIXED_REF_ITEMS
-        ),
-        transport=transport,
-        env=env,
-        carrier=carrier,
-        request_id=request_id,
-    )
+    if fl2va_request:
+        decision = _resolve_fl2va_enhancement_execution(
+            mode=mode,
+            brief=brief,
+            system_prompt=system_prompt,
+            model=model,
+            carrier=carrier,
+            request_id=request_id,
+            owner=owner,
+            cache_root=cache_root,
+            clips=clips,
+            facts=facts,
+            scene_factory=scene_factory,
+            transport=transport,
+            env=env,
+        )
+    else:
+        decision = _resolve_enhancement_execution(
+            mode=mode,
+            approval=approval,
+            brief=brief,
+            system_prompt=system_prompt,
+            model=model,
+            refresh_revision=refresh_revision,
+            clips=clips,
+            facts=facts,
+            scene_factory=scene_factory,
+            cache_root=cache_root,
+            owner=owner,
+            accounting_check=_enhancement_accounting_check(
+                assignments, MAX_MIXED_REF_ITEMS
+            ),
+            transport=transport,
+            env=env,
+            carrier=carrier,
+            request_id=request_id,
+        )
     payload = decision.get("payload") or {}
 
     if decision.get("kind") == "render":
@@ -7580,6 +8074,9 @@ class MiniMaxH3Extender:
                 # normalised above.
                 prompt=prompt,
                 refine_enabled=refine_enabled,
+                # The loaded continuation value is a gate fact beside the submitted link; a
+                # lazy Prepare pass leaves it None and the link check covers that case.
+                continue_existing_video=continue_existing_video,
                 cache_root=_ensure_cache_root(),
                 manifest=(_ref2va_cache_state(owner) or {}).get("manifest") or {},
                 render_inputs={
@@ -8684,6 +9181,135 @@ def _clear_continue_mode_caches(owner_id, *, preserve_for=None):
                 pass
 
 
+def _fl2va_state_payload(record, *, changed=None):
+    """The bounded readback of one owner's FL2VA head (no prompt text, no path, no digest).
+
+    ``bound: false`` with ``revision: 0`` is the answer for an owner that has no record, so a
+    browser on load can tell "nothing bound yet" from "bound at revision N" without ever
+    creating anything.
+    """
+    if record is None:
+        view = {
+            "ok": True,
+            "bound": False,
+            "revision": 0,
+            "record_identity": "",
+            "approval_generation": 0,
+            "action_state": "",
+        }
+    else:
+        view = {
+            "ok": True,
+            "bound": True,
+            "revision": int(record.head_revision),
+            "record_identity": str(record.record_identity),
+            "approval_generation": int(record.approval_generation),
+            "action_state": str(record.action_state),
+        }
+    if changed is not None:
+        view["changed"] = bool(changed)
+    return view
+
+
+def _fl2va_state_readback(cache_root, owner_id, project_token):
+    """GET: the server-side head readback for one owner; a foreign token reads nothing."""
+    owner = str(owner_id or "").strip()
+    token = str(project_token or "")
+    if not owner or len(owner) > 128:
+        return 400, {"ok": False, "error": "Missing Extender node id."}
+    if not pe.fl2va_record_path(cache_root, owner).exists():
+        return 200, _fl2va_state_payload(None)
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner):
+            record = pe.read_fl2va_record(cache_root, owner)
+            if record is None:
+                return 200, _fl2va_state_payload(None)
+            if not hmac.compare_digest(
+                str(record.project_token).encode("utf-8"), token.encode("utf-8")
+            ):
+                return 409, {"ok": False, "reason": "foreign_project"}
+            return 200, _fl2va_state_payload(record)
+    except pe.Fl2vaHeadBusy:
+        return 409, {"ok": False, "reason": "busy"}
+    except pe.EnhancementError as exc:
+        return 500, {"ok": False, "error": exc.message}
+
+
+def _fl2va_state_declaration(cache_root, body):
+    """POST: one working-state declaration, resolved from persisted server state only.
+
+    Contract, in order: bounded body validation (400, no write); the record is read from its
+    own owner path under the one transaction and its **persisted** ``project_token`` must
+    match (409 ``foreign_project``, no write) - a caller-supplied owner or project string is
+    never proof of ownership; an owner with no record is acknowledged unbound without
+    creating or binding anything; a ``seq`` not greater than the persisted fence is a
+    replay/stale arrival (``changed: false``, no write); the fingerprint must be canonical and
+    an equal fingerprint writes nothing; a different fingerprint advances the head by exactly
+    one revision in one atomic write, stamping the fence and the action state.  Zero provider
+    calls: the declaration never touches a submission carrier.
+    """
+    if not isinstance(body, Mapping):
+        return 400, {
+            "ok": False,
+            "error": "The enhancement declaration body is not a JSON object.",
+        }
+    owner_id = str(body.get("owner_id") or "").strip()
+    project_token = str(body.get("project_token") or "")
+    declaration_id = str(body.get("declaration_id") or "").strip()
+    sequence = body.get("seq")
+    revision = body.get("revision")
+    fingerprint = body.get("fingerprint")
+    action_state = str(body.get("action_state") or "").strip()
+    if not owner_id or len(owner_id) > 128:
+        return 400, {"ok": False, "error": "Missing or invalid Extender node id."}
+    if not project_token or len(project_token) > pe.MAX_CARRIER_TOKEN_CHARS:
+        return 400, {"ok": False, "error": "Missing or invalid project token."}
+    if not declaration_id or len(declaration_id) > pe.MAX_CARRIER_TOKEN_CHARS:
+        return 400, {"ok": False, "error": "Missing or invalid declaration id."}
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        return 400, {"ok": False, "error": "The declaration sequence is not an integer."}
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        return 400, {"ok": False, "error": "The declaration revision is not an integer."}
+    if not pe.fl2va_fingerprint_is_canonical(fingerprint):
+        return 400, {"ok": False, "error": "The declaration fingerprint is not canonical."}
+    if action_state not in pe.FL2VA_ACTION_STATES:
+        return 400, {"ok": False, "error": "The declaration action state is not recognised."}
+    # No record means no binding: acknowledge unbound and create nothing at all.
+    if not pe.fl2va_record_path(cache_root, owner_id).exists():
+        return 200, _fl2va_state_payload(None, changed=False)
+    try:
+        with pe._fl2va_head_transaction(cache_root, owner_id):
+            record = pe.read_fl2va_record(cache_root, owner_id)
+            if record is None or str(record.mode) != "fl2va":
+                return 200, _fl2va_state_payload(None, changed=False)
+            if not hmac.compare_digest(
+                str(record.project_token).encode("utf-8"), project_token.encode("utf-8")
+            ):
+                return 409, {"ok": False, "reason": "foreign_project"}
+            if sequence <= int(record.last_declaration_seq):
+                # A replayed or stale arrival is idempotent: it writes nothing, even when
+                # its fingerprint differs.
+                return 200, _fl2va_state_payload(record, changed=False)
+            if str(record.fingerprint) == str(fingerprint):
+                # An unchanged fingerprint is current in content: no write and no fence move.
+                return 200, _fl2va_state_payload(record, changed=False)
+            advanced = pe.advance_fl2va_head(
+                record,
+                mode="fl2va",
+                schema_id=pe.FL2VA_SCHEMA_ID,
+                fingerprint=fingerprint,
+                coverage=record.coverage,
+                action_state=action_state,
+                last_declaration_seq=sequence,
+            )
+            pe.write_fl2va_record(cache_root, owner_id, advanced)
+            return 200, _fl2va_state_payload(advanced, changed=True)
+    except pe.Fl2vaHeadBusy:
+        return 409, {"ok": False, "reason": "busy"}
+    except pe.EnhancementError as exc:
+        return 500, {"ok": False, "error": exc.message}
+
+
 NODE_CLASS_MAPPINGS = {
     "MiniMaxH3Extender": MiniMaxH3Extender,
 }
@@ -9171,3 +9797,41 @@ if getattr(PromptServer, "instance", None) is not None:
                 upload_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+    @PromptServer.instance.routes.get("/h3_extender/enhancement/state")
+    async def h3_extender_enhancement_state(request):
+        """The server-side FL2VA head readback the browser reads on load and reload.
+
+        It never creates, binds or advances anything: an owner with no record reads back
+        ``bound: false`` at revision 0, and a token minted for another owner or project is
+        refused without disclosing that owner's head.
+        """
+        cache_root = _ensure_cache_root()
+        status, payload = await asyncio.to_thread(
+            _fl2va_state_readback,
+            cache_root,
+            request.query.get("owner_id", ""),
+            request.query.get("project_token", ""),
+        )
+        return web.json_response(payload, status=status)
+
+    @PromptServer.instance.routes.post("/h3_extender/enhancement/state")
+    async def h3_extender_enhancement_declare(request):
+        """One FL2VA working-state declaration: a zero-provider-call head arrival.
+
+        It travels on this existing internal route - never on the queue submission carrier,
+        which would spend a Prepare call - and the whole read-compare-write runs under the
+        one per-owner transaction the synchronous execution path also takes.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "The enhancement declaration body is not JSON."},
+                status=400,
+            )
+        cache_root = _ensure_cache_root()
+        status, payload = await asyncio.to_thread(
+            _fl2va_state_declaration, cache_root, body
+        )
+        return web.json_response(payload, status=status)

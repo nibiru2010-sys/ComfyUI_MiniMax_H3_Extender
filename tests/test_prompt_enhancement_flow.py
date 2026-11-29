@@ -37,9 +37,12 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+TESTS_DIR = Path(__file__).resolve().parent
+for entry in (str(ROOT), str(TESTS_DIR)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
 
+import fl2va_fixtures as fx  # noqa: E402
 import prompt_enhancement as pe  # noqa: E402
 import ref2va_independent as r2  # noqa: E402
 
@@ -188,11 +191,16 @@ EXTRACTED_FUNCTIONS = (
     "_build_standalone_audio_clip_plan",
     "_require_execution_blocker",
     "_enhancement_mode",
+    "_enhancement_generation_is_fl2va",
     "_enhancement_scope_error",
+    "_enhancement_submitted_link",
     "_enhancement_ref_identity",
     "_enhancement_media_identity",
     "_enhancement_identity_keys",
     "_enhancement_slot_facts",
+    "_enhancement_fl2va_facts",
+    "_enhancement_fl2va_frame_identity",
+    "_enhancement_fl2va_authored_inputs",
     "_enhancement_request_images",
     "_enhancement_load_ref_bytes",
     "_enhancement_scene_request",
@@ -211,12 +219,14 @@ EXTRACTED_FUNCTIONS = (
     "_enhancement_render_decision",
     "_auto_admitted",
     "_resolve_enhancement_execution",
+    "_resolve_fl2va_enhancement_execution",
     "_extend_enhanced",
 )
 
 EXTRACTED_ASSIGNMENTS = (
     "_AUDIO_TAG_RE",
     "_ENHANCEMENT_SCOPE_SUPPORTED",
+    "_ENHANCEMENT_FL2VA_SCOPE_SUPPORTED",
     "_ENHANCEMENT_BLOCKED_COUNT",
     "_AUTO_ADMITTED",
     "_AUTO_ADMITTED_MAX_OWNERS",
@@ -716,6 +726,9 @@ class Scene:
         *,
         mode="automatic",
         approval="",
+        prompt=None,
+        refine_enabled=False,
+        continue_existing_video=None,
         brief=None,
         system_prompt=None,
         model=None,
@@ -748,6 +761,9 @@ class Scene:
             model=self.model if model is None else model,
             refresh_revision=0 if refresh_revision is None else refresh_revision,
             approval=approval,
+            prompt=prompt,
+            refine_enabled=refine_enabled,
+            continue_existing_video=continue_existing_video,
             cache_root=self.cache,
             manifest={} if manifest is None else manifest,
             render_inputs=render_inputs(bundle),
@@ -777,9 +793,11 @@ def payload_strings(value):
 # --------------------------------------------------------------------------------------
 # scenario 1: the unsupported-combination gate (AC1 zero-call oracle)
 # --------------------------------------------------------------------------------------
+# ``SCOPE_CASES`` is scoped **per consumer**: FL2VA is admitted now, so its refusal row is
+# gone from the "this combination is refused" parametrizations.  The Off guard keeps an
+# explicit Off+FL2VA case below, and the FL2VA-only refusals are asserted by their own set.
 SCOPE_CASES = (
-    ("fl2va", {"generation_mode": "fl2va"}, "MODE: FL2VA"),
-    ("motion", {"motion_context": True}, "MOTION: ON"),
+    ("motion", {"generation_mode": "ref2va", "motion_context": True}, "MOTION: ON"),
     ("clip_by_clip", {"run_mode": "clip_by_clip"}, "run_mode=clip_by_clip"),
     ("prompt_pack", {"prompt_pack_connected": True}, "Prompt Pack"),
 )
@@ -814,6 +832,34 @@ def test_scope_error_is_none_for_off(label, kwargs, expected):
     assert _enhancement_scope_error(**fields) is None
 
 
+def test_scope_error_is_none_for_off_with_fl2va():
+    # The stronger explicit row: Off keeps today's behaviour for FL2VA too, including a
+    # dormant Motion flag and every FL2VA-only combination.
+    assert (
+        _enhancement_scope_error(
+            mode="off",
+            generation_mode="fl2va",
+            motion_context=False,
+            run_mode="full_batch",
+            prompt_pack_connected=False,
+        )
+        is None
+    )
+    assert (
+        _enhancement_scope_error(
+            mode="off",
+            generation_mode="fl2va",
+            motion_context=True,
+            run_mode="clip_by_clip",
+            prompt_pack_connected=True,
+            first_source=True,
+            continue_existing_video=True,
+            latent_refine=True,
+        )
+        is None
+    )
+
+
 def test_scope_error_supported_combination_is_none():
     assert (
         _enhancement_scope_error(
@@ -825,6 +871,72 @@ def test_scope_error_supported_combination_is_none():
         )
         is None
     )
+
+
+def test_scope_gate_admits_the_supported_fl2va_combination():
+    assert (
+        _enhancement_scope_error(
+            mode="review_first",
+            generation_mode="fl2va",
+            motion_context=True,
+            run_mode="full_batch",
+            prompt_pack_connected=False,
+            first_source=False,
+            continue_existing_video=False,
+            latent_refine=False,
+        )
+        is None
+    ), "a dormant Motion flag is inert for FL2VA and may never be refused"
+
+
+FL2VA_SCOPE_CASES = (
+    (
+        "previous_clip_first_source",
+        {"first_source": True},
+        "Previous-clip First frame",
+    ),
+    (
+        "continue_existing_video",
+        {"continue_existing_video": True},
+        "Continue existing video",
+    ),
+    (
+        "prompt_pack",
+        {"prompt_pack_connected": True},
+        "Prompt Pack",
+    ),
+    (
+        "latent_refine",
+        {"latent_refine": True},
+        "Latent Refine",
+    ),
+    (
+        "run_mode",
+        {"run_mode": "clip_by_clip"},
+        "run_mode=clip_by_clip",
+    ),
+)
+
+
+@pytest.mark.parametrize("label,kwargs,expected", FL2VA_SCOPE_CASES)
+def test_scope_gate_refuses_each_unsupported_fl2va_input(label, kwargs, expected):
+    fields = {
+        "mode": "review_first",
+        "generation_mode": "fl2va",
+        "motion_context": False,
+        "run_mode": "full_batch",
+        "prompt_pack_connected": False,
+        "first_source": False,
+        "continue_existing_video": False,
+        "latent_refine": False,
+    }
+    fields.update(kwargs)
+    message = _enhancement_scope_error(**fields)
+    assert message is not None, label
+    assert expected in message, label
+    assert "MODE: REF2VA" not in message, label
+    assert "BRIEF-MARKER" not in message
+    assert SYNTHETIC_KEY not in message
 
 
 # --------------------------------------------------------------------------------------
@@ -2114,3 +2226,640 @@ def test_extend_takes_the_off_branch_only_when_the_mode_is_off():
     assert [name for name in called if name.startswith("_enhancement_")] == [
         "_enhancement_mode"
     ]
+
+# --------------------------------------------------------------------------------------
+# scenario 20: the FL2VA facts/scene producer, the scope enablement and the wire
+# --------------------------------------------------------------------------------------
+FL2VA_NONCE = "fl2va-nonce-1"
+FL2VA_PROMPT_CLIP_1 = (
+    "A quiet synthetic harbour at dawn. [G1] The camera eases forward. "
+    "[G2] She turns toward the water. [G3] The light breaks over the pier."
+)
+FL2VA_PROMPT_CLIP_2 = (
+    "The synthetic middle beat begins. [G1] A gull crosses the frame. [G2] The water settles."
+)
+
+
+def fl2va_answer_entries():
+    """The canonical two-clip answer: card-order beats and the movable indices only."""
+    return (
+        {
+            "clip_id": "clip_1",
+            "description": FL2VA_PROMPT_CLIP_1,
+            "soundscape": "Synthetic gulls over water.",
+            "music": "",
+            "guide_frames": {"g2": 131, "g3": 264},
+        },
+        {
+            "clip_id": "clip_2",
+            "description": FL2VA_PROMPT_CLIP_2,
+            "soundscape": "",
+            "music": "Synthetic low strings.",
+            "guide_frames": {"g2": 96},
+        },
+    )
+
+
+class Fl2vaTransport:
+    """The one fake provider boundary on the FL2VA path: records calls, answers once.
+
+    By default it echoes the request marker it reads in the submitted text, so one transport
+    instance can answer several distinct actions of one scenario (each with its own nonce).
+    """
+
+    def __init__(self, entries=None, *, request_id=None, status=200):
+        self.entries = entries if entries is not None else fl2va_answer_entries()
+        self.request_id = request_id
+        self.status = status
+        self.calls = []
+
+    def _answer(self, body):
+        marker = self.request_id
+        if marker is None:
+            match = re.search(
+                r'Request marker: request_id=([^\\"\s]+)', bytes(body).decode("utf-8")
+            )
+            marker = match.group(1) if match else ""
+        return fx.fl2va_answer(self.entries, request_id=marker)
+
+    def __call__(self, url, headers, body, timeout):
+        payload = self._answer(body)
+        self.calls.append(
+            {
+                "url": str(url),
+                "headers": dict(headers),
+                "body": bytes(body),
+                "timeout": float(timeout),
+            }
+        )
+        return self.status, payload
+
+
+def fl2va_facts(clips):
+    """The production FL2VA facts for one clip roster (the producer under test)."""
+    return NS["_enhancement_fl2va_facts"](
+        clips=clips,
+        assignments=[],
+        refs=(),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+    )
+
+
+def fl2va_fingerprint(clips, *, brief=BRIEF, mode="review_first"):
+    """The authored-input fingerprint the execution path recomputes, via its own helpers."""
+    authored = NS["_enhancement_fl2va_authored_inputs"](
+        mode=mode,
+        brief=brief,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        clips=clips,
+        facts=fl2va_facts(clips),
+    )
+    return pe.fl2va_input_fingerprint(**authored)
+
+
+def fl2va_carrier(revision, fingerprint, *, kind="prepare", nonce=FL2VA_NONCE):
+    payload = {"kind": kind, "scope": "all", "nonce": nonce}
+    if kind == "auto":
+        payload = {"kind": "auto", "token": nonce}
+    payload["revision"] = revision
+    payload["fingerprint"] = fingerprint
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def submitted_graph(inputs=None, owner=OWNER):
+    """The hidden PROMPT graph the host hands the node, reduced to the Extender node."""
+    return {str(owner): {"class_type": "MiniMaxH3Extender", "inputs": dict(inputs or {})}}
+
+
+def fl2va_scene(tmp_path, clips=None):
+    roster = clips if clips is not None else fx.fl2va_clips()
+    # Descriptors travel as their path-free mapping form: the block base state JSON-encodes
+    # the clips, exactly like a real execution, and no test double needs image bytes here.
+    return Scene(tmp_path, fx.jsonable_clips(roster))
+
+
+def fl2va_clip(
+    clip_id="clip_1",
+    *,
+    duration=15.0,
+    guides=(),
+    first_frame=None,
+    last_frame=None,
+    first_source="manual",
+    validated=False,
+):
+    clip = make_clip(clip_id, duration=duration, validated=validated)
+    clip["guides"] = [dict(row) for row in guides]
+    clip["first_frame"] = first_frame
+    clip["last_frame"] = last_frame
+    clip["first_source"] = first_source
+    return clip
+
+
+def fl2va_guide(guide_id, index, mode, image="A"):
+    return {
+        "guide_id": guide_id,
+        "frame": fx.SYNTHETIC_IMAGES[image],
+        "frame_idx": int(index),
+        "timing_mode": mode,
+    }
+
+
+def test_fl2va_scene_carries_frame_count_and_guide_rows():
+    clips = fx.fl2va_clips()
+    facts = fl2va_facts(clips)
+    assert [fact["frame_count"] for fact in facts] == [362, 192]
+    assert [fact["frame_count"] for fact in facts] == [
+        NS["_duration_to_frames"](fx.CLIP_DURATIONS["clip_1"]),
+        NS["_duration_to_frames"](fx.CLIP_DURATIONS["clip_2"]),
+    ]
+    assert [fact["frame_count"] for fact in facts] == [
+        fx.EXPECTED_FRAME_COUNTS["clip_1"],
+        fx.EXPECTED_FRAME_COUNTS["clip_2"],
+    ]
+    assert facts[0]["guides"] == clips[0]["guides"], "the raw rows are carried, never coerced"
+    assert [row["guide_id"] for row in facts[0]["guides"]] == ["g1", "g2", "g3"]
+    assert [row["frame_idx"] for row in facts[0]["guides"]] == [114, 131, 264]
+    assert [row["timing_mode"] for row in facts[0]["guides"]] == ["fixed", "pe", "pe"]
+    assert facts[0]["first"] is True and facts[0]["last"] is True
+    assert facts[1]["first"] is False and facts[1]["last"] is True
+
+    scene = NS["_enhancement_scene_request"](
+        brief=BRIEF,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        facts=facts,
+        images=(),
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        request_id=FL2VA_NONCE,
+    )
+    assert scene.schema_id == pe.FL2VA_SCHEMA_ID
+    assert scene.request_id == FL2VA_NONCE
+    assert [clip.frame_count for clip in scene.clips] == [362, 192]
+    assert [clip.guides for clip in scene.clips] == [
+        (
+            pe.GuideRow(
+                guide_id="g1",
+                frame_asset=fx.SYNTHETIC_IMAGES["A"].asset_id,
+                frame_idx=114,
+                timing_mode="fixed",
+            ),
+            pe.GuideRow(
+                guide_id="g2",
+                frame_asset=fx.SYNTHETIC_IMAGES["B"].asset_id,
+                frame_idx=131,
+                timing_mode="pe",
+            ),
+            pe.GuideRow(
+                guide_id="g3",
+                frame_asset=fx.SYNTHETIC_IMAGES["C"].asset_id,
+                frame_idx=264,
+                timing_mode="pe",
+            ),
+        ),
+        (
+            pe.GuideRow(
+                guide_id="g1",
+                frame_asset=fx.SYNTHETIC_IMAGES["B"].asset_id,
+                frame_idx=60,
+                timing_mode="fixed",
+            ),
+            pe.GuideRow(
+                guide_id="g2",
+                frame_asset=fx.SYNTHETIC_IMAGES["C"].asset_id,
+                frame_idx=96,
+                timing_mode="pe",
+            ),
+        ),
+    ]
+
+    # A negative authored index is carried unresolved: it stays -2 and is never clamped.
+    negative = [
+        fl2va_clip(
+            "clip_1",
+            duration=15.0,
+            guides=[fl2va_guide("g1", -2, "fixed")],
+            first_frame=fx.SYNTHETIC_IMAGES["A"],
+        )
+    ]
+    negative_facts = fl2va_facts(negative)
+    assert negative_facts[0]["guides"][0]["frame_idx"] == -2
+    assert negative_facts[0]["guides"][0]["timing_mode"] == "fixed"
+    negative_scene = NS["_enhancement_scene_request"](
+        brief=BRIEF,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        facts=negative_facts,
+        images=(),
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        request_id=FL2VA_NONCE,
+    )
+    assert negative_scene.clips[0].guides[0].frame_idx == -2
+
+
+def test_fl2va_scene_ref2va_is_byte_identical():
+    clips = [
+        make_clip("clip1", duration=15.0, prompt="Card text."),
+        make_clip("clip2", duration=8.0, prompt="Card text two."),
+    ]
+    facts = NS["_enhancement_slot_facts"](
+        clips=clips,
+        refs=(picture("alpha"),),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+        assignments=[],
+    )
+    # The Ref2VA facts stay exactly the six pre-change terms: no FL2VA member leaks in.
+    assert [sorted(fact) for fact in facts] == [
+        ["audio_slots", "duration", "id", "name", "pictures", "videos"],
+        ["audio_slots", "duration", "id", "name", "pictures", "videos"],
+    ]
+    scene = NS["_enhancement_scene_request"](
+        brief=BRIEF,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        facts=facts,
+        images=(),
+    )
+    assert scene.schema_id == "" and scene.request_id == ""
+    assert [(clip.frame_count, clip.guides) for clip in scene.clips] == [(0, ()), (0, ())]
+    body = pe.build_request_body(scene, ("clip1", "clip2"))
+    text = body.decode("utf-8")
+    assert "Schema: fl2va-enhancement/1" not in text
+    assert "frames=" not in text and "guides=" not in text
+    assert "prompts" in text
+    # The Ref2VA base fingerprint is unchanged by the added FL2VA-only terms.
+    base = pe.base_fingerprint(
+        brief=BRIEF,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        refresh_revision=0,
+        clips=facts,
+    )
+    # The Ref2VA base fingerprint is unchanged by the FL2VA-only fact members: the same
+    # facts with the added keys stripped produce the identical digest.
+    stripped = [
+        {
+            key: value
+            for key, value in fact.items()
+            if key not in ("frame_count", "guides", "first", "last")
+        }
+        for fact in facts
+    ]
+    assert base == pe.base_fingerprint(
+        brief=BRIEF,
+        system_prompt=SYSTEM_PROMPT,
+        model=MODEL,
+        refresh_revision=0,
+        clips=stripped,
+    )
+
+
+@pytest.mark.parametrize(
+    "label,kwargs,prompt",
+    (
+        ("previous_clip_first_source", {"clips": "previous_clip"}, None),
+        (
+            "continue_existing_video",
+            {},
+            submitted_graph(
+                {"continue_existing_video": ["7", 0], "enhancement_approval": ""}
+            ),
+        ),
+        (
+            "prompt_pack_lazily_connected",
+            {},
+            submitted_graph({"prompt_pack": ["9", 0], "enhancement_approval": ""}),
+        ),
+        ("latent_refine", {"refine_enabled": True}, None),
+        ("run_mode", {"run_mode": "clip_by_clip"}, None),
+        ("prompt_pack_connected", {"prompt_pack_connected": True}, None),
+        (
+            "continue_existing_video_loaded",
+            {"continue_existing_video": {"id": "abc"}},
+            None,
+        ),
+    ),
+)
+def test_unsupported_fl2va_inputs_spend_nothing(tmp_path, label, kwargs, prompt):
+    clips = [make_clip("clip1")]
+    if kwargs.get("clips") == "previous_clip":
+        kwargs = dict(kwargs)
+        clips = [fl2va_clip("clip1", first_source="previous_clip")]
+        kwargs.pop("clips")
+    scene = Scene(tmp_path, clips)
+    with pytest.raises(pe.ConfigurationError) as info:
+        scene.call(
+            mode="review_first",
+            generation_mode="fl2va",
+            motion_context=False,
+            env=RaisingEnv(),
+            prompt=prompt,
+            **kwargs,
+        )
+    message = info.value.message
+    assert info.value.category == "configuration"
+    assert len(message) <= 400
+    assert "FL2VA" in message
+    expected = {
+        "previous_clip_first_source": "Previous-clip First frame",
+        "continue_existing_video": "Continue existing video",
+        "continue_existing_video_loaded": "Continue existing video",
+        "prompt_pack_lazily_connected": "Prompt Pack",
+        "prompt_pack_connected": "Prompt Pack",
+        "latent_refine": "Latent Refine",
+        "run_mode": "run_mode=clip_by_clip",
+    }[label]
+    assert expected in message
+    assert "Current:" in message
+    # Zero transport calls, zero renders, no credential read, no record, no cache directory.
+    assert scene.transport.calls == []
+    assert scene.renderer.calls == []
+    assert not pe.fl2va_record_path(scene.cache, OWNER).exists()
+    assert not pe.proposal_root(scene.cache).exists()
+    assert SYNTHETIC_KEY not in message
+    assert BRIEF not in message
+
+
+def test_the_fl2va_gate_is_not_vacuous_and_a_dormant_motion_flag_is_inert(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    fingerprint = fl2va_fingerprint(clips)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        motion_context=True,
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 1, "the positive path reaches exactly one provider call"
+    assert pe.read_fl2va_record(scene.cache, OWNER) is not None
+    assert scene.renderer.calls == []
+
+
+def test_fl2va_ordinary_queue_never_renders_and_spends_nothing(tmp_path):
+    scene = fl2va_scene(tmp_path)
+    with pytest.raises(pe.ConfigurationError) as info:
+        scene.call(
+            mode="review_first",
+            generation_mode="fl2va",
+            env=RaisingEnv(),
+        )
+    assert info.value.category == "configuration"
+    assert "revision" in info.value.message and "fingerprint" in info.value.message
+    assert scene.transport.calls == []
+    assert scene.renderer.calls == []
+    assert not pe.fl2va_record_path(scene.cache, OWNER).exists()
+
+
+def test_fl2va_preflight_rejects_before_any_request(tmp_path):
+    # Three movable rows cannot fit a 22-frame clip (interior 1..20, 17-frame gap).
+    clips = [
+        fl2va_clip(
+            "clip_1",
+            duration=0.9375,
+            guides=[
+                fl2va_guide("g1", 1, "pe", "A"),
+                fl2va_guide("g2", 1, "pe", "B"),
+                fl2va_guide("g3", 1, "pe", "C"),
+            ],
+            first_frame=fx.SYNTHETIC_IMAGES["A"],
+        )
+    ]
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    fingerprint = fl2va_fingerprint(clips)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "error"
+    assert state["enhancement_message"]
+    assert transport.calls == [], "an infeasible authored schedule sends zero requests"
+    assert scene.renderer.calls == []
+    assert not pe.fl2va_record_path(scene.cache, OWNER).exists()
+    assert not pe.proposal_root(scene.cache).exists()
+
+
+def test_fl2va_accepted_entries_persist_resolved_indices(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    fingerprint = fl2va_fingerprint(clips)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+
+    assert len(transport.calls) == 1, "one legal scene is exactly one provider call"
+    body = transport.calls[0]["body"].decode("utf-8")
+    assert "Schema: fl2va-enhancement/1" in body
+    assert "frames=362" in body and "frames=192" in body
+    assert "id=g1 token=[G1] mode=fixed" in body
+    assert "fps=24" in body
+
+    record = pe.read_fl2va_record(scene.cache, OWNER)
+    assert record is not None
+    assert record.head_revision == 0, "the creation publication starts the head at revision 0"
+    assert record.project_token
+    assert len(record.project_token) == 32
+    assert pe.fl2va_fingerprint_is_canonical(record.record_identity)
+    assert record.fingerprint == fingerprint
+    assert record.action_state == "ready"
+    assert [entry.clip_id for entry in record.entries] == ["clip_1", "clip_2"]
+    assert [entry.frame_count for entry in record.entries] == [362, 192]
+    assert record.entries[0].prompt == (
+        "A quiet synthetic harbour at dawn. [G1 @ 4.75 s] The camera eases forward. "
+        "[G2 @ 5.46 s] She turns toward the water. [G3 @ 11.00 s] The light breaks over "
+        "the pier."
+    )
+    assert record.entries[0].guide_frames == (("g1", 114), ("g2", 131), ("g3", 264))
+    assert record.entries[0].guides[0] == pe.Fl2vaGuideEntry(
+        guide_id="g1",
+        frame_asset=fx.SYNTHETIC_IMAGES["A"].asset_id,
+        authored_frame_idx=114,
+        timing_mode="fixed",
+    )
+    assert record.entries[1].guide_frames == (("g1", 60), ("g2", 96))
+    assert record.entries[1].prompt.endswith("[G2 @ 4.00 s] The water settles.")
+    # One atomic publication: the text and its resolved indices landed in one record file.
+    root = pe.proposal_root(scene.cache)
+    assert sorted(item.name for item in root.iterdir()) == [f"{OWNER}.fl2va.json"]
+    assert not any(item.name.endswith(".tmp") for item in root.iterdir())
+    assert scene.renderer.calls == []
+    state = scene.state(result)
+    assert state["enhancement_status"] == "ready"
+    assert [row["clip_id"] for row in state["enhancement_entries"]] == ["clip_1", "clip_2"]
+
+
+def test_fl2va_repeat_prepare_of_a_current_record_costs_no_call(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    fingerprint = fl2va_fingerprint(clips)
+    scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, fingerprint),
+    )
+    assert len(transport.calls) == 1
+    record = pe.read_fl2va_record(scene.cache, OWNER)
+    before = pe.fl2va_record_path(scene.cache, OWNER).read_bytes()
+
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(record.head_revision, record.fingerprint, nonce=FL2VA_NONCE + "-2"),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "ready"
+    assert len(transport.calls) == 1, "a current complete record costs zero calls"
+    assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == before
+    assert scene.renderer.calls == []
+
+
+def test_fl2va_stale_submission_refuses_without_a_call_or_a_write(tmp_path):
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    first = fl2va_fingerprint(clips, brief=BRIEF)
+    scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, first),
+    )
+    assert len(transport.calls) == 1
+    record = pe.read_fl2va_record(scene.cache, OWNER)
+    assert record.fingerprint == first
+    assert record.head_revision == 0
+
+    # An authored edit advancing the head: the same revision with a new fingerprint.
+    edited_brief = "BRIEF-MARKER-SYNTHETIC an edited scene"
+    edited = fl2va_fingerprint(clips, brief=edited_brief)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        brief=edited_brief,
+        transport=transport,
+        approval=fl2va_carrier(0, edited, nonce=FL2VA_NONCE + "-2"),
+    )
+    assert scene.state(result)["enhancement_status"] == "ready"
+    assert len(transport.calls) == 2
+    advanced = pe.read_fl2va_record(scene.cache, OWNER)
+    assert advanced.head_revision == 1
+    assert advanced.fingerprint == edited
+    before = pe.fl2va_record_path(scene.cache, OWNER).read_bytes()
+
+    # Behind the head with a different fingerprint is stale: no call, no write.
+    third_brief = "BRIEF-MARKER-SYNTHETIC a third scene"
+    behind = fl2va_fingerprint(clips, brief=third_brief)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        brief=third_brief,
+        transport=transport,
+        approval=fl2va_carrier(0, behind, nonce=FL2VA_NONCE + "-3"),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale"
+    assert len(transport.calls) == 2
+    assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == before
+
+    # Ahead of the head requires a re-read: also no call and no write.
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        brief=third_brief,
+        transport=transport,
+        approval=fl2va_carrier(advanced.head_revision + 4, behind, nonce=FL2VA_NONCE + "-4"),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale"
+    assert "re-read" in state["enhancement_message"]
+    assert len(transport.calls) == 2
+    assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == before
+
+    # A shape-valid but wrong fingerprint is refused as stale, never trusted.
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(advanced.head_revision, "f" * 64, nonce=FL2VA_NONCE + "-5"),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale"
+    assert len(transport.calls) == 2
+    assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == before
+    assert scene.renderer.calls == []
+
+
+def test_fl2va_stale_publication_changes_nothing(tmp_path):
+    """A head that moved while the request was in flight makes the publication stale."""
+
+    clips = fx.fl2va_clips()
+    scene = fl2va_scene(tmp_path, clips)
+    transport = Fl2vaTransport()
+    first = fl2va_fingerprint(clips, brief=BRIEF)
+    scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        transport=transport,
+        approval=fl2va_carrier(0, first),
+    )
+    assert len(transport.calls) == 1
+
+    class RacingTransport(Fl2vaTransport):
+        """Answers normally, but first commits a competing head arrival."""
+
+        def __call__(self, url, headers, body, timeout):
+            current = pe.read_fl2va_record(scene.cache, OWNER)
+            advanced = pe.advance_fl2va_head(
+                current,
+                mode="fl2va",
+                schema_id=pe.FL2VA_SCHEMA_ID,
+                fingerprint="e" * 64,
+                coverage=current.coverage,
+                action_state="preparing",
+                last_declaration_seq=1,
+            )
+            pe.write_fl2va_record(scene.cache, OWNER, advanced)
+            self.head_bytes = pe.fl2va_record_path(scene.cache, OWNER).read_bytes()
+            return super().__call__(url, headers, body, timeout)
+
+    racing = RacingTransport()
+    edited_brief = "BRIEF-MARKER-SYNTHETIC a racing scene"
+    edited = fl2va_fingerprint(clips, brief=edited_brief)
+    result = scene.call(
+        mode="review_first",
+        generation_mode="fl2va",
+        brief=edited_brief,
+        transport=racing,
+        approval=fl2va_carrier(0, edited, nonce=FL2VA_NONCE + "-race"),
+    )
+    state = scene.state(result)
+    assert state["enhancement_status"] == "stale"
+    assert "changed while the request was running" in state["enhancement_message"]
+    assert len(racing.calls) == 1, "the in-flight call was spent, and nothing followed it"
+    stored = pe.read_fl2va_record(scene.cache, OWNER)
+    assert stored is not None
+    assert stored.fingerprint == "e" * 64, "the competing arrival is the persisted head"
+    assert stored.head_revision == 1
+    assert stored.action_state == "preparing", "the stale publication never owned the head"
+    assert pe.fl2va_record_path(scene.cache, OWNER).read_bytes() == racing.head_bytes
+    assert scene.renderer.calls == []

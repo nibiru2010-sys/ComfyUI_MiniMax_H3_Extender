@@ -118,11 +118,16 @@ ENHANCEMENT_FUNCTIONS = (
     "_select_standalone_audio_refs_for_prompt",
     "_build_standalone_audio_clip_plan",
     "_enhancement_mode",
+    "_enhancement_generation_is_fl2va",
     "_enhancement_scope_error",
+    "_enhancement_submitted_link",
     "_enhancement_ref_identity",
     "_enhancement_media_identity",
     "_enhancement_identity_keys",
     "_enhancement_slot_facts",
+    "_enhancement_fl2va_facts",
+    "_enhancement_fl2va_frame_identity",
+    "_enhancement_fl2va_authored_inputs",
     "_enhancement_request_images",
     "_enhancement_scene_request",
     "_enhancement_scene_factory",
@@ -140,6 +145,7 @@ ENHANCEMENT_FUNCTIONS = (
     "_enhancement_render_decision",
     "_auto_admitted",
     "_resolve_enhancement_execution",
+    "_resolve_fl2va_enhancement_execution",
     "_extend_enhanced",
 )
 
@@ -147,6 +153,7 @@ ENHANCEMENT_FUNCTIONS = (
 ENHANCEMENT_ASSIGNMENTS = (
     "_AUDIO_TAG_RE",
     "_ENHANCEMENT_SCOPE_SUPPORTED",
+    "_ENHANCEMENT_FL2VA_SCOPE_SUPPORTED",
     "_ENHANCEMENT_BLOCKED_COUNT",
     "_AUTO_ADMITTED",
     "_AUTO_ADMITTED_MAX_OWNERS",
