@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
@@ -23,7 +24,11 @@ const BULK_SEEDS = "extender.general.randomize-clip-seeds";
 
 const clipRegenerate = (id) => `extender.clip.${id}.regenerate`;
 const clipEnhancedPrompt = (id) => `extender.clip.${id}.enhanced-prompt`;
-const clipCopyToSource = (id) => `extender.clip.${id}.copy-to-source`;
+const clipCopyText = (id) => `extender.clip.${id}.copy-text`;
+const clipExpandPrompt = (id) => `extender.clip.${id}.expand-prompt`;
+const clipReviewState = (id) => `extender.clip.${id}.review-state`;
+const guideAdd = (id) => `extender.clip.${id}.guide.add`;
+const guideNav = (clipId, guideId, member) => `extender.clip.${clipId}.guide.${guideId}.${member}`;
 
 const IDENTITY = "sha256:5d41402abc4b2a76b9719d911017c592";
 const ENTRIES = [
@@ -36,6 +41,61 @@ const OUT_OF_DATE_TEXT = "Proposal out of date: brief. Prepare or Regenerate to 
 const SUPPORTED_PATH = "MODE: REF2VA with MOTION: OFF and run_mode=full_batch";
 
 // ---------------------------------------------------------------- DOM stubs
+
+// One shared "focused element", so the module's repaint restoration is observable exactly
+// as it is in a browser (`document.activeElement`).
+let activeElement = null;
+
+function makeRange() {
+    return {
+        startContainer: null,
+        startOffset: 0,
+        endContainer: null,
+        endOffset: 0,
+        setStart(node, offset) {
+            this.startContainer = node;
+            this.startOffset = offset;
+        },
+        setEnd(node, offset) {
+            this.endContainer = node;
+            this.endOffset = offset;
+        },
+        collapse() {},
+        selectNodeContents(node) {
+            this.startContainer = node;
+            this.endContainer = node;
+            this.startOffset = 0;
+            this.endOffset = 0;
+        },
+        cloneRange() {
+            const copy = makeRange();
+            copy.startContainer = this.startContainer;
+            copy.startOffset = this.startOffset;
+            copy.endContainer = this.endContainer;
+            copy.endOffset = this.endOffset;
+            return copy;
+        },
+    };
+}
+
+function makeSelection() {
+    const selection = {
+        range: null,
+        get rangeCount() {
+            return selection.range ? 1 : 0;
+        },
+        getRangeAt() {
+            return selection.range;
+        },
+        removeAllRanges() {
+            selection.range = null;
+        },
+        addRange(range) {
+            selection.range = range;
+        },
+    };
+    return selection;
+}
 
 function makeElement(tag = "div") {
     const element = {
@@ -102,11 +162,19 @@ function makeElement(tag = "div") {
         closest() {
             return null;
         },
-        focus() {},
-        blur() {},
+        focus() {
+            activeElement = element;
+        },
+        blur() {
+            if (activeElement === element) activeElement = null;
+        },
         click() {},
         remove() {},
-        setSelectionRange() {},
+        setSelectionRange(start, end, direction = "none") {
+            element.selectionStart = start;
+            element.selectionEnd = end;
+            element.selectionDirection = direction;
+        },
         getBoundingClientRect() {
             return { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
         },
@@ -116,9 +184,8 @@ function makeElement(tag = "div") {
 }
 
 function makeDocument() {
-    return {
+    const document = {
         head: makeElement("head"),
-        activeElement: null,
         createElement(tag) {
             return makeElement(tag);
         },
@@ -126,6 +193,9 @@ function makeDocument() {
             const node = makeElement("#text");
             node.textContent = String(text);
             return node;
+        },
+        createRange() {
+            return makeRange();
         },
         // A truthy result keeps the module's CSS-injection IIFE inert.
         getElementById() {
@@ -135,6 +205,15 @@ function makeDocument() {
             return null;
         },
     };
+    Object.defineProperty(document, "activeElement", {
+        get() {
+            return activeElement;
+        },
+        set(value) {
+            activeElement = value || null;
+        },
+    });
+    return document;
 }
 
 function walk(element, visit) {
@@ -162,7 +241,16 @@ function clip(id, seed = 10, seed_mode = "increment", validated = false) {
 
 async function fixture(options = {}) {
     const clips = options.clips || [clip("clip_1"), clip("clip_2")];
+    const generationMode = options.generationMode || "ref2va";
     const enhancementMode = options.enhancementMode || "off";
+    const selection = makeSelection();
+    const clipboardWrites = [];
+    const clipboard = options.clipboard || {
+        async writeText(text) {
+            clipboardWrites.push(String(text));
+        },
+    };
+    activeElement = null;
     const initialApproval = options.approval || "";
     // Ref2VA Motion OFF is the random-access path whose card badges and Validated guard read
     // the explicit per-clip id sets, and the supported enhancement path.
@@ -234,7 +322,7 @@ async function fixture(options = {}) {
         api,
         // ComfyUI delivers its terminal execution events through api.addEventListener,
         // and the page-hide capture installed by setup() touches window.
-        window: { addEventListener() {} },
+        window: { addEventListener() {}, getSelection() { return selection; } },
         document: makeDocument(),
         requestAnimationFrame() {},
         setTimeout,
@@ -245,6 +333,11 @@ async function fixture(options = {}) {
         Set,
         Map,
         JSON,
+        crypto: globalThis.crypto,
+        TextEncoder,
+        FormData,
+        File,
+        navigator: { clipboard },
         fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
     });
     vm.runInContext(source, context);
@@ -281,14 +374,16 @@ async function fixture(options = {}) {
                     name: "clips_json",
                     value: JSON.stringify({
                         version: 2,
-                        generation_mode: "ref2va",
+                        generation_mode: generationMode,
                         motion_context: motionContext,
                         clips,
-                        mode_clips: { ref2va: clips, fl2va: [clip("inactive")] },
+                        mode_clips: generationMode === "fl2va"
+                            ? { ref2va: [clip("inactive")], fl2va: clips }
+                            : { ref2va: clips, fl2va: [clip("inactive")] },
                     }),
                 },
                 { name: "refs_json", value: "{}" },
-                { name: "generation_mode", value: "ref2va" },
+                { name: "generation_mode", value: generationMode },
                 { name: "motion_context", value: motionContext },
                 { name: "run_mode", value: runMode },
                 { name: "enhancement_mode", value: options.loadOrder ? "off" : enhancementMode },
@@ -495,7 +590,7 @@ async function fixture(options = {}) {
         complete(extra = {}) {
             node.onExecuted({
                 h3_extender_state: [{
-                    generation_mode: "ref2va",
+                    generation_mode: generationMode,
                     clips_json: jsonWidget.value,
                     generated: [],
                     ...extra,
@@ -597,6 +692,30 @@ async function fixture(options = {}) {
             });
             return found;
         },
+        // The guide strip's own region, the per-guide manifest controls and the payload rows.
+        guideStrip(clipId) {
+            let found = null;
+            walk(runtime().cards, (element) => {
+                if (!found && element.dataset && element.dataset.h3GuideStripClipId === String(clipId)) {
+                    found = element;
+                }
+            });
+            return found;
+        },
+        guideElement(clipId, guideId, member) {
+            return byNav(guideNav(clipId, guideId, member));
+        },
+        guideIds(clipId) {
+            const strip = this.guideStrip(clipId);
+            const ids = [];
+            walk(strip, (element) => {
+                if (element.dataset && element.dataset.h3GuideId) ids.push(String(element.dataset.h3GuideId));
+            });
+            return ids;
+        },
+        selection,
+        clipboardWrites,
+        clipboard,
     };
 }
 
@@ -667,7 +786,9 @@ test("the region follows the manifest hierarchy and exposes no refresh counter",
     for (const clipId of ["clip_1", "clip_2"]) {
         assert.equal(f.byNav(clipEnhancedPrompt(clipId)).tagName, "DIV");
         assert.equal(f.byNav(clipRegenerate(clipId)).tagName, "BUTTON");
-        assert.equal(f.byNav(clipCopyToSource(clipId)).tagName, "BUTTON");
+        assert.equal(f.byNav(clipCopyText(clipId)).tagName, "BUTTON");
+        assert.equal(f.byNav(clipExpandPrompt(clipId)).tagName, "BUTTON");
+        assert.equal(f.byNav(clipReviewState(clipId)).getAttribute("role"), "status");
     }
 
     // The pre-existing reference editor and card row are untouched members of the root.
@@ -973,7 +1094,7 @@ test("the action family is enable-gated by proposal completeness, mode and in-fl
     assert.equal(f.byNav(REGENERATE_ALL).disabled, true);
     assert.equal(perClip().disabled, true);
     assert.equal(f.byNav(APPROVE).disabled, true);
-    assert.equal(f.byNav(clipCopyToSource("clip_1")).disabled, true);
+    assert.equal(f.byNav(clipCopyText("clip_1")).disabled, true);
 
     // A complete current proposal enables both regeneration scopes and Approve.
     f.readyPayload();
@@ -1129,22 +1250,25 @@ test("Proposed, Applied and Out of date land on exactly the clips they describe"
     assert.equal(f.cardReviewState("clip_2"), "", "an uncovered clip shows no proposal label");
     assert.equal(f.cardReview("clip_1").textContent, ENTRIES[0].prompt);
     assert.equal(f.cardReview("clip_2").textContent, "", "an uncovered clip shows no proposal text");
-    assert.equal(f.byNav(clipCopyToSource("clip_2")).disabled, true);
+    assert.equal(f.byNav(clipCopyText("clip_2")).disabled, true);
     assert.equal(f.byNav(APPROVE).disabled, false);
 
     // Nothing is written without the click.
     assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
 
-    // Copy writes the shown text into that clip's editable prompt only.
-    f.byNav(clipCopyToSource("clip_1")).dispatch("click");
+    // Copy is clipboard-only: it writes the shown text to the clipboard and nothing else.
+    const approvalBefore = f.widget("enhancement_approval").value;
+    f.byNav(clipCopyText("clip_1")).dispatch("click");
     await flush();
-    assert.equal(f.state().clips[0].prompt, ENTRIES[0].prompt, "the copy reaches the clip prompt");
-    assert.equal(f.findPrompt("clip_1").value, ENTRIES[0].prompt);
+    assert.deepEqual(f.clipboardWrites, [ENTRIES[0].prompt], "the clipboard received the shown text");
+    assert.equal(f.state().clips[0].prompt, "clip_1 card prompt", "Copy never writes the clip prompt");
+    assert.equal(f.findPrompt("clip_1").value, "clip_1 card prompt");
     assert.equal(f.state().clips[1].prompt, "clip_2 card prompt", "the other clip is untouched");
-    assert.equal(f.findPrompt("clip_2").value, "clip_2 card prompt");
-    assert.equal(f.enhancement().status, "changed", "Copy stales the proposal as a source edit");
-    assert.equal(f.cardReviewState("clip_1"), "out_of_date");
-    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.enhancement().status, "ready", "Copy never stales the proposal");
+    assert.equal(f.cardReviewState("clip_1"), "proposed");
+    assert.equal(f.byNav(APPROVE).disabled, false, "Copy leaves Approve enabled");
+    assert.equal(f.widget("enhancement_approval").value, approvalBefore);
+    assert.equal(f.noticeText(), "Text copied to the clipboard");
 
     // A done payload marks Applied only for the clips the render actually sampled.
     f.complete({
@@ -1614,16 +1738,33 @@ test("a genuine resume keeps its seed under the bulk override", async () => {
 
 // ---------------------------------------------------------------- layout
 
-test("the panel stays an overlay, the cards keep their scroll region and prompt state survives", async () => {
+test("the PE region is in flow, the cards keep their scroll region and prompt state survives", async () => {
     const f = await fixture({ enhancementMode: "review_first", motionContext: false });
     const runtime = f.runtime();
-    assert.equal(runtime.enhancementBody.style.position, "absolute", "the open panel body is an overlay");
-    assert.equal(String(runtime.enhancementBody.style.zIndex), "40");
+    // The panel body participates in the node's own layout instead of covering the
+    // reference strip and the card row below it.
+    assert.notEqual(runtime.enhancementBody.style.position, "absolute",
+        "the open panel body is not an overlay");
+    assert.notEqual(String(runtime.enhancementBody.style.zIndex), "40");
+    for (const offset of ["top", "left", "right"]) {
+        assert.ok(!runtime.enhancementBody.style[offset], `the body has no ${offset} offset`);
+    }
+    assert.equal(runtime.enhancementBody.style.position, "static");
+    assert.equal(runtime.enhancementBody.style.overflowY, "auto",
+        "the expanded body scrolls internally instead of pushing controls past the viewport");
     assert.equal(runtime.root.style.display, "flex");
     assert.notEqual(runtime.generalSettings.style.position, "absolute",
         "the general row is in flow, not an overlay over the cards");
     assert.equal(runtime.cards.style.overflowX, "auto", "the card row is the scroll region");
     assert.ok(Number.parseFloat(runtime.cards.style.height) > 0);
+
+    // The disclosure reflects its own state and never touches a plan state.
+    const panel = f.byNav(PANEL);
+    assert.equal(panel.getAttribute("aria-expanded"), "false");
+    panel.open = true;
+    panel.dispatch("toggle");
+    assert.equal(panel.getAttribute("aria-expanded"), "true");
+    assert.equal(f.enhancement().status, "idle", "expanding changes no plan state");
 
     // No card element overlays the card text.
     let overlays = 0;
@@ -1643,7 +1784,43 @@ test("the panel stays an overlay, the cards keep their scroll region and prompt 
     });
     f.run("render(node, node.__h3Extender)");
     assert.equal(f.findPrompt("clip_1").scrollTop, 120);
-    assert.equal(f.findPrompt("clip_1").scrollLeft, 7);
+    assert.equal(f.findPrompt("clip_1").scrollLeft, 7, "the authored prompt's horizontal scroll survives");
+});
+
+test("copy text reports a clipboard failure without mutating or disabling Approve", async () => {
+    let reject = true;
+    const writes = [];
+    const failing = {
+        async writeText(text) {
+            if (reject) throw new Error("clipboard denied");
+            writes.push(String(text));
+        },
+    };
+    const f = await fixture({
+        enhancementMode: "review_first",
+        motionContext: false,
+        clipboard: failing,
+    });
+    f.complete({
+        enhancement_status: "ready",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: [ENTRIES[0]],
+    });
+    const before = JSON.stringify(f.state().clips);
+    f.byNav(clipCopyText("clip_1")).dispatch("click");
+    await flush();
+    assert.equal(f.enhancement().status, "ready", "a clipboard failure does not stale the proposal");
+    assert.equal(f.byNav(APPROVE).disabled, false, "Approve stays enabled");
+    assert.equal(JSON.stringify(f.state().clips), before, "no authored state changed");
+    assert.match(f.noticeText(), /could not copy/i);
+
+    // A later successful copy works and still mutates nothing.
+    reject = false;
+    f.byNav(clipCopyText("clip_1")).dispatch("click");
+    await flush();
+    assert.deepEqual(writes, [ENTRIES[0].prompt]);
+    assert.equal(JSON.stringify(f.state().clips), before);
+    assert.equal(f.byNav(APPROVE).disabled, false);
 });
 
 // ---------------------------------------------------------------- Automatic + error
@@ -2073,4 +2250,786 @@ test("the model indicator follows the real link, not the empty native widget", a
     `);
     assert.equal(live.modelIndicatorState(), "unlinked");
     assert.equal(live.modelIndicatorText(), MODEL_LINK_GUIDANCE);
+});
+
+// ---------------------------------------------------------------- FL2VA guide strip + review
+//
+// The FL2VA card surface is exercised through the real module in the same stubbed DOM: the
+// per-guide identity/ownership/result rows, the authored field that a render never rewrites,
+// the per-card review state, the aligned frame count and the repaint invariants.
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+const HASH_C = "c".repeat(64);
+const GUIDE_NAMESPACE = "5e7483ae-e52c-5d0b-8b86-9cac1ff4bae2";
+
+function descriptor(imageId, name = "guide.png") {
+    return {
+        id: imageId,
+        source_id: imageId,
+        original_name: name,
+        width: 64,
+        height: 36,
+        size_bytes: 128,
+    };
+}
+
+function modernGuide(guideId, imageId, frameIdx, timingMode, extra = {}) {
+    return {
+        guide_id: guideId,
+        frame: descriptor(imageId, `${guideId}.png`),
+        frame_idx: frameIdx,
+        timing_mode: timingMode,
+        ...extra,
+    };
+}
+
+function legacyGuide(imageId, frameIdx) {
+    return { frame: descriptor(imageId), frame_idx: frameIdx };
+}
+
+function fl2vaClip(id, guides, duration = 15.0) {
+    return { ...clip(id), duration, guide_schema: 2, guides };
+}
+
+function uuid5(namespace, name) {
+    const ns = Buffer.from(namespace.replace(/-/g, ""), "hex");
+    const hash = createHash("sha1")
+        .update(Buffer.concat([ns, Buffer.from(String(name), "utf8")]))
+        .digest();
+    hash[6] = (hash[6] & 0x0F) | 0x50;
+    hash[8] = (hash[8] & 0x3F) | 0x80;
+    const hex = hash.toString("hex");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-`
+        + `${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function fl2vaPayload(extra = {}) {
+    return {
+        enhancement_status: "ready",
+        enhancement_mode: "review_first",
+        enhancement_identity: IDENTITY,
+        enhancement_entries: [{ clip_id: "clip_1", label: "Opening", prompt: "The harbour at dawn." }],
+        plan_state: "ready",
+        revision: 3,
+        approval_generation: 1,
+        approval_token: "t".repeat(64),
+        snapshot_id: null,
+        requested_clip_ids: ["clip_1"],
+        previous_proposal: null,
+        resume_available: false,
+        enhancement_change_categories: [],
+        enhancement_clips: [{
+            clip_id: "clip_1",
+            frame_count: 362,
+            fps: 24,
+            review_state: "proposed",
+            guides: [{
+                guide_id: "g1",
+                guide_ownership: "pe",
+                authored_frame: 131,
+                proposed_frame: 264,
+                applied_frame: null,
+                resolved_seconds: 11.0,
+                lifecycle: "proposed",
+            }],
+        }],
+        ...extra,
+    };
+}
+
+test("the FL2VA guide strip and review surface expose the manifest inventory", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [
+            modernGuide("g1", HASH_A, 114, "fixed"),
+            modernGuide("g2", HASH_B, 131, "pe"),
+        ])],
+    });
+
+    const add = f.byNav(guideAdd("clip_1"));
+    assert.equal(add.tagName, "BUTTON");
+    assert.equal(add.disabled, false, "two rows leave room for a third");
+
+    const select = f.byNav(guideNav("clip_1", "g1", "timing-mode"));
+    assert.equal(select.tagName, "SELECT");
+    assert.deepEqual(select.children.map((option) => option.value), ["fixed", "pe"]);
+    assert.deepEqual(select.children.map((option) => option.textContent), ["Fixed", "PE chooses"]);
+    assert.equal(select.value, "fixed");
+
+    const frame = f.byNav(guideNav("clip_1", "g1", "frame"));
+    assert.equal(frame.tagName, "INPUT");
+    assert.equal(frame.getAttribute("role"), "text_field");
+    assert.equal(frame.max, "361", "the payload's aligned bound is the hint");
+    assert.match(String(frame.title), /authored/i);
+    assert.match(String(frame.title), /never rewrites/i);
+
+    const result = f.byNav(guideNav("clip_1", "g1", "timing-result"));
+    assert.equal(result.getAttribute("role"), "status");
+    assert.equal(result.textContent, "Fixed frame 114 (4.75 s)");
+
+    const image = f.byNav(guideNav("clip_1", "g1", "image"));
+    const remove = f.byNav(guideNav("clip_1", "g1", "remove"));
+    assert.equal(image.tagName, "BUTTON");
+    assert.equal(remove.tagName, "BUTTON");
+    assert.equal(String(image.title).includes("double-click"), true);
+
+    const reviewState = f.byNav(clipReviewState("clip_1"));
+    assert.equal(reviewState.getAttribute("role"), "status");
+    assert.ok(textOf(f.guideStrip("clip_1")).includes("362 frames"));
+    assert.ok(textOf(f.guideStrip("clip_1")).includes("24 fps"));
+
+    const ids = f.allNavIds();
+    assert.equal(new Set(ids).size, ids.length, "every ai-nav id is unique");
+    assert.deepEqual(
+        f.guideIds("clip_1"),
+        ["g1", "g2"],
+        "the guide identities are stable ids, never row positions",
+    );
+});
+
+test("a legacy clip gains the deterministic guide ids and saves guide_schema 2", async () => {
+    const legacy = {
+        ...clip("clip_1"),
+        duration: 15.0,
+        guides: [legacyGuide(HASH_A, 114), legacyGuide(HASH_B, 131)],
+    };
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [legacy],
+    });
+    f.run("updateHidden(node, node.__h3Extender)");
+    const saved = f.state().clips[0];
+    assert.equal(saved.guide_schema, 2, "a save writes the modern container");
+    assert.deepEqual(saved.guides.map((row) => row.guide_id), [
+        uuid5(GUIDE_NAMESPACE, `clip_1|0|114|${HASH_A}`),
+        uuid5(GUIDE_NAMESPACE, `clip_1|1|131|${HASH_B}`),
+    ], "the one-time backfill is the backend's own uuid5 derivation, in row order");
+    assert.deepEqual(saved.guides.map((row) => row.timing_mode), ["fixed", "fixed"]);
+    assert.deepEqual(saved.guides.map((row) => row.frame_idx), [114, 131]);
+
+    // A reload reproduces the ids because they are persisted, not re-derived.
+    const reloaded = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: JSON.parse(JSON.stringify(f.state().clips)),
+    });
+    f.run("updateHidden(node, node.__h3Extender)");
+    assert.deepEqual(
+        Array.from(reloaded.runtime().state.clips[0].guides, (row) => row.guide_id),
+        saved.guides.map((row) => row.guide_id),
+    );
+
+    // A Ref2VA clip never gains the FL2VA container.
+    const ref2va = await fixture({ clips: [clip("clip_1")] });
+    ref2va.run("updateHidden(node, node.__h3Extender)");
+    assert.equal(ref2va.state().clips[0].guide_schema, undefined);
+});
+
+test("a removed guide id is never reassigned and a new row gets a fresh opaque id", async () => {
+    const legacy = {
+        ...clip("clip_1"),
+        duration: 15.0,
+        guides: [legacyGuide(HASH_A, 114), legacyGuide(HASH_B, 131)],
+    };
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [legacy],
+    });
+    const [surviving, removed] = Array.from(
+        f.runtime().state.clips[0].guides,
+        (row) => row.guide_id,
+    );
+    assert.ok(surviving && removed && surviving !== removed);
+
+    // Remove row 2 through its manifest control.
+    f.byNav(guideNav("clip_1", removed, "remove")).dispatch("click");
+    assert.deepEqual(
+        Array.from(f.runtime().state.clips[0].guides, (row) => row.guide_id),
+        [surviving],
+    );
+    assert.deepEqual(f.guideIds("clip_1"), [surviving], "identifiers stay attached to their row");
+
+    // Add a row through the real upload flow; the new row's id is fresh, never a derivation
+    // from the clip id and the ordinal, and never the removed row's identity.
+    f.context.fetch = async () => ({
+        ok: true,
+        json: async () => ({ ok: true, ref: descriptor(HASH_C, "added.png") }),
+    });
+    f.context.__alerts = [];
+    f.context.alert = (message) => f.context.__alerts.push(String(message));
+    await f.run(
+        "uploadClipFrame(node, node.__h3Extender, 0, 'guide', new File(['x'], 'added.png'), 1)",
+    );
+    const rows = f.runtime().state.clips[0].guides;
+    assert.equal(rows.length, 2, JSON.stringify(f.context.__alerts));
+    assert.equal(rows[0].guide_id, surviving);
+    assert.notEqual(rows[1].guide_id, surviving);
+    assert.notEqual(rows[1].guide_id, removed);
+    assert.deepEqual(f.guideIds("clip_1"), Array.from(rows, (row) => row.guide_id));
+});
+
+test("a modern row's raw values round-trip without a client clamp", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [{
+            ...clip("clip_1"),
+            duration: 15.0,
+            guide_schema: 2,
+            guides: [
+                modernGuide("g1", HASH_A, 131.5, "pe"),
+                modernGuide("g2", HASH_B, "oops", "bogus"),
+                modernGuide("g3", HASH_C, null, "fixed"),
+                modernGuide("g4", HASH_A, 200, "fixed"),
+            ],
+        }],
+    });
+    f.run("updateHidden(node, node.__h3Extender)");
+    const saved = f.state().clips[0].guides;
+    assert.equal(saved.length, 3, "the existing three-row cap is kept");
+    assert.deepEqual(saved.map((row) => row.guide_id), ["g1", "g2", "g3"]);
+    assert.deepEqual(saved.map((row) => row.frame_idx), [131.5, "oops", null],
+        "an invalid raw frame index is preserved for the backend's strict validator");
+    assert.deepEqual(saved.map((row) => row.timing_mode), ["pe", "bogus", "fixed"]);
+    assert.equal(f.byNav(guideAdd("clip_1")).disabled, true, "Add Guide is disabled at the cap");
+});
+
+test("the ownership control flips the mode, keeps the authored value and sends one bounded toggle", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [
+            modernGuide("g1", HASH_A, 131, "fixed"),
+            modernGuide("g2", HASH_B, 264, "pe"),
+        ])],
+    });
+    f.runtime().enhancementHead.projectToken = "p".repeat(32);
+    f.runtime().enhancementHead.revision = 3;
+    f.context.__posts = [];
+    f.context.fetch = async (url, options) => {
+        f.context.__posts.push({ url, body: JSON.parse(options.body) });
+        return {
+            ok: true,
+            json: async () => ({
+                ok: true,
+                bound: true,
+                changed: true,
+                revision: 4,
+                record_identity: "identity",
+                guide_updates: [{ guide_id: "g1", authored_frame: 130 }],
+            }),
+        };
+    };
+
+    const select = f.byNav(guideNav("clip_1", "g1", "timing-mode"));
+    select.value = "pe";
+    select.dispatch("change");
+    await flush();
+    await flush();
+
+    const row = f.runtime().state.clips[0].guides[0];
+    assert.equal(row.timing_mode, "pe", "the ownership flip is persisted");
+    assert.equal(row.frame_idx, 130, "only a backend-pinned value changes the authored index");
+    const posts = f.context.__posts;
+    assert.equal(posts.length, 1, "exactly one declaration is sent per toggle");
+    assert.equal(posts[0].url, "/h3_extender/enhancement/state");
+    assert.deepEqual(
+        Object.keys(posts[0].body).sort(),
+        ["guide_toggle", "owner_id", "project_token"].sort(),
+        "the bounded toggle body is the declared shape",
+    );
+    assert.equal(posts[0].body.owner_id, "7");
+    assert.equal(posts[0].body.project_token, "p".repeat(32));
+    assert.deepEqual(
+        Object.keys(posts[0].body.guide_toggle).sort(),
+        ["authored_frame", "clip_id", "fingerprint", "frame_count", "guide_id", "image_id", "revision"].sort(),
+        "exactly the seven declared context members",
+    );
+    assert.equal(posts[0].body.guide_toggle.clip_id, "clip_1");
+    assert.equal(posts[0].body.guide_toggle.guide_id, "g1");
+    assert.equal(posts[0].body.guide_toggle.image_id, HASH_A);
+    assert.equal(posts[0].body.guide_toggle.authored_frame, 131);
+    assert.equal(posts[0].body.guide_toggle.frame_count, 362);
+    assert.equal(posts[0].body.guide_toggle.revision, 3);
+    assert.match(posts[0].body.guide_toggle.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(f.submissions.length, 0, "a toggle never spends a provider call");
+    assert.equal(f.widget("enhancement_approval").value, "");
+
+    // An empty update list adopts nothing, and a late reply whose context no longer matches
+    // the current authored state never overwrites the author's value.
+    f.context.fetch = async () => ({
+        ok: true,
+        json: async () => ({ ok: true, bound: true, changed: false, revision: 4, guide_updates: [] }),
+    });
+    const before = f.runtime().state.clips[0].guides[0].frame_idx;
+    await f.run(`sendEnhancementGuideToggle(node, node.__h3Extender, ${JSON.stringify({
+        clip_id: "clip_1",
+        guide_id: "g1",
+        image_id: HASH_A,
+        authored_frame: before - 1,
+        frame_count: 362,
+        revision: 3,
+        fingerprint: "f".repeat(64),
+    })})`);
+    assert.equal(f.runtime().state.clips[0].guides[0].frame_idx, before);
+});
+
+test("the per-guide result line distinguishes Fixed, Proposed, Applied and Previous", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [
+            modernGuide("g1", HASH_A, 114, "fixed"),
+            modernGuide("g2", HASH_B, 131, "pe"),
+        ])],
+    });
+    const guides = (extra = {}) => ([
+        { guide_id: "g1", guide_ownership: "fixed", authored_frame: 114, proposed_frame: null, applied_frame: null, resolved_seconds: 4.75, lifecycle: "authored", ...extra.g1 },
+        { guide_id: "g2", guide_ownership: "pe", authored_frame: 131, proposed_frame: 264, applied_frame: null, resolved_seconds: 11.0, lifecycle: "proposed", ...extra.g2 },
+    ]);
+    f.complete(fl2vaPayload({
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "proposed", guides: guides(),
+        }],
+    }));
+
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g1", "timing-result")).textContent,
+        "Fixed frame 114 (4.75 s)",
+    );
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g2", "timing-result")).textContent,
+        "PE chooses · Proposed frame 264 (11.00 s)",
+    );
+    assert.equal(
+        textOf(f.guideStrip("clip_1")).includes("Applied"),
+        false,
+        "a proposed frame is never rendered with the word Applied",
+    );
+    assert.equal(f.runtime().state.clips[0].guides[1].frame_idx, 131,
+        "the payload never rewrites the authored value");
+    assert.equal(f.byNav(guideNav("clip_1", "g2", "frame")).value, "131");
+
+    // The raw review values survive a full repaint: they live in the runtime payload rows,
+    // not in the DOM the rebuild replaces.
+    f.run("render(node, node.__h3Extender)");
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g2", "timing-result")).textContent,
+        "PE chooses · Proposed frame 264 (11.00 s)",
+    );
+    assert.equal(f.byNav(clipReviewState("clip_1")).textContent, "Proposed");
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "done",
+        plan_state: "applied",
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "applied",
+            guides: guides({ g2: { lifecycle: "applied", applied_frame: 264 } }),
+        }],
+    }));
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g2", "timing-result")).textContent,
+        "PE chooses · Applied frame 264 (11.00 s)",
+    );
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "stale",
+        plan_state: "stale",
+        enhancement_change_categories: ["brief"],
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "previous",
+            guides: guides({ g2: { lifecycle: "previous" } }),
+        }],
+    }));
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g2", "timing-result")).textContent,
+        "PE chooses · Previous frame 264 (11.00 s)",
+    );
+
+    // A null proposal is never rendered as frame 0.
+    f.complete(fl2vaPayload({
+        enhancement_status: "ready",
+        plan_state: "ready",
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "authored",
+            guides: guides({ g2: { proposed_frame: null, applied_frame: null, lifecycle: "authored" } }),
+        }],
+    }));
+    assert.equal(
+        f.byNav(guideNav("clip_1", "g2", "timing-result")).textContent,
+        "PE chooses · no proposal",
+    );
+    assert.equal(textOf(f.guideStrip("clip_1")).includes("frame 0 "), false);
+});
+
+test("a payload never rewrites the authored frame and an uncommitted edit survives a repaint", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [
+            modernGuide("g1", HASH_A, 114, "fixed"),
+            modernGuide("g2", HASH_B, 131, "pe"),
+        ])],
+    });
+    f.complete(fl2vaPayload());
+
+    const field = f.byNav(guideNav("clip_1", "g2", "frame"));
+    assert.equal(field.value, "131");
+
+    // The user starts typing; the value is not committed.
+    field.value = "200";
+    field.focus();
+    f.complete(fl2vaPayload({ enhancement_status: "done", plan_state: "applied" }));
+    assert.equal(f.runtime().state.clips[0].guides[1].frame_idx, 131,
+        "an arriving payload never overwrites the authored value");
+    assert.equal(f.byNav(guideNav("clip_1", "g2", "frame")).value, "200",
+        "the uncommitted edit survives the payload repaint");
+
+    // A full rebuild preserves the focused field's uncommitted value and focus.
+    f.run("render(node, node.__h3Extender)");
+    const rebuilt = f.byNav(guideNav("clip_1", "g2", "frame"));
+    assert.equal(rebuilt.value, "200", "a repaint does not overwrite an uncommitted edit");
+    assert.equal(f.context.document.activeElement, rebuilt, "the focused field keeps focus");
+    assert.equal(f.runtime().state.clips[0].guides[1].frame_idx, 131,
+        "the persisted value is still the committed one");
+});
+
+test("focus, scroll and the review-text selection survive every repaint", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [
+            modernGuide("g1", HASH_A, 114, "fixed"),
+            modernGuide("g2", HASH_B, 131, "pe"),
+        ])],
+    });
+
+    // Keyboard focus on the timing-mode select survives a rebuild.
+    const select = f.byNav(guideNav("clip_1", "g1", "timing-mode"));
+    select.focus();
+    f.run("render(node, node.__h3Extender)");
+    assert.equal(f.context.document.activeElement, f.byNav(guideNav("clip_1", "g1", "timing-mode")));
+
+    // ... and on the authored frame field, with its uncommitted value.
+    const frame = f.byNav(guideNav("clip_1", "g2", "frame"));
+    frame.value = "130";
+    frame.focus();
+    f.run("render(node, node.__h3Extender)");
+    const rebuiltFrame = f.byNav(guideNav("clip_1", "g2", "frame"));
+    assert.equal(f.context.document.activeElement, rebuiltFrame);
+    assert.equal(rebuiltFrame.value, "130");
+
+    // ... and on the authored card prompt.
+    f.findPrompt("clip_1").focus();
+    f.run("render(node, node.__h3Extender)");
+    assert.equal(f.context.document.activeElement, f.findPrompt("clip_1"));
+
+    // The guide row and the prompt input keep their scroll positions.
+    f.runtime().state.clips[0].guides[0].frame_idx = 114;
+    const strip = f.guideStrip("clip_1");
+    strip.scrollTop = 40;
+    strip.scrollLeft = 3;
+    f.findPrompt("clip_1").scrollTop = 120;
+    f.findPrompt("clip_1").scrollLeft = 7;
+    f.run("render(node, node.__h3Extender)");
+    assert.equal(f.guideStrip("clip_1").scrollTop, 40);
+    assert.equal(f.guideStrip("clip_1").scrollLeft, 3);
+    assert.equal(f.findPrompt("clip_1").scrollTop, 120);
+    assert.equal(f.findPrompt("clip_1").scrollLeft, 7);
+
+    // The review text's selection survives a payload-arriving repaint.
+    f.readyPayload();
+    f.complete(fl2vaPayload());
+    const review = f.cardReview("clip_1");
+    review.focus();
+    const range = f.context.document.createRange();
+    range.setStart(review, 2);
+    range.setEnd(review, 6);
+    f.selection.addRange(range);
+    f.complete(fl2vaPayload({ enhancement_status: "done", plan_state: "applied" }));
+    assert.equal(f.context.document.activeElement, f.cardReview("clip_1"));
+    assert.ok(f.selection.range, "the review selection was restored");
+    assert.equal(f.selection.range.startOffset, 2);
+    assert.equal(f.selection.range.endOffset, 6);
+});
+
+test("the per-card review state lands on exactly the clips it describes", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [
+            fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")]),
+            fl2vaClip("clip_2", [modernGuide("g2", HASH_B, 60, "pe")], 8.0),
+        ],
+    });
+    f.complete(fl2vaPayload({
+        enhancement_entries: [
+            { clip_id: "clip_1", label: "Opening", prompt: "The harbour." },
+            { clip_id: "clip_2", label: "Approach", prompt: "The boat." },
+        ],
+        enhancement_clips: [
+            { clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "proposed", guides: [] },
+            { clip_id: "clip_2", frame_count: 192, fps: 24, review_state: "applied", guides: [] },
+        ],
+    }));
+    assert.equal(f.byNav(clipReviewState("clip_1")).textContent, "Proposed");
+    assert.equal(f.byNav(clipReviewState("clip_2")).textContent, "Applied");
+
+    // A payload that covers only clip_1 renders no label for clip_2 (never a stale one).
+    f.complete(fl2vaPayload({
+        enhancement_entries: [{ clip_id: "clip_1", label: "Opening", prompt: "The harbour." }],
+        enhancement_clips: [
+            { clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "proposed", guides: [] },
+        ],
+    }));
+    assert.equal(f.byNav(clipReviewState("clip_2")).textContent, "");
+
+    // A failed payload's clip is Previous, never Applied.
+    f.complete(fl2vaPayload({
+        enhancement_status: "error",
+        enhancement_message: "Provider rejected the request (400).",
+        enhancement_clips: [
+            { clip_id: "clip_2", frame_count: 192, fps: 24, review_state: "previous", guides: [] },
+        ],
+    }));
+    assert.equal(f.byNav(clipReviewState("clip_2")).textContent, "Previous");
+    assert.notEqual(f.byNav(clipReviewState("clip_2")).textContent, "Applied");
+});
+
+test("the aligned frame count mirror matches the backend parity vector", async () => {
+    const f = await fixture({ generationMode: "fl2va", enhancementMode: "review_first", motionContext: false });
+    const vector = [
+        [15.0, 362], [15.01, 362], [8.0, 192], [4.75, 124], [11.0, 277], [0.9375, 22],
+    ];
+    for (const [duration, expected] of vector) {
+        assert.equal(
+            f.run(`h3FrameCountForDuration(${duration})`),
+            expected,
+            `${duration}s must align to ${expected} frames`,
+        );
+    }
+    // The half-to-even case a naive Math.round gets wrong.
+    assert.equal(f.run("h3FrameCountForDuration(0.9375)"), 22);
+
+    // Timestamps are index / 24, never a duration->frame conversion.
+    assert.equal(f.run("guideTimestampText(114, 362)"), "4.75 s");
+    assert.equal(f.run("guideTimestampText(132, 362)"), "5.50 s");
+    assert.equal(f.run("guideTimestampText(264, 362)"), "11.00 s");
+
+    // The payload's per-clip frame_count is the display authority when present.
+    f.complete(fl2vaPayload({
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 192, fps: 24, review_state: "proposed", guides: [],
+        }],
+    }));
+    assert.ok(textOf(f.guideStrip("clip_1")).includes("192 frames"));
+    const field = f.byNav(guideNav("clip_1", "g1", "frame"));
+    assert.equal(field, null, "this fixture has no guide rows");
+    assert.equal(f.runtime().state.clips[0].duration, 10.0);
+});
+
+test("the four server states render as themselves and Approve is unavailable", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "refused",
+        plan_state: "refused",
+        reason_class: "safety",
+        enhancement_entries: [],
+        enhancement_clips: [],
+    }));
+    assert.equal(f.statusText(), "Enhancement refused · no video generated");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "invalid",
+        plan_state: "invalid",
+        reason_class: "incomplete",
+        enhancement_entries: [],
+        enhancement_clips: [],
+    }));
+    assert.equal(f.statusText(), "Enhancement response incomplete or invalid · no video generated");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "invalid",
+        plan_state: "invalid",
+        reason_class: "invalid",
+        enhancement_entries: [],
+        enhancement_clips: [],
+    }));
+    assert.equal(f.statusText(), "Enhancement response incomplete or invalid · no video generated");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    assert.equal(f.statusText().includes("refused"), false, "invalid is never rendered as refused");
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "stale",
+        plan_state: "stale",
+        enhancement_entries: [],
+        enhancement_change_categories: ["brief"],
+        previous_proposal: {
+            identity: "previous-identity",
+            entries: [{ clip_id: "clip_1", label: "Opening", prompt: "The previous prompt." }],
+            approvable: true,
+        },
+        enhancement_clips: [{
+            clip_id: "clip_1", frame_count: 362, fps: 24, review_state: "previous",
+            guides: [{
+                guide_id: "g1", guide_ownership: "fixed", authored_frame: 114,
+                proposed_frame: null, applied_frame: null, resolved_seconds: 4.75,
+                lifecycle: "previous",
+            }],
+        }],
+    }));
+    assert.equal(f.statusText(), "Proposal out of date: brief. Prepare or Regenerate to refresh it.");
+    assert.equal(f.byNav(APPROVE).disabled, true);
+    const banner = f.byNav("extender.prompt-enhancement.previous-banner");
+    assert.equal(banner.style.display, "block");
+    assert.match(banner.textContent, /Previous proposal/);
+    assert.equal(f.cardReview("clip_1").textContent, "The previous prompt.",
+        "the previous proposal stays readable");
+    assert.equal(f.enhancement().previousProposal.approvable, false,
+        "the previous proposal is never approvable");
+
+    // A missing plan state renders as stale, never ready.
+    f.complete(fl2vaPayload({ plan_state: undefined, enhancement_status: "ready" }));
+    assert.match(f.statusText(), /Proposal out of date/);
+    assert.equal(f.byNav(APPROVE).disabled, true);
+});
+
+test("Resume is offered only for a recoverable interrupted snapshot and submits the bounded carrier", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+    const resume = f.byNav("extender.prompt-enhancement.resume");
+    assert.equal(resume.style.display, "none");
+
+    f.complete(fl2vaPayload({
+        enhancement_status: "ready",
+        plan_state: "interrupted",
+        snapshot_id: null,
+        resume_available: false,
+    }));
+    assert.equal(f.statusText(), "Interrupted run can no longer be resumed — run again.");
+    assert.equal(f.byNav("extender.prompt-enhancement.resume").style.display, "none");
+
+    const snapshot = "s".repeat(64);
+    f.complete(fl2vaPayload({
+        enhancement_status: "ready",
+        plan_state: "interrupted",
+        snapshot_id: snapshot,
+        resume_available: true,
+        revision: 5,
+    }));
+    assert.equal(f.statusText(), "Interrupted — resume, or run again.");
+    const visible = f.byNav("extender.prompt-enhancement.resume");
+    assert.equal(visible.style.display, "inline-block");
+    assert.equal(visible.disabled, false);
+
+    let carrier = "";
+    f.app.queuePrompt = () => {
+        carrier = f.widget("enhancement_approval").value;
+        return Promise.resolve(true);
+    };
+    const sent = await f.run("submitEnhancementResume(node, node.__h3Extender)");
+    assert.equal(sent, true);
+    const parsed = JSON.parse(carrier);
+    assert.deepEqual(Object.keys(parsed).sort(), ["fingerprint", "kind", "revision", "snapshot"]);
+    assert.equal(parsed.kind, "resume");
+    assert.equal(parsed.snapshot, snapshot);
+    assert.equal(parsed.revision, 5);
+    assert.match(parsed.fingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(f.widget("enhancement_approval").value, "");
+});
+
+test("Off and Automatic keep the authored guide inputs usable", async () => {
+    const off = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "off",
+        motionContext: false,
+        clips: [fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")])],
+    });
+    assert.equal(off.byNav(APPROVE).disabled, true, "Off offers no approval");
+    assert.equal(off.byNav(guideNav("clip_1", "g1", "frame")).disabled, false,
+        "Off keeps the authored inputs usable");
+    assert.equal(off.byNav(guideNav("clip_1", "g1", "timing-mode")).disabled, false);
+    assert.equal(off.byNav(guideNav("clip_1", "g1", "image")).disabled, false);
+
+    const automatic = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "automatic",
+        motionContext: false,
+        clips: [
+            fl2vaClip("clip_1", [modernGuide("g1", HASH_A, 114, "fixed")]),
+            fl2vaClip("clip_2", [modernGuide("g2", HASH_B, 60, "pe")], 8.0),
+        ],
+    });
+    assert.equal(automatic.byNav(PREPARE).disabled, true, "Automatic hides the Manual actions");
+    assert.equal(automatic.byNav(guideNav("clip_1", "g1", "frame")).disabled, false,
+        "Automatic keeps the authored inputs usable");
+
+    // The media strip's First/Last controls stay present and enabled while PE is open.
+    for (const id of [
+        "extender.clip.clip_1.first.load",
+        "extender.clip.clip_1.last.load",
+        "extender.clip.clip_2.first.source-toggle",
+    ]) {
+        const control = automatic.byNav(id);
+        assert.ok(control, `${id} exists`);
+        assert.equal(control.disabled, false, `${id} is enabled while the panel is open`);
+    }
+    // The first plan has no previous clip, so its ownership toggle is present but disabled.
+    assert.equal(automatic.byNav("extender.clip.clip_1.first.source-toggle").disabled, true);
+
+    // Expanding the panel changes no plan state and disables no other region's control.
+    const panel = automatic.byNav(PANEL);
+    panel.open = true;
+    panel.dispatch("toggle");
+    assert.equal(automatic.byNav("extender.clip.clip_1.first.load").disabled, false);
+    assert.equal(automatic.byNav(guideNav("clip_1", "g1", "frame")).disabled, false);
+});
+
+test("the JS fingerprint mirror reproduces the backend recipe", async () => {
+    const f = await fixture({
+        generationMode: "fl2va",
+        enhancementMode: "review_first",
+        motionContext: false,
+        clips: [clip("clip_1")],
+    });
+    const digest = await f.run("enhancementFingerprint(node.__h3Extender)");
+    assert.equal(digest, "50d6c3bf9d125dad07f3f003d22f453263312fcd9c59404374c88aab46a7ff33");
+
+    // A single authored change changes it.
+    f.widget("scene_brief").value = "A different scene";
+    const changed = await f.run("enhancementFingerprint(node.__h3Extender)");
+    assert.match(changed, /^[0-9a-f]{64}$/);
+    assert.notEqual(changed, digest);
+
+    // A non-ASCII brief is escaped exactly like Python's ensure_ascii.
+    assert.equal(
+        f.run("pythonJsonValue({ brief: '中文' })"),
+        "{\"brief\":\"\\u4e2d\\u6587\"}",
+    );
 });

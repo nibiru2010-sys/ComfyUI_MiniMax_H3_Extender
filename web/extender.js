@@ -1080,8 +1080,36 @@ function normalizeClipLoras(value, legacy = null) {
         .filter((entry) => Boolean(entry.name));
 }
 
+// ---------------------------------------------------------------------------------------
+// FL2VA guide rows: timing authority, stable identity, ownership and the aligned count.
+//
+// The client mirror is deliberately tiny and dependency-free. `h3FrameCountForDuration`
+// reproduces `extender._duration_to_frames` exactly, including Python's round-half-to-even
+// (`round(0.9375 * 24)` is 22, not the 23 a naive `Math.round` returns), and the one-time
+// legacy `guide_id` backfill reproduces `uuid.uuid5(_GUIDE_ID_NAMESPACE, ...)` byte for
+// byte, so a row normalized here and a row normalized by the backend agree.
+// ---------------------------------------------------------------------------------------
+const GUIDE_TIMING_MODES = ["fixed", "pe"];
+const GUIDE_ID_MAX_CHARS = 128;
+// `uuid.uuid5(uuid.NAMESPACE_URL, "minimax-h3-extender/fl2va-guide-row")`.
+const GUIDE_ID_NAMESPACE = "5e7483ae-e52c-5d0b-8b86-9cac1ff4bae2";
+const FL2VA_FPS = 24;
+
+function pythonRoundHalfEven(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 0;
+    const floor = Math.floor(n);
+    const diff = n - floor;
+    if (diff < 0.5) return floor;
+    if (diff > 0.5) return floor + 1;
+    return floor % 2 === 0 ? floor : floor + 1;
+}
+
 function h3FrameCountForDuration(duration) {
-    const rawFrames = Math.max(5, Math.round(Math.max(0.25, Number(duration || 10)) * 24));
+    const seconds = Number(duration);
+    const rawFrames = Math.max(5, Math.trunc(pythonRoundHalfEven(
+        (Number.isFinite(seconds) ? seconds : 10) * FL2VA_FPS,
+    )));
     let aligned = rawFrames;
     while (aligned % 17 !== 5) aligned++;
     return aligned;
@@ -1093,22 +1121,236 @@ function normalizeGuideFrameIdx(value) {
     return Math.max(-9999, Math.min(9999, Math.trunc(n)));
 }
 
+function resolveGuideIndex(index, frameCount) {
+    const value = Number(index);
+    const idx = Number.isFinite(value) ? Math.trunc(value) : 0;
+    const count = Number.isFinite(Number(frameCount)) ? Math.trunc(Number(frameCount)) : 0;
+    return idx >= 0 ? idx : count + idx;
+}
+
+// Presentation only: the guide timestamp is `index / 24`, never a duration->frame conversion.
+function guideTimestampSeconds(index, frameCount) {
+    return resolveGuideIndex(index, frameCount) / FL2VA_FPS;
+}
+
+function guideTimestampText(index, frameCount) {
+    return `${guideTimestampSeconds(index, frameCount).toFixed(2)} s`;
+}
+
+// A pure-JS SHA-1, used only for the one-time legacy guide identity (crypto.subtle is
+// asynchronous and the normalizer is synchronous). No other hash in the module uses it.
+function sha1Bytes(input) {
+    const length = input.length;
+    const bitLength = length * 8;
+    const total = (Math.floor((length + 8) / 64) + 1) * 64;
+    const bytes = new Uint8Array(total);
+    bytes.set(input);
+    bytes[length] = 0x80;
+    const view = new DataView(bytes.buffer);
+    view.setUint32(total - 8, Math.floor(bitLength / 0x100000000), false);
+    view.setUint32(total - 4, bitLength >>> 0, false);
+    let h0 = 0x67452301;
+    let h1 = 0xEFCDAB89;
+    let h2 = 0x98BADCFE;
+    let h3 = 0x10325476;
+    let h4 = 0xC3D2E1F0;
+    const w = new Uint32Array(80);
+    for (let block = 0; block < total; block += 64) {
+        for (let i = 0; i < 16; i++) w[i] = view.getUint32(block + i * 4, false);
+        for (let i = 16; i < 80; i++) {
+            const value = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = ((value << 1) | (value >>> 31)) >>> 0;
+        }
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        for (let i = 0; i < 80; i++) {
+            let f;
+            let k;
+            if (i < 20) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDC;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6;
+            }
+            const temp = ((((a << 5) | (a >>> 27)) >>> 0) + (f >>> 0) + e + k + w[i]) >>> 0;
+            e = d;
+            d = c;
+            c = ((b << 30) | (b >>> 2)) >>> 0;
+            b = a;
+            a = temp;
+        }
+        h0 = (h0 + a) >>> 0;
+        h1 = (h1 + b) >>> 0;
+        h2 = (h2 + c) >>> 0;
+        h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0;
+    }
+    const out = new Uint8Array(20);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, h0, false);
+    outView.setUint32(4, h1, false);
+    outView.setUint32(8, h2, false);
+    outView.setUint32(12, h3, false);
+    outView.setUint32(16, h4, false);
+    return out;
+}
+
+function utf8Bytes(text) {
+    const value = String(text ?? "");
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(value);
+    const bytes = [];
+    for (let i = 0; i < value.length; i++) {
+        let code = value.charCodeAt(i);
+        if (code >= 0xD800 && code <= 0xDBFF && i + 1 < value.length) {
+            const low = value.charCodeAt(i + 1);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                i += 1;
+            }
+        }
+        if (code < 0x80) {
+            bytes.push(code);
+        } else if (code < 0x800) {
+            bytes.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+        } else if (code < 0x10000) {
+            bytes.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+        } else {
+            bytes.push(
+                0xF0 | (code >> 18),
+                0x80 | ((code >> 12) & 0x3F),
+                0x80 | ((code >> 6) & 0x3F),
+                0x80 | (code & 0x3F),
+            );
+        }
+    }
+    return new Uint8Array(bytes);
+}
+
+function uuidToBytes(uuid) {
+    const text = String(uuid || "").replace(/-/g, "");
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16) || 0;
+    return out;
+}
+
+function bytesToUuid(bytes) {
+    const hex = [];
+    for (const value of bytes) hex.push(value.toString(16).padStart(2, "0"));
+    const text = hex.join("");
+    return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-`
+        + `${text.slice(16, 20)}-${text.slice(20, 32)}`;
+}
+
+function uuidV5(namespace, name) {
+    const namespaceBytes = uuidToBytes(namespace);
+    const nameBytes = utf8Bytes(String(name ?? ""));
+    const input = new Uint8Array(namespaceBytes.length + nameBytes.length);
+    input.set(namespaceBytes);
+    input.set(nameBytes, namespaceBytes.length);
+    const hash = sha1Bytes(input);
+    hash[6] = (hash[6] & 0x0F) | 0x50;
+    hash[8] = (hash[8] & 0x3F) | 0x80;
+    return bytesToUuid(hash);
+}
+
+function randomGuideId() {
+    try {
+        if (globalThis.crypto?.randomUUID) return String(globalThis.crypto.randomUUID());
+    } catch (_) {}
+    const bytes = new Uint8Array(16);
+    try {
+        globalThis.crypto.getRandomValues(bytes);
+    } catch (_) {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    return bytesToUuid(bytes);
+}
+
+function guideIdIsUsable(value) {
+    return typeof value === "string" && value.trim().length > 0 && value.length <= GUIDE_ID_MAX_CHARS;
+}
+
+// The backend's one-time deterministic legacy identity, in row order.
+function legacyGuideId(clipId, position, frameIdx, frameIdentity) {
+    return uuidV5(
+        GUIDE_ID_NAMESPACE,
+        `${String(clipId ?? "")}|${Math.trunc(Number(position) || 0)}|`
+        + `${Math.trunc(Number(frameIdx) || 0)}|${String(frameIdentity ?? "")}`,
+    );
+}
+
+// A clip is modern exactly when its payload carries `guide_schema: 2` or any row carries a
+// `timing_mode` member. Otherwise it is a legacy clip and keeps today's coercion.
+function clipHasModernGuides(clip) {
+    if (clip?.guide_schema === 2) return true;
+    return Array.isArray(clip?.guides)
+        && clip.guides.some((row) => row && typeof row === "object"
+            && Object.prototype.hasOwnProperty.call(row, "timing_mode"));
+}
+
 function normalizeGuideList(clip) {
     const raw = Array.isArray(clip?.guides)
         ? clip.guides
         : (normalizeRefDescriptor(clip?.guide_frame)
             ? [{ frame: clip.guide_frame, frame_idx: clip?.guide_frame_idx ?? 0 }]
             : []);
-    const out = [];
+    if (clipHasModernGuides(clip)) {
+        // A modern row is never clamped or coerced on the client: every persisted value
+        // round-trips exactly, including an invalid one the backend's strict validator is
+        // the only repair-free gate for.
+        return raw.slice(0, MAX_FL2VA_GUIDES).map((item) => {
+            const source = item && typeof item === "object" ? item : {};
+            const row = { ...source };
+            row.frame = normalizeRefDescriptor(source.frame ?? source.guide_frame) || null;
+            row.frame_idx = Object.prototype.hasOwnProperty.call(source, "frame_idx")
+                ? source.frame_idx
+                : (Object.prototype.hasOwnProperty.call(source, "guide_frame_idx")
+                    ? source.guide_frame_idx
+                    : undefined);
+            row.guide_id = source.guide_id;
+            row.timing_mode = source.timing_mode;
+            return row;
+        });
+    }
+    const kept = [];
     for (const item of raw.slice(0, MAX_FL2VA_GUIDES)) {
         const frame = normalizeRefDescriptor(item?.frame ?? item?.guide_frame);
         if (!frame) continue;
-        out.push({
-            frame,
-            frame_idx: normalizeGuideFrameIdx(item?.frame_idx ?? item?.guide_frame_idx ?? 0),
-        });
+        const numeric = Number(item?.frame_idx ?? item?.guide_frame_idx ?? 0);
+        const frameIdx = Number.isFinite(numeric)
+            ? Math.max(-9999, Math.min(9999, Math.trunc(numeric)))
+            : 0;
+        kept.push({ raw: item, frame, frameIdx });
     }
-    return out;
+    // A clip that already persists some ids is past the one-time backfill: an id-less row
+    // added after it is new material and gets a fresh opaque id, never a recycled one.
+    const hasIdentity = kept.some(({ raw }) => guideIdIsUsable(raw?.guide_id));
+    return kept.map(({ raw, frame, frameIdx }, position) => {
+        const persisted = raw?.guide_id;
+        const guideId = guideIdIsUsable(persisted)
+            ? persisted
+            : (hasIdentity
+                ? randomGuideId()
+                : legacyGuideId(clip?.id, position, frameIdx, String(frame?.id || "")));
+        return {
+            guide_id: guideId,
+            frame,
+            frame_idx: frameIdx,
+            timing_mode: "fixed",
+        };
+    });
 }
 
 function newClip(index) {
@@ -1148,6 +1390,7 @@ function normalizeClipList(rawClips) {
         first_frame: normalizeRefDescriptor(c?.first_frame),
         last_frame: normalizeRefDescriptor(c?.last_frame),
         guides: normalizeGuideList(c),
+        ...(c?.guide_schema === 2 ? { guide_schema: 2 } : {}),
         first_source: (i > 0 && String(c?.first_source || "manual") === "previous_clip")
             ? "previous_clip"
             : "manual",
@@ -1297,6 +1540,28 @@ function parseState(raw) {
     };
 }
 
+// FL2VA clips persist the modern guide container beside their rows. The member is written
+// at serialization time (never invented on a Ref2VA clip) so a save -> reload round trip is
+// lossless: the backend then reads a modern clip and its strict validator, not the legacy
+// coercion, is the gate.
+function persistableClipRows(clips) {
+    return (clips || []).map((clip) => {
+        if (!clip || typeof clip !== "object") return clip;
+        const rows = normalizeGuideList(clip);
+        return {
+            ...clip,
+            guide_schema: 2,
+            guides: rows.map((row) => ({
+                ...row,
+                guide_id: row.guide_id,
+                frame: row.frame ?? null,
+                frame_idx: row.frame_idx,
+                timing_mode: row.timing_mode,
+            })),
+        };
+    });
+}
+
 function serializeState(state) {
     ensureModeClipState(state);
     const mode = state?.generation_mode === "fl2va" ? "fl2va" : "ref2va";
@@ -1306,10 +1571,12 @@ function serializeState(state) {
         generation_mode: mode,
         motion_context: state?.motion_context !== false,
         causal_lineage: Array.isArray(state?.causal_lineage) ? state.causal_lineage.map(String) : [],
-        clips: state.clips,
+        clips: mode === "fl2va" ? persistableClipRows(state.clips) : state.clips,
         mode_clips: {
             ref2va: state.mode_clips.ref2va,
-            fl2va: state.mode_clips.fl2va,
+            fl2va: Array.isArray(state.mode_clips.fl2va)
+                ? persistableClipRows(state.mode_clips.fl2va)
+                : state.mode_clips.fl2va,
         },
     };
     const sourceVideo = continueVideoDescriptor(state);
@@ -1335,7 +1602,7 @@ function serializeProjectState(state) {
         generation_mode: mode,
         motion_context: state?.motion_context !== false,
         causal_lineage: Array.isArray(state?.causal_lineage) ? state.causal_lineage.map(String) : [],
-        clips: state.clips,
+        clips: mode === "fl2va" ? persistableClipRows(state.clips) : state.clips,
     };
     const sourceVideo = continueVideoDescriptor(state);
     if (sourceVideo) payload.continue_existing_video = sourceVideo;
@@ -4409,7 +4676,15 @@ async function uploadClipFrame(node, runtime, clipIndex, kind, file, guideIndex 
             if (guideIndex < clip.guides.length) {
                 clip.guides[guideIndex].frame = ref;
             } else if (guideIndex === clip.guides.length && clip.guides.length < MAX_FL2VA_GUIDES) {
-                clip.guides.push({ frame: ref, frame_idx: 0 });
+                // A row added after the one-time backfill gets a fresh opaque identity: never
+                // a derivation from the clip id and the row ordinal, which would recycle a
+                // removed row's identity.
+                clip.guides.push({
+                    guide_id: randomGuideId(),
+                    frame: ref,
+                    frame_idx: 0,
+                    timing_mode: "fixed",
+                });
             } else {
                 throw new Error(`A maximum of ${MAX_FL2VA_GUIDES} image guides is supported per FL2VA clip.`);
             }
@@ -5622,6 +5897,7 @@ function renderFl2vaFrames(node, runtime) {
     // inter-card gap, so scrolling the media strip reads naturally as a plan row.
     for (let clipIndex = 0; clipIndex < (runtime.state?.clips || []).length; clipIndex++) {
         const clip = runtime.state.clips[clipIndex];
+        const frameClipKey = String(clip?.id || `clip_${clipIndex + 1}`);
         const group = document.createElement("div");
         group.style.flex = `0 0 ${CARD_WIDTH}px`;
         group.style.width = `${CARD_WIDTH}px`;
@@ -5652,6 +5928,7 @@ function renderFl2vaFrames(node, runtime) {
             controls.style.width = "100%";
 
             const load = document.createElement("button");
+            load.dataset.aiNav = `extender.clip.${frameClipKey}.${kind}.load`;
             load.textContent = usingPrevious
                 ? "Manual"
                 : (ref ? `Replace ${label}` : `Load ${label}`);
@@ -5678,6 +5955,7 @@ function renderFl2vaFrames(node, runtime) {
             if (kind === "first") {
                 const previous = document.createElement("button");
                 previous.type = "button";
+                previous.dataset.aiNav = `extender.clip.${frameClipKey}.first.source-toggle`;
                 previous.textContent = "⛓ Prev";
                 previous.title = clipIndex === 0
                     ? "The first FL2VA plan has no previous generated frame"
@@ -5766,6 +6044,7 @@ function renderFl2vaFrames(node, runtime) {
 
                 const remove = document.createElement("button");
                 remove.textContent = "×";
+                remove.dataset.aiNav = `extender.clip.${frameClipKey}.${kind}.remove`;
                 remove.title = `Remove Clip ${clipIndex + 1} ${label} frame`;
                 remove.style.position = "absolute";
                 remove.style.top = "3px";
@@ -6006,6 +6285,489 @@ function restorePromptUiState(prompt, runtime, clipId) {
     prompt.scrollLeft = Math.max(0, Number(saved.scrollLeft) || 0);
 }
 
+// ---------------------------------------------------------------------------------------
+// FL2VA review surface helpers: the payload rows, the per-guide result line and the
+// memory-only head. The backend's payload is the only source of proposed/applied values;
+// nothing here invents a value from the display.
+// ---------------------------------------------------------------------------------------
+function enhancementPayloadClip(runtime, clipId) {
+    const rows = runtime?.enhancement?.clips;
+    if (!Array.isArray(rows)) return null;
+    const key = String(clipId ?? "");
+    return rows.find((row) => String(row?.clip_id ?? row?.clipId ?? "") === key) || null;
+}
+
+function enhancementPayloadGuide(runtime, clipId, guideId, position) {
+    const clipRow = enhancementPayloadClip(runtime, clipId);
+    const rows = Array.isArray(clipRow?.guides) ? clipRow.guides : [];
+    const key = String(guideId ?? "");
+    if (key) {
+        const matched = rows.find((row) => String(row?.guide_id ?? row?.guideId ?? "") === key);
+        if (matched) return matched;
+    }
+    return rows[position] || null;
+}
+
+// The resolved aligned count is the payload's per-clip `frame_count` whenever the backend
+// supplied one; the local `_duration_to_frames` mirror is only the pre-payload fallback.
+function enhancementClipFrameCount(runtime, clip) {
+    const payload = enhancementPayloadClip(runtime, clip?.id);
+    const value = payload?.frame_count ?? payload?.frameCount;
+    if (Number.isInteger(value) && value > 0) return value;
+    return h3FrameCountForDuration(clip?.duration);
+}
+
+function enhancementClipFps(runtime, clip) {
+    const payload = enhancementPayloadClip(runtime, clip?.id);
+    const fps = Number(payload?.fps);
+    return Number.isFinite(fps) && fps > 0 ? fps : FL2VA_FPS;
+}
+
+// The guide image's content identity, under the backend's own convention (never a path).
+function enhancementGuideFrameIdentity(guide) {
+    const frame = normalizeRefDescriptor(guide?.frame);
+    const identity = String(frame?.id || frame?.ref_id || frame?.media_id || "").trim();
+    return identity.toLowerCase();
+}
+
+function enhancementGuideOwnership(guide, payloadGuide) {
+    const fromPayload = String(payloadGuide?.guide_ownership ?? payloadGuide?.guideOwnership ?? "");
+    if (fromPayload === "pe" || fromPayload === "fixed") return fromPayload;
+    return String(guide?.timing_mode ?? "").trim() === "pe" ? "pe" : "fixed";
+}
+
+function enhancementGuideLifecycle(payloadGuide) {
+    const lifecycle = String(payloadGuide?.lifecycle ?? "");
+    return ["authored", "proposed", "applied", "previous"].includes(lifecycle)
+        ? lifecycle
+        : "authored";
+}
+
+// A proposed frame is never rendered with the word Applied, and an applied frame is never
+// invented from the display: both values come from the payload, and a null is "no
+// proposal"/"not applied", never 0.
+function enhancementGuideTimingResult(runtime, clip, guide, position, payloadGuide) {
+    const frameCount = enhancementClipFrameCount(runtime, clip);
+    const ownership = enhancementGuideOwnership(guide, payloadGuide);
+    const payloadAuthored = payloadGuide?.authored_frame ?? payloadGuide?.authoredFrame;
+    const authored = Number.isInteger(payloadAuthored)
+        ? payloadAuthored
+        : (Number.isInteger(guide?.frame_idx) ? guide.frame_idx : null);
+    const proposedValue = payloadGuide?.proposed_frame ?? payloadGuide?.proposedFrame;
+    const appliedValue = payloadGuide?.applied_frame ?? payloadGuide?.appliedFrame;
+    const proposed = Number.isInteger(proposedValue) ? proposedValue : null;
+    const applied = Number.isInteger(appliedValue) ? appliedValue : null;
+    const lifecycle = enhancementGuideLifecycle(payloadGuide);
+    if (ownership === "fixed") {
+        if (authored === null) return "Fixed frame — (no index)";
+        return `Fixed frame ${authored} (${guideTimestampText(authored, frameCount)})`;
+    }
+    if (lifecycle === "previous") {
+        const shown = applied ?? proposed ?? authored;
+        if (shown === null) return "PE chooses · Previous frame — (not applied)";
+        return `PE chooses · Previous frame ${shown} (${guideTimestampText(shown, frameCount)})`;
+    }
+    if (applied !== null) {
+        return `PE chooses · Applied frame ${applied} (${guideTimestampText(applied, frameCount)})`;
+    }
+    if (proposed !== null) {
+        return `PE chooses · Proposed frame ${proposed} (${guideTimestampText(proposed, frameCount)})`;
+    }
+    return "PE chooses · no proposal";
+}
+
+function enhancementPayloadReviewState(runtime, clipId) {
+    const payload = enhancementPayloadClip(runtime, clipId);
+    const state = String(payload?.review_state ?? payload?.reviewState ?? "").trim();
+    return ["authored", "proposed", "applied", "previous", "out_of_date"].includes(state)
+        ? state
+        : "";
+}
+
+function enhancementReviewStateText(state) {
+    if (state === "proposed") return "Proposed";
+    if (state === "applied") return "Applied";
+    if (state === "previous") return "Previous";
+    if (state === "out_of_date") return "Out of date";
+    return "";
+}
+
+// ---- the memory-only head and the JS fingerprint mirror ---------------------------------
+function enhancementHeadRecord(runtime) {
+    if (!runtime) return { revision: 0, generation: null, token: "", fingerprint: "", projectToken: "" };
+    if (!runtime.enhancementHead || typeof runtime.enhancementHead !== "object") {
+        runtime.enhancementHead = {
+            revision: 0,
+            generation: null,
+            token: "",
+            fingerprint: "",
+            projectToken: "",
+        };
+    }
+    return runtime.enhancementHead;
+}
+
+function enhancementHeadRevision(runtime) {
+    const head = enhancementHeadRecord(runtime);
+    if (Number.isInteger(head.revision)) return head.revision;
+    const fallback = runtime?.enhancement?.revision;
+    return Number.isInteger(fallback) ? fallback : 0;
+}
+
+function adoptEnhancementHead(runtime, payload) {
+    if (!runtime || !payload || typeof payload !== "object") return;
+    const head = enhancementHeadRecord(runtime);
+    const revision = payload.revision ?? payload.head_revision;
+    if (Number.isInteger(revision)) head.revision = revision;
+    const generation = payload.approval_generation ?? payload.approvalGeneration;
+    if (generation !== undefined) head.generation = Number.isInteger(generation) ? generation : null;
+    if (typeof payload.approval_token === "string") head.token = payload.approval_token;
+    else if (typeof payload.approvalToken === "string") head.token = payload.approvalToken;
+    if (typeof payload.fingerprint === "string") head.fingerprint = payload.fingerprint;
+    const token = payload.project_token ?? payload.projectToken;
+    if (typeof token === "string" && token) head.projectToken = token;
+    const enhancement = enhancementRuntimeState(runtime);
+    const planState = payload.plan_state ?? payload.planState;
+    if (typeof planState === "string") {
+        enhancement.planState = planState;
+        enhancement.hasPayload = true;
+    }
+}
+
+// Python's `normalize_brief`: strip trailing whitespace per line and surrounding whitespace.
+function pythonNormalizeBrief(value) {
+    const raw = String(value ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    return raw.split("\n").map((line) => line.replace(/\s+$/, "")).join("\n").trim();
+}
+
+// `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+function pythonJsonString(value) {
+    return JSON.stringify(String(value)).replace(/[\u007f-\uffff]/g, (character) => (
+        `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`
+    ));
+}
+
+function pythonJsonValue(value) {
+    if (value === null || value === undefined) return "null";
+    if (typeof value === "boolean") return value ? "true" : "false";
+    if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
+    if (typeof value === "string") return pythonJsonString(value);
+    if (Array.isArray(value)) return `[${value.map(pythonJsonValue).join(",")}]`;
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${pythonJsonString(key)}:${pythonJsonValue(value[key])}`).join(",")}}`;
+}
+
+function fl2vaRecipeText(value) {
+    if (value === null || value === undefined) return "";
+    if (typeof value === "boolean") return value ? "True" : "False";
+    return String(value);
+}
+
+function fl2vaRecipeIndex(value) {
+    if (typeof value === "number" && Number.isInteger(value)) return value;
+    return ["not-an-integer", fl2vaRecipeText(value)];
+}
+
+function resolvedEnhancementModelValue(node) {
+    const nativeValue = String(getWidget(node, "enhancement_model")?.value ?? "").trim();
+    const entry = findInputEntry(node, "enhancement_model");
+    if (entry && inputConnected(entry.input)) {
+        const resolved = linkedModelValue(linkedInputOriginNode(node, "enhancement_model"));
+        return resolved || nativeValue;
+    }
+    return nativeValue;
+}
+
+// The JS mirror of `prompt_enhancement.fl2va_input_fingerprint`. The recipe is fixed: the
+// mode, brief, system prompt/model, ordered clip ids, aligned timing, First/Last presence
+// and the ordered guide rows with their ownership and authored indices.
+async function enhancementFingerprint(runtime) {
+    const node = runtime?.enhancementNode || null;
+    const state = runtime?.state || {};
+    const clips = Array.isArray(state.clips) ? state.clips : [];
+    const clipIds = clips.map((clip) => String(clip?.id ?? ""));
+    const timing = {};
+    const anchors = {};
+    const guides = {};
+    for (const clip of clips) {
+        const clipId = String(clip?.id ?? "");
+        timing[clipId] = {
+            frame_count: fl2vaRecipeIndex(enhancementClipFrameCount(runtime, clip)),
+            fps: FL2VA_FPS,
+        };
+        anchors[clipId] = {
+            first: Boolean(clip?.first_frame),
+            last: Boolean(clip?.last_frame),
+        };
+        guides[clipId] = normalizeGuideList(clip).map((row) => [
+            String(row?.guide_id ?? ""),
+            enhancementGuideFrameIdentity(row),
+            fl2vaRecipeIndex(row?.frame_idx),
+            String(row?.timing_mode ?? ""),
+        ]);
+    }
+    const brief = pythonNormalizeBrief(
+        getWidget(node, "scene_brief")?.value ?? runtime?.enhancementBriefInput?.value ?? "",
+    );
+    const systemPrompt = String(
+        getWidget(node, "enhancement_system_prompt")?.value
+        ?? runtime?.enhancementSystemPromptInput?.value
+        ?? "",
+    );
+    const model = resolvedEnhancementModelValue(node);
+    const payload = {
+        v: 1,
+        mode: normalizeEnhancementMode(runtime?.enhancement?.mode),
+        brief,
+        system_prompt: systemPrompt,
+        model,
+        clip_ids: clipIds,
+        timing,
+        anchors,
+        guides,
+    };
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle || typeof subtle.digest !== "function") return "";
+    const digest = await subtle.digest("SHA-256", utf8Bytes(pythonJsonValue(payload)));
+    return Array.from(new Uint8Array(digest))
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+}
+
+// The bounded toggle context the working-state route receives. It is built before the
+// request and stores exactly the seven declared members.
+function buildEnhancementGuideToggleContext(runtime, clip, guide) {
+    const authored = Number.isInteger(guide?.frame_idx)
+        ? guide.frame_idx
+        : (Number.isFinite(Number(guide?.frame_idx)) ? Math.trunc(Number(guide.frame_idx)) : 0);
+    return {
+        clip_id: String(clip?.id ?? ""),
+        guide_id: String(guide?.guide_id ?? ""),
+        image_id: enhancementGuideFrameIdentity(guide),
+        authored_frame: authored,
+        frame_count: enhancementClipFrameCount(runtime, clip),
+        revision: enhancementHeadRevision(runtime),
+        fingerprint: "",
+    };
+}
+
+// One serialized guide-mode toggle on the existing internal `/h3_extender/enhancement/state`
+// route (never the queue submission carrier, never a provider call). The reply's pinned
+// value is adopted only when its context still matches the current authored state.
+async function sendEnhancementGuideToggle(node, runtime, context) {
+    if (!node || !runtime || !context) return false;
+    const token = String(enhancementHeadRecord(runtime).projectToken || "");
+    if (!token) {
+        // The server mints the project token on the first execution and the browser learns
+        // it from a readback; without it the route refuses by design, so the local intent
+        // stays pending rather than being sent with an invented token.
+        runtime.enhancementPendingGuideToggle = context;
+        return false;
+    }
+    let fingerprint = String(context.fingerprint || "");
+    if (!fingerprint) fingerprint = await enhancementFingerprint(runtime);
+    if (!fingerprint) {
+        runtime.enhancementPendingGuideToggle = context;
+        return false;
+    }
+    context.fingerprint = fingerprint;
+    runtime.enhancementPendingGuideToggle = context;
+    try {
+        const response = await fetch(api.apiURL("/h3_extender/enhancement/state"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                owner_id: String(node.id ?? ""),
+                project_token: token,
+                guide_toggle: { ...context },
+            }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || !payload?.ok) {
+            enhancementRuntimeState(runtime).message = capEnhancementText(
+                `The guide timing change could not be sent (${response.status || "error"}).`,
+                ENHANCEMENT_MESSAGE_LIMIT,
+            );
+            paintEnhancementRegion(node, runtime);
+            return false;
+        }
+        adoptEnhancementHead(runtime, payload);
+        const updates = Array.isArray(payload.guide_updates) ? payload.guide_updates : [];
+        const clip = (runtime.state?.clips || []).find(
+            (item) => String(item?.id ?? "") === String(context.clip_id),
+        );
+        const guide = clip && Array.isArray(clip.guides)
+            ? clip.guides.find(
+                (row) => String(row?.guide_id ?? "") === String(context.guide_id),
+            )
+            : null;
+        const stillCurrent = Boolean(
+            clip && guide
+            && String(context.image_id) === enhancementGuideFrameIdentity(guide)
+            && Number(context.authored_frame) === Number(guide.frame_idx),
+        );
+        if (stillCurrent && updates.length) {
+            const update = updates.find(
+                (row) => String(row?.guide_id ?? "") === String(context.guide_id),
+            );
+            if (update && Number.isInteger(update.authored_frame)
+                && update.authored_frame !== guide.frame_idx) {
+                guide.frame_idx = update.authored_frame;
+                updateHidden(node, runtime);
+                captureNativeWorkflowState(node, runtime);
+                render(node, runtime);
+            }
+        }
+        runtime.enhancementPendingGuideToggle = null;
+        return true;
+    } catch (error) {
+        enhancementRuntimeState(runtime).message = capEnhancementText(
+            "The guide timing change could not be sent. Check the connection and try again.",
+            ENHANCEMENT_MESSAGE_LIMIT,
+        );
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+}
+
+// Capture and restore the presentation state a repaint must never steal: keyboard focus,
+// an uncommitted field value, the element scroll positions and the review-text selection.
+function walkDom(root, visit) {
+    if (!root || typeof root !== "object") return;
+    visit(root);
+    const children = Array.isArray(root.children) ? root.children : [];
+    for (const child of children) walkDom(child, visit);
+}
+
+function findDomByNav(root, nav) {
+    let found = null;
+    walkDom(root, (element) => {
+        if (!found && element?.dataset?.aiNav === nav) found = element;
+    });
+    return found;
+}
+
+function captureReviewSelection(element) {
+    if (!element) return null;
+    const selection = globalThis.window?.getSelection?.();
+    if (selection && selection.rangeCount) {
+        const range = selection.getRangeAt(0);
+        const startNode = range?.startContainer;
+        const endNode = range?.endContainer;
+        const within = (node) => Boolean(node) && (node === element || node.parentNode === element);
+        if (within(startNode) && within(endNode)) {
+            return { start: Number(range.startOffset) || 0, end: Number(range.endOffset) || 0 };
+        }
+    }
+    if (Number.isInteger(element.selectionStart) && Number.isInteger(element.selectionEnd)) {
+        return { start: element.selectionStart, end: element.selectionEnd };
+    }
+    return null;
+}
+
+function restoreReviewSelection(element, range) {
+    if (!element || !range) return;
+    element.selectionStart = range.start;
+    element.selectionEnd = range.end;
+    try {
+        const selection = globalThis.window?.getSelection?.();
+        if (selection && typeof globalThis.document?.createRange === "function") {
+            const next = globalThis.document.createRange();
+            next.setStart(element, range.start);
+            next.setEnd(element, range.end);
+            selection.removeAllRanges();
+            selection.addRange(next);
+        }
+    } catch (_) {}
+}
+
+function captureEnhancementSurfaceState(runtime) {
+    const saved = {
+        focusNav: "",
+        focusValue: undefined,
+        focusSelection: null,
+        focusScroll: null,
+        promptClip: "",
+        promptScroll: null,
+        navScroll: new Map(),
+        guideScroll: new Map(),
+    };
+    const active = globalThis.document?.activeElement || null;
+    if (active) {
+        if (active.dataset?.aiNav) saved.focusNav = String(active.dataset.aiNav);
+        if (active.dataset?.h3PromptClipId) saved.promptClip = String(active.dataset.h3PromptClipId);
+        if (saved.focusNav && Object.prototype.hasOwnProperty.call(active, "value")) {
+            saved.focusValue = active.value;
+        }
+        saved.focusSelection = captureReviewSelection(active);
+        saved.focusScroll = { top: Number(active.scrollTop) || 0, left: Number(active.scrollLeft) || 0 };
+    }
+    walkDom(runtime?.cards, (element) => {
+        const nav = element?.dataset?.aiNav;
+        if (nav && (Number(element.scrollTop) || Number(element.scrollLeft))) {
+            saved.navScroll.set(String(nav), {
+                top: Number(element.scrollTop) || 0,
+                left: Number(element.scrollLeft) || 0,
+            });
+        }
+        const guideClip = element?.dataset?.h3GuideStripClipId;
+        if (guideClip && (Number(element.scrollTop) || Number(element.scrollLeft))) {
+            saved.guideScroll.set(String(guideClip), {
+                top: Number(element.scrollTop) || 0,
+                left: Number(element.scrollLeft) || 0,
+            });
+        }
+    });
+    return saved;
+}
+
+function restoreEnhancementSurfaceState(runtime, saved) {
+    if (!runtime || !saved) return;
+    walkDom(runtime?.cards, (element) => {
+        const nav = element?.dataset?.aiNav;
+        if (nav && saved.navScroll.has(String(nav))) {
+            const savedScroll = saved.navScroll.get(String(nav));
+            element.scrollTop = savedScroll.top;
+            element.scrollLeft = savedScroll.left;
+        }
+        const guideClip = element?.dataset?.h3GuideStripClipId;
+        if (guideClip && saved.guideScroll.has(String(guideClip))) {
+            const savedScroll = saved.guideScroll.get(String(guideClip));
+            element.scrollTop = savedScroll.top;
+            element.scrollLeft = savedScroll.left;
+        }
+    });
+    if (saved.promptClip && runtime.promptInputs instanceof Map) {
+        const prompt = runtime.promptInputs.get(String(saved.promptClip));
+        if (prompt) {
+            try { prompt.focus({ preventScroll: true }); } catch (_) {
+                try { prompt.focus(); } catch (_) {}
+            }
+            if (saved.focusValue !== undefined) prompt.value = saved.focusValue;
+            restoreReviewSelection(prompt, saved.focusSelection);
+            if (saved.focusScroll) {
+                prompt.scrollTop = saved.focusScroll.top;
+                prompt.scrollLeft = saved.focusScroll.left;
+            }
+        }
+    }
+    if (!saved.focusNav) return;
+    const target = findDomByNav(runtime?.cards, saved.focusNav);
+    if (!target) return;
+    if (saved.focusValue !== undefined && Object.prototype.hasOwnProperty.call(target, "value")) {
+        // A repaint never overwrites a value the user typed but has not committed.
+        target.value = saved.focusValue;
+    }
+    try { target.focus({ preventScroll: true }); } catch (_) {
+        try { target.focus(); } catch (_) {}
+    }
+    restoreReviewSelection(target, saved.focusSelection);
+    if (saved.focusScroll) {
+        target.scrollTop = saved.focusScroll.top;
+        target.scrollLeft = saved.focusScroll.left;
+    }
+}
+
 function render(node, runtime) {
     const { state, cards, counter, status } = runtime;
     // Keep the strip viewports across the rebuild, except after a project
@@ -6017,6 +6779,7 @@ function render(node, runtime) {
     // render() rebuilds every card. Capture textarea-local UI state first so
     // long prompts do not jump back to the top after progress/status updates.
     capturePromptUiState(runtime);
+    const surfaceState = captureEnhancementSurfaceState(runtime);
     cards.replaceChildren();
     // The cards are rebuilt below: drop the stale review-node and prompt-input registries
     // so a paint between the clear and the rebuild cannot touch detached elements.
@@ -6304,15 +7067,14 @@ function render(node, runtime) {
         // per-card strip because every guide owns its own exact frame index.
         if (fl2vaMode) {
             clip.guides = normalizeGuideList(clip);
-            const guideFrameCount = h3FrameCountForDuration(clip.duration);
-            for (const guide of clip.guides) {
-                guide.frame_idx = Math.max(
-                    -guideFrameCount,
-                    Math.min(guideFrameCount - 1, normalizeGuideFrameIdx(guide.frame_idx ?? 0)),
-                );
-            }
+            // The payload's per-clip aligned frame count is the timing authority whenever it
+            // exists; the local mirror is only the pre-payload fallback.
+            const guideFrameCount = enhancementClipFrameCount(runtime, clip);
+            const guideFps = enhancementClipFps(runtime, clip);
+            const clipKey = String(clip.id || `clip_${index + 1}`);
 
             const guideWrap = document.createElement("div");
+            guideWrap.dataset.h3GuideStripClipId = clipKey;
             guideWrap.style.display = "flex";
             guideWrap.style.flexDirection = "column";
             guideWrap.style.gap = "4px";
@@ -6334,9 +7096,16 @@ function render(node, runtime) {
             guideTitle.style.fontWeight = "700";
             guideTitle.style.opacity = ".78";
 
+            const guideTimingLabel = document.createElement("span");
+            guideTimingLabel.textContent = `${guideFrameCount} frames · ${guideFps} fps`;
+            guideTimingLabel.style.fontSize = "9px";
+            guideTimingLabel.style.opacity = ".68";
+            guideTimingLabel.style.whiteSpace = "nowrap";
+
             const guideAdd = document.createElement("button");
             guideAdd.type = "button";
             guideAdd.textContent = "+ Add Guide";
+            guideAdd.dataset.aiNav = `extender.clip.${clipKey}.guide.add`;
             guideAdd.title = "Add another MiniMax H3 image guide";
             guideAdd.style.height = "21px";
             guideAdd.style.fontSize = "9px";
@@ -6355,17 +7124,17 @@ function render(node, runtime) {
                 runtime.pendingFrameGuideIndex = clip.guides.length;
                 runtime.frameFileInput?.click();
             });
-            guideHeader.append(guideTitle, guideAdd);
+            guideHeader.append(guideTitle, guideTimingLabel, guideAdd);
             guideWrap.appendChild(guideHeader);
 
             const guideRow = document.createElement("div");
             guideRow.style.display = "flex";
+            guideRow.style.flexDirection = "column";
             guideRow.style.gap = "6px";
-            guideRow.style.alignItems = "flex-start";
-            guideRow.style.overflowX = "auto";
-            guideRow.style.overflowY = "hidden";
-            guideRow.style.paddingBottom = clip.guides.length > 3 ? "3px" : "0";
-            guideRow.style.minHeight = "82px";
+            guideRow.style.overflowY = "auto";
+            guideRow.style.overflowX = "hidden";
+            guideRow.style.maxHeight = "196px";
+            guideRow.style.minHeight = clip.guides.length ? "0" : "76px";
 
             if (!clip.guides.length) {
                 const emptyGuide = document.createElement("button");
@@ -6390,135 +7159,240 @@ function render(node, runtime) {
             }
 
             clip.guides.forEach((guide, guideIndex) => {
+                const rawGuideId = String(guide?.guide_id ?? "");
+                const guideKey = rawGuideId || `row-${guideIndex + 1}`;
                 const guideRef = normalizeRefDescriptor(guide.frame);
-                if (!guideRef) return;
-                guide.frame = guideRef;
+                const payloadGuide = enhancementPayloadGuide(runtime, clip.id, rawGuideId, guideIndex);
+                const ownership = enhancementGuideOwnership(guide, payloadGuide);
+                const lifecycle = enhancementGuideLifecycle(payloadGuide);
+                const authoredValue = Number.isInteger(guide.frame_idx)
+                    ? guide.frame_idx
+                    : (guide.frame_idx === undefined || guide.frame_idx === null
+                        ? ""
+                        : String(guide.frame_idx));
 
-                const slot = document.createElement("div");
-                slot.style.flex = "0 0 82px";
-                slot.style.width = "82px";
-                slot.style.minWidth = "82px";
+                const guideEntry = document.createElement("div");
+                guideEntry.dataset.h3GuideId = rawGuideId;
+                guideEntry.style.display = "flex";
+                guideEntry.style.flexDirection = "column";
+                guideEntry.style.gap = "3px";
+                guideEntry.style.padding = "4px";
+                guideEntry.style.border = "1px solid rgba(255,255,255,.08)";
+                guideEntry.style.borderRadius = "5px";
+                guideEntry.style.background = "rgba(255,255,255,.03)";
 
-                const guideThumb = document.createElement("div");
-                guideThumb.style.width = "82px";
-                guideThumb.style.height = "54px";
+                const identityRow = document.createElement("div");
+                identityRow.style.display = "flex";
+                identityRow.style.alignItems = "center";
+                identityRow.style.gap = "5px";
+                const identity = document.createElement("span");
+                identity.textContent = `G${guideIndex + 1} · ${rawGuideId || "missing guide_id"}`;
+                identity.title = `${rawGuideId
+                    ? "Stable guide identity (never a row index)"
+                    : "This modern row carries no guide_id; the backend rejects it"}`
+                    + `. Timing owner: ${ownership === "pe" ? "PE chooses" : "Fixed"}.`;
+                identity.style.fontSize = "9px";
+                identity.style.opacity = ".74";
+                identity.style.overflow = "hidden";
+                identity.style.textOverflow = "ellipsis";
+                identity.style.whiteSpace = "nowrap";
+                identity.style.flex = "1 1 auto";
+
+                const timingMode = document.createElement("select");
+                timingMode.dataset.aiNav = `extender.clip.${clipKey}.guide.${guideKey}.timing-mode`;
+                timingMode.title = "Timing ownership: Fixed keeps the authored index; PE chooses lets the provider propose one";
+                timingMode.style.fontSize = "9px";
+                timingMode.style.maxWidth = "82px";
+                for (const [value, label] of [["fixed", "Fixed"], ["pe", "PE chooses"]]) {
+                    const option = document.createElement("option");
+                    option.value = value;
+                    option.textContent = label;
+                    timingMode.append(option);
+                }
+                const rawMode = typeof guide.timing_mode === "string" ? guide.timing_mode : "";
+                if (!GUIDE_TIMING_MODES.includes(rawMode)) {
+                    const unknown = document.createElement("option");
+                    unknown.value = rawMode;
+                    unknown.textContent = rawMode ? `Unknown (${rawMode})` : "Unknown (missing)";
+                    timingMode.append(unknown);
+                    timingMode.value = rawMode;
+                } else {
+                    timingMode.value = rawMode;
+                }
+                timingMode.addEventListener("change", (event) => {
+                    event.preventDefault();
+                    const nextMode = String(timingMode.value || "");
+                    if (!GUIDE_TIMING_MODES.includes(nextMode)) return;
+                    if (nextMode === String(guide.timing_mode || "")) return;
+                    guide.timing_mode = nextMode;
+                    updateHidden(node, runtime);
+                    captureNativeWorkflowState(node, runtime);
+                    markEnhancementChanged(runtime, "guide timing");
+                    runtime.statusText = `Clip ${index + 1} Guide ${guideIndex + 1} → ${nextMode === "pe" ? "PE chooses" : "Fixed"}`;
+                    const context = buildEnhancementGuideToggleContext(runtime, clip, guide);
+                    runtime.enhancementPendingGuideToggle = context;
+                    render(node, runtime);
+                    void sendEnhancementGuideToggle(node, runtime, context);
+                });
+
+                const clear = document.createElement("button");
+                clear.type = "button";
+                clear.textContent = "×";
+                clear.title = `Remove Guide ${guideIndex + 1}`;
+                clear.dataset.aiNav = `extender.clip.${clipKey}.guide.${guideKey}.remove`;
+                clear.style.width = "19px";
+                clear.style.height = "19px";
+                clear.style.minWidth = "19px";
+                clear.style.padding = "0";
+                clear.style.borderRadius = "10px";
+                clear.style.fontSize = "11px";
+                clear.disabled = Boolean(runtime.refBusy || runtime.projectOperationBusy || projectBusy(runtime));
+                clear.addEventListener("click", (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (clear.disabled) return;
+                    removeClipFrame(node, runtime, index, "guide", guideIndex);
+                });
+                identityRow.append(identity, timingMode, clear);
+                guideEntry.appendChild(identityRow);
+
+                const bodyRow = document.createElement("div");
+                bodyRow.style.display = "flex";
+                bodyRow.style.alignItems = "flex-start";
+                bodyRow.style.gap = "5px";
+
+                const guideThumb = document.createElement("button");
+                guideThumb.type = "button";
+                guideThumb.dataset.aiNav = `extender.clip.${clipKey}.guide.${guideKey}.image`;
+                guideThumb.title = `Guide ${guideIndex + 1}: click to replace the image in place, double-click to edit it`;
                 guideThumb.style.position = "relative";
+                guideThumb.style.flex = "0 0 56px";
+                guideThumb.style.width = "56px";
+                guideThumb.style.height = "40px";
                 guideThumb.style.display = "flex";
                 guideThumb.style.alignItems = "center";
                 guideThumb.style.justifyContent = "center";
                 guideThumb.style.overflow = "hidden";
+                guideThumb.style.padding = "0";
                 guideThumb.style.border = "1px solid rgba(255,255,255,.15)";
                 guideThumb.style.borderRadius = "5px";
                 guideThumb.style.background = "rgba(0,0,0,.25)";
-                guideThumb.title = `Guide ${guideIndex + 1} — double-click to edit`;
-
-                const img = document.createElement("img");
-                img.src = refImageUrl(guideRef);
-                img.alt = `Clip ${index + 1} Guide ${guideIndex + 1}`;
-                img.style.width = "100%";
-                img.style.height = "100%";
-                img.style.objectFit = "contain";
-                img.draggable = false;
-                img.addEventListener("dblclick", (event) => {
+                if (guideRef) {
+                    const img = document.createElement("img");
+                    img.src = refImageUrl(guideRef);
+                    img.alt = `Clip ${index + 1} Guide ${guideIndex + 1}`;
+                    img.style.width = "100%";
+                    img.style.height = "100%";
+                    img.style.objectFit = "contain";
+                    img.draggable = false;
+                    guideThumb.appendChild(img);
+                } else {
+                    const missing = document.createElement("span");
+                    missing.textContent = "no image";
+                    missing.style.fontSize = "8px";
+                    missing.style.opacity = ".65";
+                    guideThumb.appendChild(missing);
+                }
+                guideThumb.addEventListener("click", (event) => {
+                    event.preventDefault();
+                    if (runtime.refBusy || runtime.projectOperationBusy || projectBusy(runtime)) return;
+                    runtime.pendingFrameClip = index;
+                    runtime.pendingFrameKind = "guide";
+                    runtime.pendingFrameGuideIndex = guideIndex;
+                    runtime.frameFileInput?.click();
+                });
+                guideThumb.addEventListener("dblclick", (event) => {
                     event.preventDefault();
                     event.stopPropagation();
+                    if (!guideRef) return;
                     openReferenceEditor(node, runtime, -1, guideRef, {
                         clipIndex: index,
                         kind: "guide",
                         guideIndex,
                     });
                 });
-                guideThumb.appendChild(img);
 
-                const badge = document.createElement("div");
-                badge.textContent = `G${guideIndex + 1}`;
-                badge.style.position = "absolute";
-                badge.style.left = "3px";
-                badge.style.top = "3px";
-                badge.style.padding = "1px 4px";
-                badge.style.fontSize = "8px";
-                badge.style.lineHeight = "12px";
-                badge.style.borderRadius = "4px";
-                badge.style.background = "rgba(0,0,0,.68)";
-                badge.style.pointerEvents = "none";
-                guideThumb.appendChild(badge);
+                const controls = document.createElement("div");
+                controls.style.display = "flex";
+                controls.style.flexDirection = "column";
+                controls.style.gap = "1px";
+                controls.style.flex = "1 1 auto";
+                controls.style.minWidth = "0";
 
-                const clear = document.createElement("button");
-                clear.type = "button";
-                clear.textContent = "×";
-                clear.title = `Remove Guide ${guideIndex + 1}`;
-                clear.style.position = "absolute";
-                clear.style.top = "3px";
-                clear.style.right = "3px";
-                clear.style.width = "19px";
-                clear.style.height = "19px";
-                clear.style.minWidth = "19px";
-                clear.style.padding = "0";
-                clear.style.borderRadius = "10px";
-                clear.style.background = "rgba(0,0,0,.68)";
-                clear.disabled = Boolean(runtime.refBusy || runtime.projectOperationBusy || projectBusy(runtime));
-                clear.addEventListener("click", (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (!clear.disabled) removeClipFrame(node, runtime, index, "guide", guideIndex);
-                });
-                guideThumb.appendChild(clear);
-                slot.appendChild(guideThumb);
-
-                const guideControls = document.createElement("div");
-                guideControls.style.display = "grid";
-                guideControls.style.gridTemplateColumns = "53px 25px";
-                guideControls.style.gap = "4px";
-                guideControls.style.marginTop = "3px";
-
+                const authoredRow = document.createElement("div");
+                authoredRow.style.display = "flex";
+                authoredRow.style.alignItems = "center";
+                authoredRow.style.gap = "4px";
+                const authoredLabel = document.createElement("span");
+                authoredLabel.textContent = "Authored frame";
+                authoredLabel.style.fontSize = "8px";
+                authoredLabel.style.opacity = ".7";
+                authoredLabel.style.whiteSpace = "nowrap";
                 const guideIdx = document.createElement("input");
                 guideIdx.type = "number";
+                guideIdx.dataset.aiNav = `extender.clip.${clipKey}.guide.${guideKey}.frame`;
+                setEnhancementAttribute(guideIdx, "role", "text_field");
                 guideIdx.min = String(-guideFrameCount);
                 guideIdx.max = String(guideFrameCount - 1);
                 guideIdx.step = "1";
-                guideIdx.value = String(guide.frame_idx);
-                guideIdx.title = `Guide ${guideIndex + 1} frame index. Valid range: ${-guideFrameCount} to ${guideFrameCount - 1}. Negative values count from the end.`;
-                guideIdx.style.width = "53px";
-                guideIdx.style.height = "22px";
+                guideIdx.value = String(authoredValue);
+                guideIdx.title = `Authored frame index (rendering never rewrites it). `
+                    + `The aligned bound ${-guideFrameCount}..${guideFrameCount - 1} is a hint; `
+                    + "negative values count from the end.";
+                guideIdx.style.width = "58px";
+                guideIdx.style.height = "21px";
                 guideIdx.style.boxSizing = "border-box";
                 guideIdx.style.fontSize = "9px";
                 guideIdx.style.padding = "1px 3px";
                 guideIdx.addEventListener("change", () => {
-                    const next = Math.max(
-                        -guideFrameCount,
-                        Math.min(guideFrameCount - 1, normalizeGuideFrameIdx(guideIdx.value)),
-                    );
-                    guideIdx.value = String(next);
-                    if (next !== guide.frame_idx) {
-                        guide.frame_idx = next;
-                        updateHidden(node, runtime);
-                        captureNativeWorkflowState(node, runtime);
-                        runtime.statusText = `Clip ${index + 1} Guide ${guideIndex + 1} → frame ${next}`;
-                        render(node, runtime);
+                    // The authored value is the user's: it is persisted as typed, never
+                    // clamped against the displayed bound and never replaced by a render.
+                    const parsed = Number(String(guideIdx.value).trim());
+                    if (!Number.isInteger(parsed)) {
+                        guideIdx.value = String(guide.frame_idx ?? "");
+                        return;
                     }
+                    if (parsed === guide.frame_idx) return;
+                    guide.frame_idx = parsed;
+                    updateHidden(node, runtime);
+                    captureNativeWorkflowState(node, runtime);
+                    markEnhancementChanged(runtime, "guide frame");
+                    runtime.statusText = `Clip ${index + 1} Guide ${guideIndex + 1} → frame ${parsed}`;
+                    render(node, runtime);
                 });
+                const timestamp = document.createElement("span");
+                timestamp.textContent = `= ${guideTimestampText(authoredValue, guideFrameCount)}`;
+                timestamp.title = "Derived locally as index / 24 fps";
+                timestamp.style.fontSize = "8px";
+                timestamp.style.opacity = ".67";
+                authoredRow.append(authoredLabel, guideIdx, timestamp);
 
-                const replace = document.createElement("button");
-                replace.type = "button";
-                replace.textContent = "↻";
-                replace.title = `Replace Guide ${guideIndex + 1}`;
-                replace.style.width = "25px";
-                replace.style.height = "22px";
-                replace.style.padding = "0";
-                replace.style.fontSize = "12px";
-                replace.disabled = Boolean(runtime.refBusy || runtime.projectOperationBusy || projectBusy(runtime));
-                replace.addEventListener("click", (event) => {
-                    event.preventDefault();
-                    if (replace.disabled) return;
-                    runtime.pendingFrameClip = index;
-                    runtime.pendingFrameKind = "guide";
-                    runtime.pendingFrameGuideIndex = guideIndex;
-                    runtime.frameFileInput?.click();
-                });
+                const result = document.createElement("div");
+                result.dataset.aiNav = `extender.clip.${clipKey}.guide.${guideKey}.timing-result`;
+                setEnhancementAttribute(result, "role", "status");
+                result.textContent = enhancementGuideTimingResult(
+                    runtime, clip, guide, guideIndex, payloadGuide,
+                );
+                result.style.fontSize = "8.5px";
+                result.style.lineHeight = "1.25";
+                result.style.color = lifecycle === "applied"
+                    ? "rgba(115,225,145,.95)"
+                    : lifecycle === "previous"
+                        ? "rgba(255,196,140,.95)"
+                        : (lifecycle === "proposed" ? "rgba(126,196,255,.95)" : "rgba(255,255,255,.62)");
 
-                guideControls.append(guideIdx, replace);
-                slot.appendChild(guideControls);
-                guideRow.appendChild(slot);
+                if (!GUIDE_TIMING_MODES.includes(rawMode)) {
+                    const invalid = document.createElement("div");
+                    invalid.textContent = "Invalid timing mode — the backend will reject this row";
+                    invalid.style.fontSize = "8px";
+                    invalid.style.color = "rgba(255,140,140,.95)";
+                    controls.append(authoredRow, result, invalid);
+                } else {
+                    controls.append(authoredRow, result);
+                }
+                bodyRow.append(guideThumb, controls);
+                guideEntry.appendChild(bodyRow);
+                guideRow.appendChild(guideEntry);
             });
 
             guideWrap.appendChild(guideRow);
@@ -6754,10 +7628,15 @@ function render(node, runtime) {
             if (Math.abs(v - clip.duration) > 1e-9) {
                 clip.duration = v;
                 const frameCount = h3FrameCountForDuration(v);
+                const modernRows = clipHasModernGuides(clip);
                 clip.guides = normalizeGuideList(clip);
-                for (const guide of clip.guides) {
-                    const guideIdx = normalizeGuideFrameIdx(guide.frame_idx ?? 0);
-                    guide.frame_idx = Math.max(-frameCount, Math.min(frameCount - 1, guideIdx));
+                if (!modernRows) {
+                    // Legacy rows keep today's coercion; a modern row's authored value is
+                    // never rewritten by a duration edit.
+                    for (const guide of clip.guides) {
+                        const guideIdx = normalizeGuideFrameIdx(guide.frame_idx ?? 0);
+                        guide.frame_idx = Math.max(-frameCount, Math.min(frameCount - 1, guideIdx));
+                    }
                 }
                 updateHidden(node, runtime);
                 markEnhancementChanged(runtime, "clips/references");
@@ -6999,7 +7878,7 @@ function render(node, runtime) {
         }
 
         const info = document.createElement("span");
-        const aligned = h3FrameCountForDuration(clip.duration);
+        const aligned = enhancementClipFrameCount(runtime, clip);
         info.textContent = `${aligned}f / ${(aligned / 24).toFixed(3)}s`;
         info.style.fontSize = "10px";
         info.style.opacity = ".65";
@@ -7026,6 +7905,9 @@ function render(node, runtime) {
         }
     }
     resumeCardNavigation(runtime);
+    // Focus, an uncommitted field value, element scroll positions and the review-text
+    // selection all survive a repaint caused by a payload arriving mid-edit.
+    restoreEnhancementSurfaceState(runtime, surfaceState);
 
     // Nodes 2.0 can recompute the DOM-widget grid after the Extender rebuilds
     // its cards (for example when toggling a Validated checkbox). During that
@@ -7398,7 +8280,17 @@ const ENHANCEMENT_MODE_LABELS = [
 // stable so the step-05 region contract and canonical payload consumers keep working.
 const ENHANCEMENT_STATUSES = [
     "idle", "preparing", "queued", "ready", "generating", "done", "changed", "stale", "error",
+    "refused", "invalid", "interrupted",
 ];
+// The closed FL2VA plan-state set (the spec's ten members) and Automatic's nine prefixed
+// members without `automatic-ready`. No other value is ever held or rendered.
+const FL2VA_PLAN_STATES = [
+    "idle", "preparing", "ready", "refused", "invalid", "generating", "applied",
+    "interrupted", "stale", "resuming",
+];
+const FL2VA_AUTOMATIC_PLAN_STATES = FL2VA_PLAN_STATES
+    .filter((state) => state !== "ready")
+    .map((state) => `automatic-${state}`);
 // Flow height reserved for the collapsed region (its expanded body is an overlay,
 // so opening it never reflows or clips the existing reference strip/card row).
 const ENHANCEMENT_PANEL_HEIGHT = 33;
@@ -7792,6 +8684,19 @@ function enhancementStateDefaults() {
         status: "idle",
         identity: "",
         entries: [],
+        // The FL2VA typed display half: per-clip frame_count/fps/review_state and the seven
+        // declared per-guide members. The Ref2VA path leaves both empty.
+        clips: [],
+        planState: "",
+        reasonClass: "",
+        revision: 0,
+        approvalGeneration: null,
+        approvalToken: "",
+        snapshotId: null,
+        requestedClipIds: [],
+        previousProposal: null,
+        resumeAvailable: false,
+        hasPayload: false,
         // The clip ids the matching render execution actually sampled (1-based `generated`
         // mapped onto the active timeline). Applied is shown only for these.
         appliedClipIds: new Set(),
@@ -7863,6 +8768,90 @@ function normalizeEnhancementStatus(value) {
     return ENHANCEMENT_STATUSES.includes(text) ? text : "";
 }
 
+// One closed plan state: a missing/unknown token is `stale`, never `ready`. Automatic uses
+// only its nine prefixed members and never `automatic-ready`.
+function normalizeFl2vaPlanState(value) {
+    const token = String(value ?? "").trim();
+    if (!token) return "";
+    if (FL2VA_AUTOMATIC_PLAN_STATES.includes(token)) return token;
+    if (token.startsWith("automatic-")) return "automatic-stale";
+    return FL2VA_PLAN_STATES.includes(token) ? token : "stale";
+}
+
+function fl2vaPlanStateBase(state) {
+    const token = String(state ?? "");
+    return token.startsWith("automatic-") ? token.slice("automatic-".length) : token;
+}
+
+// The payload's typed display half. Only the declared members survive this normalization;
+// the values are never coerced into a different owner or lifecycle.
+function normalizeEnhancementClipRows(value) {
+    if (!Array.isArray(value)) return [];
+    const rows = [];
+    for (const item of value) {
+        if (!item || typeof item !== "object") continue;
+        const clipId = String(item.clip_id ?? item.clipId ?? "");
+        if (!clipId) continue;
+        const guides = (Array.isArray(item.guides) ? item.guides : [])
+            .filter((row) => row && typeof row === "object")
+            .map((row) => {
+                const lifecycle = String(row.lifecycle ?? "");
+                return {
+                    guide_id: String(row.guide_id ?? row.guideId ?? ""),
+                    guide_ownership: String(row.guide_ownership ?? row.guideOwnership ?? "") === "pe"
+                        ? "pe"
+                        : "fixed",
+                    authored_frame: Number.isInteger(row.authored_frame ?? row.authoredFrame)
+                        ? (row.authored_frame ?? row.authoredFrame)
+                        : null,
+                    proposed_frame: Number.isInteger(row.proposed_frame ?? row.proposedFrame)
+                        ? (row.proposed_frame ?? row.proposedFrame)
+                        : null,
+                    applied_frame: Number.isInteger(row.applied_frame ?? row.appliedFrame)
+                        ? (row.applied_frame ?? row.appliedFrame)
+                        : null,
+                    resolved_seconds: Number.isFinite(Number(row.resolved_seconds ?? row.resolvedSeconds))
+                        ? Number(row.resolved_seconds ?? row.resolvedSeconds)
+                        : null,
+                    lifecycle: ["authored", "proposed", "applied", "previous"].includes(lifecycle)
+                        ? lifecycle
+                        : "authored",
+                };
+            });
+        rows.push({
+            clip_id: clipId,
+            frame_count: Number.isInteger(item.frame_count ?? item.frameCount)
+                ? (item.frame_count ?? item.frameCount)
+                : null,
+            fps: Number.isFinite(Number(item.fps)) && Number(item.fps) > 0
+                ? Number(item.fps)
+                : FL2VA_FPS,
+            review_state: String(item.review_state ?? item.reviewState ?? ""),
+            guides,
+        });
+    }
+    return rows;
+}
+
+function normalizePreviousProposal(value) {
+    if (!value || typeof value !== "object") return null;
+    const entries = (Array.isArray(value.entries) ? value.entries : [])
+        .filter((row) => row && typeof row === "object")
+        .map((row) => ({
+            clip_id: String(row.clip_id ?? ""),
+            label: String(row.label ?? ""),
+            prompt: String(row.prompt ?? ""),
+        }))
+        .filter((row) => row.clip_id);
+    if (!entries.length && !value.identity) return null;
+    return {
+        identity: String(value.identity ?? ""),
+        entries,
+        // A previous proposal is never approvable, whatever the payload says.
+        approvable: false,
+    };
+}
+
 function enhancementEntryForClip(runtime, clipId) {
     const entries = runtime?.enhancement?.entries;
     if (!Array.isArray(entries)) return null;
@@ -7878,6 +8867,12 @@ function enhancementEntryForClip(runtime, clipId) {
 // another run.
 function enhancementClipReviewState(runtime, clipId) {
     const enhancement = runtime?.enhancement || enhancementStateDefaults();
+    // The backend's per-clip review state is authoritative whenever the payload carries it.
+    const payloadState = enhancementPayloadReviewState(runtime, clipId);
+    if (payloadState) {
+        if (String(enhancement.status || "") === "changed") return "out_of_date";
+        return payloadState === "authored" ? "" : payloadState;
+    }
     if (!enhancementEntryForClip(runtime, clipId)) return "";
     const status = String(enhancement.status || "idle");
     const appliedClipIds = enhancement.appliedClipIds instanceof Set
@@ -7941,6 +8936,16 @@ function enhancementApproveAllowed(runtime) {
     const enhancement = enhancementRuntimeState(runtime);
     if (normalizeEnhancementMode(enhancement.mode) !== "review_first") return false;
     if (enhancementPromptOnlyBusy(runtime)) return false;
+    // A refused, incomplete/invalid, stale, interrupted or previous proposal is never
+    // approvable, whatever token the payload carries.
+    if (runtime?.state?.generation_mode === "fl2va") {
+        const plan = fl2vaPlanStateBase(normalizeFl2vaPlanState(enhancement.planState));
+        if (!plan) return false;
+        if (["refused", "invalid", "stale", "interrupted", "resuming", "preparing", "generating", "applied", "idle"].includes(plan)) {
+            return false;
+        }
+        if (String(enhancement.reasonClass || "") === "incomplete") return false;
+    }
     return String(enhancement.status || "") === "ready"
         && Boolean(String(enhancement.identity || ""))
         && (Array.isArray(enhancement.entries) ? enhancement.entries.length : 0) > 0;
@@ -8115,6 +9120,11 @@ function markEnhancementChanged(runtime, category) {
     if (status !== "ready" && status !== "done") return;
     const label = capEnhancementText(category, 40).trim() || "inputs changed";
     enhancement.status = "changed";
+    if (runtime?.state?.generation_mode === "fl2va" && enhancement.planState) {
+        enhancement.planState = String(enhancement.planState).startsWith("automatic-")
+            ? "automatic-stale"
+            : "stale";
+    }
     enhancement.applied = false;
     enhancement.superseded = false;
     if (!Array.isArray(enhancement.changeCategories)) enhancement.changeCategories = [];
@@ -8144,20 +9154,48 @@ function enhancementIsReviewOnlyPrepare(runtime) {
     return normalizeEnhancementMode(enhancement.mode) === "review_first";
 }
 
+function enhancementOutOfDateText(enhancement) {
+    const categories = (Array.isArray(enhancement.changeCategories) ? enhancement.changeCategories : [])
+        .map((item) => capEnhancementText(item, 40).trim())
+        .filter(Boolean);
+    const list = categories.length ? categories.join(", ") : "inputs changed";
+    return `Proposal out of date: ${list}. Prepare or Regenerate to refresh it.`;
+}
+
 function enhancementStatusLabel(runtime) {
     const enhancement = runtime?.enhancement || enhancementStateDefaults();
     const status = String(enhancement.status || "idle");
+    const fl2va = runtime?.state?.generation_mode === "fl2va";
+    const planToken = String(enhancement.planState || "");
+    const plan = fl2vaPlanStateBase(planToken);
+    // The FL2VA plan state is the closed vocabulary's authority: refused, incomplete and
+    // invalid are distinct bounded renderings, never a generic failure.
+    if (fl2va && (planToken || enhancement.hasPayload)) {
+        if (plan === "refused") return "Enhancement refused · no video generated";
+        if (plan === "invalid" || String(enhancement.reasonClass || "") === "incomplete") {
+            return "Enhancement response incomplete or invalid · no video generated";
+        }
+        if (plan === "preparing") return "Preparing prompts…";
+        if (plan === "generating") return "Generating with the approved prompts…";
+        if (plan === "applied") return "Generated with the approved prompts";
+        if (plan === "ready") return "Prompts ready — review, then Approve and generate";
+        if (plan === "interrupted") {
+            return enhancement.snapshotId
+                ? "Interrupted — resume, or run again."
+                : "Interrupted run can no longer be resumed — run again.";
+        }
+        if (plan === "resuming") return "Resuming the interrupted run…";
+        if (plan === "idle") return "Queue to prepare prompts";
+        // Stale, a missing member and an unknown member all render as stale - never ready.
+        return enhancementOutOfDateText(enhancement);
+    }
     if (status === "queued") return ENHANCEMENT_QUEUED_TEXT;
     if (status === "preparing" || status === "regenerating") return "Preparing prompts…";
     if (status === "ready") return "Prompts ready — review, then Approve and generate";
     if (status === "generating" || status === "rendering") return "Generating with the approved prompts…";
     if (status === "done" || status === "applied") return "Generated with the approved prompts";
     if (status === "changed" || status === "stale" || status === "out_of_date") {
-        const categories = (Array.isArray(enhancement.changeCategories) ? enhancement.changeCategories : [])
-            .map((item) => capEnhancementText(item, 40).trim())
-            .filter(Boolean);
-        const list = categories.length ? categories.join(", ") : "inputs changed";
-        return `Proposal out of date: ${list}. Prepare or Regenerate to refresh it.`;
+        return enhancementOutOfDateText(enhancement);
     }
     if (status === "error") {
         const message = capEnhancementText(enhancement.message, ENHANCEMENT_MESSAGE_LIMIT).trim();
@@ -8171,6 +9209,7 @@ function enhancementStatusLabel(runtime) {
 // only; the full proposal text is rendered, never capped.
 function enhancementReviewLabelText(state) {
     if (state === "applied") return "Applied";
+    if (state === "previous") return "Previous";
     if (state === "out_of_date") return "Out of date";
     if (state === "proposed") return "Proposed";
     return "";
@@ -8178,6 +9217,7 @@ function enhancementReviewLabelText(state) {
 
 function enhancementReviewLabelColor(state) {
     if (state === "applied") return "rgba(115,225,145,.95)";
+    if (state === "previous") return "rgba(255,196,140,.95)";
     if (state === "out_of_date") return "rgba(255,196,140,.95)";
     if (state === "proposed") return "rgba(126,196,255,.95)";
     return "rgba(255,255,255,.55)";
@@ -8197,15 +9237,24 @@ function paintEnhancementCardNodes(runtime) {
         if (entry.text) {
             entry.text.textContent = proposal ? String(proposal.prompt ?? "") : "";
         }
+        if (entry.frameLabel) {
+            const clip = (runtime?.state?.clips || []).find(
+                (item) => String(item?.id ?? "") === String(clipId),
+            );
+            entry.frameLabel.textContent = clip && runtime?.state?.generation_mode === "fl2va"
+                ? `${enhancementClipFrameCount(runtime, clip)} frames · ${enhancementClipFps(runtime, clip)} fps`
+                : "";
+        }
         if (entry.copy) entry.copy.disabled = !proposal;
         if (entry.regenerate) entry.regenerate.disabled = !enhancementRegenerateAllowed(runtime);
     }
 }
 
-// One card's read-only review surface: the full entry text (selectable, scrollable, never
-// capped), its Proposed/Applied/Out of date label, the per-clip Regenerate action and the
-// explicit Copy to clip prompt. Every string reaches the DOM as textContent only; the
-// authored prompt is never overwritten silently.
+// One card's read-only review surface: the full entry text (selectable, vertically
+// resizable, keyboard-expandable, never capped), its Proposed/Applied/Previous/Out of date
+// label, the aligned frame count, the per-clip Regenerate action and the clipboard-only
+// Copy. Every string reaches the DOM as textContent only; the authored prompt is never
+// overwritten.
 function buildClipEnhancementReview(node, runtime, clipId) {
     const block = document.createElement("div");
     block.style.display = "flex";
@@ -8227,18 +9276,29 @@ function buildClipEnhancementReview(node, runtime, clipId) {
     const label = document.createElement("span");
     label.dataset.h3EnhancementClipId = String(clipId);
     label.dataset.h3EnhancementState = "";
+    label.dataset.aiNav = `extender.clip.${clipId}.review-state`;
+    setEnhancementAttribute(label, "role", "status");
     label.style.fontSize = "10px";
     label.style.fontWeight = "650";
-    head.append(heading, label);
+    const frameLabel = document.createElement("span");
+    frameLabel.style.fontSize = "9px";
+    frameLabel.style.opacity = ".65";
+    frameLabel.style.marginLeft = "auto";
+    frameLabel.style.whiteSpace = "nowrap";
+    head.append(heading, label, frameLabel);
 
     const text = document.createElement("div");
     text.dataset.aiNav = `extender.clip.${clipId}.enhanced-prompt`;
     setEnhancementAttribute(text, "role", "textbox");
     setEnhancementAttribute(text, "aria-readonly", "true");
+    text.tabIndex = 0;
     text.style.boxSizing = "border-box";
     text.style.width = "100%";
     text.style.height = "84px";
     text.style.flex = "0 0 84px";
+    text.style.minHeight = "64px";
+    text.style.maxHeight = "420px";
+    text.style.resize = "vertical";
     text.style.overflowY = "auto";
     text.style.overflowX = "auto";
     text.style.whiteSpace = "pre-wrap";
@@ -8266,44 +9326,69 @@ function buildClipEnhancementReview(node, runtime, clipId) {
         if (regenerate.disabled) return;
         void submitPromptOnlyAction(node, runtime, "regenerate", clipId);
     });
+    if (!(runtime.enhancementTextExpanded instanceof Set)) runtime.enhancementTextExpanded = new Set();
+    const applyExpanded = (expanded) => {
+        text.style.height = expanded ? "360px" : "84px";
+        text.style.flex = expanded ? "1 1 auto" : "0 0 84px";
+        expand.textContent = expanded ? "Collapse" : "Expand";
+        setEnhancementAttribute(expand, "aria-expanded", String(expanded));
+    };
+    const expand = document.createElement("button");
+    expand.type = "button";
+    expand.dataset.aiNav = `extender.clip.${clipId}.expand-prompt`;
+    expand.title = "Expand or collapse the full proposal text (presentation only)";
+    expand.addEventListener("click", (event) => {
+        event.preventDefault();
+        const expanded = !runtime.enhancementTextExpanded.has(String(clipId));
+        if (expanded) runtime.enhancementTextExpanded.add(String(clipId));
+        else runtime.enhancementTextExpanded.delete(String(clipId));
+        applyExpanded(expanded);
+    });
+    applyExpanded(runtime.enhancementTextExpanded.has(String(clipId)));
     const copy = document.createElement("button");
     copy.type = "button";
-    copy.textContent = "Copy to clip prompt";
-    copy.title = "Write the shown proposal into this clip's prompt (only on this click; never automatic)";
-    copy.dataset.aiNav = `extender.clip.${clipId}.copy-to-source`;
+    copy.textContent = "Copy text";
+    copy.title = "Copy the shown text to the clipboard only; never changes the clip prompt, the approval or the head";
+    copy.dataset.aiNav = `extender.clip.${clipId}.copy-text`;
     copy.disabled = true;
     copy.addEventListener("click", (event) => {
         event.preventDefault();
         if (copy.disabled) return;
-        copyEnhancementEntryToClip(node, runtime, clipId);
+        void copyEnhancementTextToClipboard(node, runtime, clipId);
     });
-    buttons.append(regenerate, copy);
+    buttons.append(regenerate, expand, copy);
     block.append(head, text, buttons);
 
     // Register the card nodes so a paint can refresh the label/text without rebuilding.
     if (!(runtime.enhancementCardNodes instanceof Map)) runtime.enhancementCardNodes = new Map();
-    runtime.enhancementCardNodes.set(String(clipId), { label, text, regenerate, copy });
+    runtime.enhancementCardNodes.set(String(clipId), {
+        label, text, frameLabel, regenerate, copy, expand,
+    });
     return block;
 }
 
-// The explicit Copy: the shown text reaches the editable card prompt only on this click,
-// and the proposal then stales exactly like a manual card edit. Nothing is ever written
-// back automatically.
-function copyEnhancementEntryToClip(node, runtime, clipId) {
+// Copy is clipboard-only: it writes the shown text through the clipboard and nothing else.
+// No authored prompt, prompt input, proposal status, cache entry, approval or head moves;
+// a clipboard failure is reported without disabling Approve or changing any label.
+async function copyEnhancementTextToClipboard(node, runtime, clipId) {
     const entry = enhancementEntryForClip(runtime, clipId);
     if (!entry) return false;
-    const clip = (runtime?.state?.clips || []).find((item) => String(item?.id ?? "") === String(clipId));
-    if (!clip) return false;
     const text = String(entry.prompt ?? "");
-    clip.prompt = text;
-    const input = runtime?.promptInputs?.get?.(String(clipId));
-    if (input) {
-        try { input.value = text; } catch (_) {}
+    const enhancement = enhancementRuntimeState(runtime);
+    try {
+        const clipboard = globalThis.navigator?.clipboard;
+        if (!clipboard || typeof clipboard.writeText !== "function") {
+            throw new Error("clipboard unavailable");
+        }
+        await clipboard.writeText(text);
+        enhancement.message = "Text copied to the clipboard";
+        paintEnhancementRegion(node, runtime);
+        return true;
+    } catch (_) {
+        enhancement.message = "Could not copy the text to the clipboard. Approve is unaffected.";
+        paintEnhancementRegion(node, runtime);
+        return false;
     }
-    markEnhancementChanged(runtime, "clips/references");
-    updateHidden(node, runtime);
-    render(node, runtime);
-    return true;
 }
 
 // The single writer of the region's visible state. Called from render() and from
@@ -8361,6 +9446,42 @@ function paintEnhancementRegion(node, runtime) {
                 : (mode === "review_first"
                     ? "Prepare and review a current proposal before approving"
                     : "Switch to Review first to review and approve prompts"));
+    }
+
+    // The panel is an in-flow disclosure: aria-expanded reflects the real state and an
+    // expand/collapse never changes a plan state or any authored value.
+    if (runtime.enhancementPanel) {
+        setEnhancementAttribute(runtime.enhancementPanel, "aria-expanded", String(Boolean(runtime.enhancementPanel.open)));
+    }
+
+    // A previous proposal stays visible and labelled, and is never approvable.
+    if (runtime.enhancementPreviousBanner) {
+        const previous = enhancement.previousProposal;
+        const count = previous && Array.isArray(previous.entries) ? previous.entries.length : 0;
+        runtime.enhancementPreviousBanner.textContent = previous
+            ? `Previous proposal — visible, not approvable${count ? ` (${count} clip${count === 1 ? "" : "s"})` : ""}`
+            : "";
+        runtime.enhancementPreviousBanner.style.display = previous ? "block" : "none";
+    }
+
+    // Resume exists only for an interrupted plan with a recoverable snapshot; it is
+    // disabled with a stated reason while one is in flight and for an unusable snapshot.
+    if (runtime.enhancementResumeButton) {
+        const plan = fl2vaPlanStateBase(normalizeFl2vaPlanState(enhancement.planState));
+        // Rendered only for an interrupted plan with a recoverable snapshot; an interrupted
+        // plan without one states the reason in the status line and offers no control.
+        const visible = runtime?.state?.generation_mode === "fl2va"
+            && plan === "interrupted"
+            && Boolean(enhancement.snapshotId);
+        runtime.enhancementResumeButton.style.display = visible ? "inline-block" : "none";
+        runtime.enhancementResumeButton.disabled = !visible
+            || enhancement.resumeAvailable === false
+            || busy;
+        runtime.enhancementResumeButton.title = !visible
+            ? ""
+            : (busy
+                ? "Waiting for the interrupted run's resume to settle"
+                : "Resume the interrupted run from its admitted snapshot");
     }
 
     // Linked system-prompt / model controls: read-only mirrors, never editors.
@@ -8447,11 +9568,40 @@ function publishEnhancementPayload(runtime, info) {
     enhancement.identity = String(info.enhancement_identity || "");
     enhancement.changeCategories = normalizeEnhancementCategories(info.enhancement_change_categories);
     enhancement.message = capEnhancementText(info.enhancement_message, ENHANCEMENT_MESSAGE_LIMIT);
+    // The typed FL2VA display half. A payload without it (every Ref2VA payload) clears the
+    // rows, so a clip outside the current proposal can never keep a stale label.
+    enhancement.clips = normalizeEnhancementClipRows(info.enhancement_clips ?? info.enhancementClips);
+    enhancement.planState = normalizeFl2vaPlanState(info.plan_state ?? info.planState);
+    const reasonClass = String(info.reason_class ?? info.reasonClass ?? "");
+    enhancement.reasonClass = reasonClass;
+    enhancement.previousProposal = normalizePreviousProposal(
+        info.previous_proposal ?? info.previousProposal,
+    );
+    const snapshot = info.snapshot_id ?? info.snapshotId;
+    enhancement.snapshotId = typeof snapshot === "string" && snapshot ? snapshot : null;
+    enhancement.resumeAvailable = Boolean(info.resume_available ?? info.resumeAvailable);
+    enhancement.approvalGeneration = Number.isInteger(info.approval_generation ?? info.approvalGeneration)
+        ? (info.approval_generation ?? info.approvalGeneration)
+        : null;
+    enhancement.approvalToken = String(info.approval_token ?? info.approvalToken ?? "");
+    enhancement.requestedClipIds = Array.isArray(info.requested_clip_ids ?? info.requestedClipIds)
+        ? (info.requested_clip_ids ?? info.requestedClipIds).map(String)
+        : [];
+    enhancement.revision = Number.isInteger(info.revision) ? info.revision : enhancement.revision;
+    enhancement.hasPayload = Array.isArray(info.enhancement_clips ?? info.enhancementClips)
+        || info.plan_state !== undefined
+        || info.planState !== undefined;
+    adoptEnhancementHead(runtime, info);
     const entries = normalizeEnhancementEntries(info.enhancement_entries);
     // A ready/done pass owns the proposal rows. A stale/error payload deliberately
     // carries none, so the previous prompts stay visible (marked out of date on stale).
     if (entries.length > 0 || status === "ready" || status === "done") {
         enhancement.entries = entries;
+    }
+    if (!enhancement.entries.length && enhancement.previousProposal?.entries?.length) {
+        // A reloaded stale payload carries no current entries; the previous proposal's
+        // entries stay readable (and are never approvable).
+        enhancement.entries = enhancement.previousProposal.entries;
     }
     enhancement.applied = status === "done";
     enhancement.superseded = status === "stale";
@@ -8464,7 +9614,10 @@ function publishEnhancementPayload(runtime, info) {
         enhancement.superseded = false;
         enhancement.appliedClipIds = new Set();
     }
+    // A payload arriving mid-edit must not steal focus or lose the reading position.
+    const surfaceState = captureEnhancementSurfaceState(runtime);
     paintEnhancementRegion(null, runtime);
+    restoreEnhancementSurfaceState(runtime, surfaceState);
 }
 
 // Consume one executed proposal payload through a correlated delivery (AC7).
@@ -8742,6 +9895,67 @@ async function submitEnhancementApproval(node, runtime) {
         enhancement.message = capEnhancementText(failure, ENHANCEMENT_MESSAGE_LIMIT);
         // A failed submission that never reached afterQueued restored nothing it prepared:
         // the fresh-epoch roll it made before serialization is rolled back exactly here.
+        if (restorePendingSeedAdmission(runtime)) updateHidden(node, runtime);
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    paintEnhancementRegion(node, runtime);
+    return true;
+}
+
+// Resume one interrupted run: the one explicit action carrying the bounded
+// `{kind: "resume", snapshot, revision, fingerprint}` shape through the one-shot approval
+// widget. It opens no new approval and never sets an approval token.
+async function submitEnhancementResume(node, runtime) {
+    if (!runtime) return false;
+    const enhancement = enhancementRuntimeState(runtime);
+    if (fl2vaPlanStateBase(normalizeFl2vaPlanState(enhancement.planState)) !== "interrupted") return false;
+    if (enhancementPromptOnlyBusy(runtime)) return false;
+    const snapshot = String(enhancement.snapshotId || "");
+    if (!snapshot || enhancement.resumeAvailable === false) return false;
+    const approvalWidget = runtime.enhancementApprovalWidget || getWidget(node, "enhancement_approval");
+    if (!approvalWidget) return false;
+    const fingerprint = await enhancementFingerprint(runtime);
+    if (!fingerprint) {
+        enhancement.message = capEnhancementText(
+            "Resume needs a current authored-input fingerprint; reload the page and try again.",
+            ENHANCEMENT_MESSAGE_LIMIT,
+        );
+        paintEnhancementRegion(node, runtime);
+        return false;
+    }
+    const carrier = JSON.stringify({
+        kind: "resume",
+        snapshot,
+        revision: enhancementHeadRevision(runtime),
+        fingerprint,
+    });
+    enhancement.submission = "approve";
+    enhancement.status = "generating";
+    enhancement.planState = "resuming";
+    enhancement.message = "";
+    approvalWidget.value = carrier;
+    paintEnhancementRegion(node, runtime);
+    let accepted = false;
+    let failure = "";
+    try {
+        if (typeof app?.queuePrompt !== "function") {
+            throw new Error("ComfyUI's queue API is unavailable.");
+        }
+        const result = await app.queuePrompt(0, 1);
+        accepted = result !== false;
+        if (!accepted) failure = "Resume was not queued; use Queue to prepare again.";
+    } catch (error) {
+        accepted = false;
+        failure = `Resume could not be queued: ${String(error?.message || error)}`;
+    } finally {
+        approvalWidget.value = "";
+    }
+    if (!accepted) {
+        enhancement.submission = "";
+        enhancement.planState = "interrupted";
+        enhancement.status = "ready";
+        enhancement.message = capEnhancementText(failure, ENHANCEMENT_MESSAGE_LIMIT);
         if (restorePendingSeedAdmission(runtime)) updateHidden(node, runtime);
         paintEnhancementRegion(node, runtime);
         return false;
@@ -9399,6 +10613,7 @@ function buildUi(node) {
     // reference strip and the card row never reflow or clip.
     const enhancementPanel = document.createElement("details");
     enhancementPanel.dataset.aiNav = "extender.prompt-enhancement.panel";
+    setEnhancementAttribute(enhancementPanel, "role", "group");
     enhancementPanel.open = false;
     enhancementPanel.style.position = "relative";
     enhancementPanel.style.zIndex = "6";
@@ -9434,12 +10649,12 @@ function buildUi(node) {
     enhancementStatusSpan.style.whiteSpace = "nowrap";
     enhancementSummary.append(enhancementSummaryLabel, enhancementStatusSpan);
 
+    // The body is in flow: it participates in the node's own layout instead of drawing over
+    // the reference strip and the card row below. Expanding it changes the node body height;
+    // it never covers, hides or disables another region's controls.
     const enhancementBody = document.createElement("div");
-    enhancementBody.style.position = "absolute";
-    enhancementBody.style.top = "100%";
-    enhancementBody.style.left = "0";
-    enhancementBody.style.right = "0";
-    enhancementBody.style.zIndex = "40";
+    enhancementBody.style.position = "static";
+    enhancementBody.style.zIndex = "auto";
     enhancementBody.style.marginTop = "4px";
     enhancementBody.style.padding = "9px";
     enhancementBody.style.display = "flex";
@@ -9450,7 +10665,6 @@ function buildUi(node) {
     enhancementBody.style.background = "#1c1c1c";
     enhancementBody.style.border = "1px solid rgba(126,196,255,.45)";
     enhancementBody.style.borderRadius = "8px";
-    enhancementBody.style.boxShadow = "0 14px 40px rgba(0,0,0,.62)";
 
     const enhancementDisclosure = document.createElement("div");
     enhancementDisclosure.textContent = ENHANCEMENT_DISCLOSURE;
@@ -9589,11 +10803,37 @@ function buildUi(node) {
         void submitEnhancementApproval(node, runtime);
     });
 
+    // Resume: visible only for an interrupted plan with a recoverable snapshot. It is one
+    // explicit action carrying the bounded `{kind: "resume", snapshot, revision,
+    // fingerprint}` carrier; it never sets an approval token.
+    const enhancementResumeButton = document.createElement("button");
+    enhancementResumeButton.type = "button";
+    enhancementResumeButton.textContent = "Resume";
+    enhancementResumeButton.dataset.aiNav = "extender.prompt-enhancement.resume";
+    enhancementResumeButton.style.display = "none";
+    enhancementResumeButton.disabled = true;
+    enhancementResumeButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (enhancementResumeButton.disabled) return;
+        void submitEnhancementResume(node, runtime);
+    });
+
     enhancementButtons.append(
         enhancementPrepareButton,
         enhancementRegenerateAllButton,
         enhancementApproveButton,
+        enhancementResumeButton,
     );
+
+    // A previous proposal stays visible, labelled and never approvable.
+    const enhancementPreviousBanner = document.createElement("div");
+    enhancementPreviousBanner.dataset.aiNav = "extender.prompt-enhancement.previous-banner";
+    setEnhancementAttribute(enhancementPreviousBanner, "role", "status");
+    enhancementPreviousBanner.style.display = "none";
+    enhancementPreviousBanner.style.fontSize = "10px";
+    enhancementPreviousBanner.style.lineHeight = "1.35";
+    enhancementPreviousBanner.style.color = "rgba(255,196,140,.95)";
+    enhancementPreviousBanner.style.fontWeight = "650";
 
     const enhancementNotice = document.createElement("div");
     enhancementNotice.style.display = "none";
@@ -9611,10 +10851,15 @@ function buildUi(node) {
         enhancementSystemPrompt,
         enhancementModelRow,
         enhancementGuidance,
+        enhancementPreviousBanner,
         enhancementNotice,
         enhancementButtons,
     );
     enhancementPanel.append(enhancementSummary, enhancementBody);
+    setEnhancementAttribute(enhancementPanel, "aria-expanded", "false");
+    enhancementPanel.addEventListener("toggle", () => {
+        setEnhancementAttribute(enhancementPanel, "aria-expanded", String(Boolean(enhancementPanel.open)));
+    });
 
     const add = document.createElement("button");
     add.textContent = "+ Add Clip";
@@ -9802,6 +11047,8 @@ function buildUi(node) {
         enhancementBriefInput: enhancementBrief,
         enhancementStatusSpan,
         enhancementNotice,
+        enhancementPreviousBanner,
+        enhancementResumeButton,
         enhancementGuidance,
         enhancementSystemPromptInput: enhancementSystemPrompt,
         enhancementSystemPromptLinked: false,
@@ -9822,6 +11069,17 @@ function buildUi(node) {
         // Review text lives on the cards; one entry per clip id lets a paint refresh a
         // card's label without rebuilding the card list (and stealing focus).
         enhancementCardNodes: new Map(),
+        enhancementTextExpanded: new Set(),
+        // Memory only: the revision/approval token/fingerprint/project token the backend
+        // reported. Never written to a widget, the graph, the project payload or storage.
+        enhancementHead: {
+            revision: 0,
+            generation: null,
+            token: "",
+            fingerprint: "",
+            projectToken: "",
+        },
+        enhancementPendingGuideToggle: null,
         promptInputs: new Map(),
         // One admission snapshot per outstanding render (see recordSeedAdmission): the
         // pre-submission seeds and the values that submission rolled, so a rollback applies

@@ -26,6 +26,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 import sys
@@ -4024,6 +4025,285 @@ class Fl2vaReuseDigestTests(Fl2vaReuseDecisionCase):
 def expect_seed(label):
     """The effective seed the named variant samples with."""
     return fx.REUSE_SEED + 1 if label == "effective seed" else fx.REUSE_SEED
+
+
+# ---------------------------------------------------------------------------------------
+# A5(ii) - the composed cue text as the changed conditioning input (plan step 09, scenario 6)
+# ---------------------------------------------------------------------------------------
+#
+# The provider returns the *same* content entries on both runs.  Only clip 1's Fixed guide
+# moves (authored 131 -> 132), so the review's composed text changes its emitted cue
+# ``[G1 @ 5.46 s]`` -> ``[G1 @ 5.50 s]`` while every other byte of the prompt is identical.
+# The movable rows keep their indices (176/264), so the pair of composed prompts differs in
+# exactly that one token, and the versioned digest sees the finished text as the model does.
+
+A5II_FIXED_INDEX = 131
+A5II_MOVED_FIXED_INDEX = 132
+#: The movable rows, strictly after the Fixed row (a strictly increasing series is required).
+A5II_MOVABLE_INDICES = (176, 264)
+
+A5II_CLIP_1_TEXT = (
+    "A synthetic dawn over the harbour. [G1] The camera eases forward. "
+    "[G2] She turns toward the water. [G3] The light breaks over the pier."
+)
+A5II_CLIP_2_TEXT = (
+    "A synthetic middle beat begins. [G1] A gull crosses the frame. "
+    "[G2] The water settles."
+)
+
+
+def composed_fixed_clips(fixed_index=A5II_FIXED_INDEX):
+    """The A5 clip pair with clip 1's Fixed row authored at ``fixed_index``.
+
+    The reusable fixture's Fixed row sits at 114; A5(ii) needs it at 131 (then 132), so the
+    movable rows move to 176/264 in both rosters and the series stays strictly increasing.
+    Images, seeds and the peer clip are byte-identical between the two rosters.
+    """
+    clip = fx.fl2va_reuse_fixture()["clip"]
+    clip["guides"][0]["frame_idx"] = int(fixed_index)
+    clip["guides"][1]["frame_idx"] = A5II_MOVABLE_INDICES[0]
+    clip["guides"][2]["frame_idx"] = A5II_MOVABLE_INDICES[1]
+    return fx.jsonable_clips([clip, fx.fl2va_clips("both")[1]])
+
+
+def composed_answer_entries():
+    """The provider's identical content entries for both runs (movable indices only)."""
+    return (
+        {
+            "clip_id": "clip_1",
+            "description": A5II_CLIP_1_TEXT,
+            "soundscape": "Synthetic gulls over water.",
+            "music": "",
+            "guide_frames": {
+                "g2": A5II_MOVABLE_INDICES[0],
+                "g3": A5II_MOVABLE_INDICES[1],
+            },
+        },
+        {
+            "clip_id": "clip_2",
+            "description": A5II_CLIP_2_TEXT,
+            "soundscape": "",
+            "music": "Synthetic low strings.",
+            "guide_frames": {"g2": 96},
+        },
+    )
+
+
+def identical_answer_transport():
+    """The fake provider answering every request with the same FL2VA content entries.
+
+    Only the echoed ``request_id`` differs between the two runs (a fresh nonce is needed to
+    start a new action), so the composed text remains the only changed conditioning input.
+    """
+    def responder(url, headers, body, timeout):
+        match = re.search(
+            r'Request marker: request_id=([^\\"\s]+)', bytes(body).decode("utf-8")
+        )
+        if match is None:
+            raise AssertionError("the FL2VA request carried no request marker")
+        return 200, fx.fl2va_answer(composed_answer_entries(), request_id=match.group(1))
+
+    return fx.FakeTransport(responder=responder)
+
+
+def fl2va_action_carrier(host, clips, *, kind, nonce, revision):
+    """The typed FL2VA action envelope (D-11a) over the current authored inputs."""
+    facts = host.enhancement["_enhancement_fl2va_facts"](
+        clips=clips,
+        refs=(),
+        ref_videos=(),
+        ref_video_audios=(),
+        local_picture_slots=(),
+        standalone_audio_plan=None,
+        assignments=[],
+    )
+    authored = host.enhancement["_enhancement_fl2va_authored_inputs"](
+        mode="review_first",
+        brief=host.brief,
+        system_prompt=host.system_prompt,
+        model=host.model,
+        clips=clips,
+        facts=facts,
+    )
+    return json.dumps(
+        {
+            "kind": kind,
+            "scope": "all",
+            "nonce": nonce,
+            "revision": int(revision),
+            "fingerprint": pe.fl2va_input_fingerprint(**authored),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+class Fl2vaComposedFixedIndexTests(Fl2vaReuseDecisionCase):
+    """A5(ii) (plan step 09, scenario 6): the composed Fixed-index flow must miss.
+
+    Prepare composes and publishes the review; the approval admits it; the real renderer
+    conditions on the composed text through the conditioner spy and commits a descriptor.
+    Moving the Fixed guide's authored index composes the ``5.50 s`` cue and the computed
+    decision misses for that clip only, while the unchanged peer reuses.
+    """
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.transport = identical_answer_transport()
+        self.roster = composed_fixed_clips()
+        self.host = host_standin.standin_host(
+            directory.name, clips=self.roster, transport=self.transport
+        )
+        self.addCleanup(self.host.close)
+        # The adapter reaches the renderer through the instance, exactly as the node class
+        # does; the extracted ``_extend_fl2va`` is a plain function, so the instance is ``self``.
+        self.host.instance._extend_fl2va = (
+            lambda **kwargs: self.host.fl2va_renderer(self.host.instance, **kwargs)
+        )
+        # R1-B7: the renderer stays real - the wrapper only records that it was dispatched.
+        self.renderer = RecordingAdapter(self.host.enhancement[FL2VA_ADAPTER_NAME])
+        self.host.enhancement[FL2VA_ADAPTER_NAME] = self.renderer
+
+    def _revision(self):
+        record = pe.read_fl2va_record(self.host.cache_root, self.host.owner)
+        return 0 if record is None else int(record.head_revision)
+
+    def _prepare(self, clips, nonce):
+        return self.host.run(
+            action="prepare",
+            approval=fl2va_action_carrier(
+                self.host, clips, kind="prepare", nonce=nonce, revision=self._revision()
+            ),
+            generation_mode="fl2va",
+            clips=clips,
+            transport=self.transport,
+        )
+
+    def _approve(self, clips):
+        record = pe.read_fl2va_record(self.host.cache_root, self.host.owner)
+        self.assertIsNotNone(record)
+        self.assertTrue(record.entries, "the approval has no admitted entries")
+        self.host.conditioner.calls.clear()
+        self.host.sampler.calls.clear()
+        return self.host.run(
+            approval=fx.approval_carrier(pe.fl2va_approval_token(record)),
+            generation_mode="fl2va",
+            clips=clips,
+            transport=self.transport,
+            renderer=self.renderer,
+        )
+
+    def test_reuse_digest_composed_fixed_index_change_misses(self):
+        roster_a = composed_fixed_clips()
+        expected_a = (
+            A5II_CLIP_1_TEXT.replace("[G1]", "[G1 @ 5.46 s]")
+            .replace("[G2]", "[G2 @ 7.33 s]")
+            .replace("[G3]", "[G3 @ 11.00 s]")
+        )
+        expected_peer = (
+            A5II_CLIP_2_TEXT.replace("[G1]", "[G1 @ 2.50 s]").replace(
+                "[G2]", "[G2 @ 4.00 s]"
+            )
+        )
+
+        # -- run A: Prepare composes the review and the approval renders it ---------------
+        prepared = self._prepare(roster_a, "a5ii-prepare-a")
+        self.assertEqual(prepared.kind, "blocked", prepared.error)
+        self.assertEqual(len(self.transport.calls), 1, "the Prepare did not spend its one call")
+        record_a = pe.read_fl2va_record(self.host.cache_root, self.host.owner)
+        self.assertIsNotNone(record_a)
+        prompt_a = next(entry.prompt for entry in record_a.entries if entry.clip_id == "clip_1")
+        peer_a = next(entry.prompt for entry in record_a.entries if entry.clip_id == "clip_2")
+        self.assertEqual(prompt_a, expected_a)
+        self.assertIn("[G1 @ 5.46 s]", prompt_a)
+        self.assertEqual(peer_a, expected_peer)
+
+        approved_a = self._approve(roster_a)
+        self.assertTrue(approved_a.rendered, approved_a.error)
+        self.assertEqual(len(self.transport.calls), 1, "the approval spent a provider call")
+        # The bootstrap conditioned on both clips and sampled both.
+        self.assertEqual(len(self.host.conditioner.calls), 2)
+        self.assertEqual(len(self.host.sampler.calls), 2)
+        conditioned_a = {
+            call.prompt: call for call in self.host.conditioner.calls
+        }
+        self.assertIn(prompt_a, conditioned_a)
+        self.assertEqual(conditioned_a[prompt_a].guide_indices, (131, 176, 264))
+        self.assertEqual(conditioned_a[prompt_a].frame_count, 362)
+        self.assertEqual(conditioned_a[peer_a].guide_indices, (60, 96))
+
+        # The clip committed a descriptor for exactly the inputs it conditioned on.
+        stored_a = self.stored("clip_1")
+        digest_a = stored_a["provenance"]["digest"]
+        self.assertEqual(stored_a["provenance"]["origin"], "enhanced")
+        self.assertRegex(digest_a, r"^[0-9a-f]{64}$")
+        self.assertEqual(stored_a["guide_frames"]["g1"]["frame_idx"], 131)
+        peer_before = copy.deepcopy(self.stored("clip_2"))
+        self.assertEqual(peer_before["provenance"]["origin"], "enhanced")
+
+        # -- control: with the Fixed index unchanged the checkpoint still reuses ---------
+        unchanged = self._approve(roster_a)
+        self.assertTrue(unchanged.rendered, unchanged.error)
+        self.assertEqual(
+            self.host.sampler.calls, [], "an unchanged Fixed index re-sampled"
+        )
+        self.assertEqual(
+            self.host.conditioner.calls, [], "an unchanged Fixed index re-conditioned"
+        )
+
+        # -- run B: the Fixed guide moves 131 -> 132; the provider content is unchanged ----
+        roster_b = composed_fixed_clips(A5II_MOVED_FIXED_INDEX)
+        prepared_b = self._prepare(roster_b, "a5ii-prepare-b")
+        self.assertEqual(prepared_b.kind, "blocked", prepared_b.error)
+        self.assertEqual(
+            len(self.transport.calls), 2, "the moved Fixed index reused the old request"
+        )
+        record_b = pe.read_fl2va_record(self.host.cache_root, self.host.owner)
+        prompt_b = next(entry.prompt for entry in record_b.entries if entry.clip_id == "clip_1")
+        peer_b = next(entry.prompt for entry in record_b.entries if entry.clip_id == "clip_2")
+        expected_b = expected_a.replace("[G1 @ 5.46 s]", "[G1 @ 5.50 s]")
+        self.assertEqual(prompt_b, expected_b)
+        self.assertEqual(peer_b, peer_a, "the unchanged peer's composed text moved")
+        # The composed prompt differs in exactly that one cue token.
+        self.assertNotEqual(prompt_a, prompt_b)
+        self.assertEqual(
+            prompt_a.replace("[G1 @ 5.46 s]", ""), prompt_b.replace("[G1 @ 5.50 s]", "")
+        )
+        self.assertEqual(prompt_b, prompt_a.replace("[G1 @ 5.46 s]", "[G1 @ 5.50 s]"))
+
+        approved_b = self._approve(roster_b)
+        self.assertTrue(approved_b.rendered, approved_b.error)
+        self.assertEqual(
+            len(self.transport.calls), 2, "the moved-Fixed approval spent a provider call"
+        )
+        # The changed clip misses: it is conditioned again (on the new text and index) and
+        # samples; the unchanged peer reuses without a conditioning call.
+        self.assertEqual(
+            len(self.host.conditioner.calls),
+            1,
+            "the composed cue change reused the old checkpoint",
+        )
+        self.assertEqual(self.host.conditioner.calls[0].prompt, prompt_b)
+        self.assertEqual(self.host.conditioner.calls[0].guide_indices, (132, 176, 264))
+        self.assertEqual(self.host.conditioner.calls[0].frame_count, 362)
+        self.assertEqual(len(self.host.sampler.calls), 1)
+        self.assertEqual(self.host.sampler.calls[0].seed, fx.REUSE_SEED)
+        self.assertEqual(self.stored("clip_2"), peer_before, "the untouched peer re-sampled")
+
+        # The changed clip committed a fresh descriptor for the new composed inputs.
+        stored_b = self.stored("clip_1")
+        self.assertNotEqual(stored_b["provenance"]["digest"], digest_a)
+        self.assertEqual(stored_b["guide_frames"]["g1"]["frame_idx"], 132)
+
+        # The cue text itself is a versioned-digest member: with every other member held
+        # fixed, the two composed texts produce different digests, so the miss above cannot
+        # be explained by a digest that ignores the emitted cue text.
+        self.assertNotEqual(
+            self.engine.digest(final_text=prompt_a),
+            self.engine.digest(final_text=prompt_b),
+            "the versioned digest does not cover the composed cue text",
+        )
 
 
 class Fl2vaProvenanceClassTests(Fl2vaReuseDecisionCase):
