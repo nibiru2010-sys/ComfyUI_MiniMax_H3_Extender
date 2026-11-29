@@ -50,6 +50,17 @@ PROPOSAL_KEEP = 2
 PROPOSAL_MAX_BYTES = 2_000_000
 MAX_ENTRY_CHARS = 8000
 
+# FL2VA request vocabulary.  ``FL2VA_SCHEMA_ID`` selects the FL2VA request text; the Ref2VA
+# path declares no schema at all (``SceneRequest.schema_id == ""``).  ``GUIDE_TIMING_MODES``
+# is the closed ownership set of one guide row's timing mode, ``GUIDE_SCHEMA_VERSION`` is the
+# value of the persisted per-clip ``guide_schema`` member, and the two restated extender
+# constants keep this module free of an ``extender`` import (step 05 asserts the two agree).
+FL2VA_SCHEMA_ID = "fl2va-enhancement/1"
+GUIDE_TIMING_MODES = ("fixed", "pe")
+GUIDE_SCHEMA_VERSION = 2
+MAX_GUIDES_PER_CLIP = 3  # mirrors ``extender.py:159`` ``MAX_FL2VA_GUIDES``
+FPS = 24  # mirrors ``extender.py:126`` ``FPS``
+
 # Closed grammar of the one-shot ``enhancement_approval`` carrier envelope.  A carrier is
 # either empty (an ordinary cacheable submission), a current proposal identity (an approved
 # Manual render), an Automatic Run token, or exactly one Manual prompt-only action.  Every
@@ -140,6 +151,26 @@ class ValidationError(EnhancementError):
 # data model
 # --------------------------------------------------------------------------------------
 @dataclass(frozen=True)
+class GuideRow:
+    """One FL2VA timing guide as the provider request sees it (a pure value carrier).
+
+    ``guide_id`` is the stable opaque row identity (never a row index and never a path),
+    ``frame_asset`` is the guide image's content identity under the same convention
+    :attr:`RequestImage.asset_id` already uses (never a path, URL or filename), ``frame_idx``
+    is the authored integer index exactly as persisted (it may be negative and is resolved
+    later against the aligned length) and ``timing_mode`` is one of ``GUIDE_TIMING_MODES``.
+
+    The type performs no validation: the strict raw-value rules are a persistence concern,
+    so this stays a value carrier that can round-trip any authored row.
+    """
+
+    guide_id: str
+    frame_asset: str
+    frame_idx: int
+    timing_mode: str
+
+
+@dataclass(frozen=True)
 class RequestClip:
     """One clip as the provider request sees it: no paths, no media bytes.
 
@@ -147,6 +178,11 @@ class RequestClip:
     identity of the attached image each slot conditions on.  That association is what makes
     the request unambiguous: two clips may use the same logical slot for different local
     images, and the manifest must be able to name which attached image each slot resolves to.
+
+    ``frame_count`` is the exact aligned integer the run uses (``_duration_to_frames`` at
+    ``extender.py:7162``) and is the one timing authority of the FL2VA request; ``guides``
+    holds the declared guide rows in card order.  Both are additive with defaults, so every
+    existing construction site keeps working positionally and by keyword.
     """
 
     clip_id: str
@@ -156,6 +192,8 @@ class RequestClip:
     video_slots: tuple[int, ...]
     audio_slots: tuple[int, ...]
     picture_assets: tuple[str, ...] = ()
+    frame_count: int = 0
+    guides: tuple[GuideRow, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -170,13 +208,21 @@ class RequestImage:
 
 @dataclass(frozen=True)
 class SceneRequest:
-    """The resolved scene: one brief, one system prompt, one model string."""
+    """The resolved scene: one brief, one system prompt, one model string.
+
+    ``schema_id``/``request_id`` are the FL2VA request declarations and stay empty on the
+    Ref2VA path, whose answer shape declares no schema at all.  ``request_id`` is the unique
+    client-side correlation marker the answer must echo byte-equal; it is a nonce or an
+    Automatic action token, never a secret, and it is never persisted.
+    """
 
     system_prompt: str
     brief: str
     model: str
     clips: tuple[RequestClip, ...]
     images: tuple[RequestImage, ...]
+    schema_id: str = ""
+    request_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -229,6 +275,14 @@ def _text(value: Any) -> str:
 
 
 def _refresh_revision(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _int_value(value: Any) -> int:
+    """A stable integer read: a malformed value can never become a timing input."""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -294,12 +348,35 @@ def _audio_selection(slots: Sequence[Any] | None) -> list:
 # --------------------------------------------------------------------------------------
 # base fingerprint
 # --------------------------------------------------------------------------------------
+def _guide_rows(value) -> tuple[GuideRow, ...]:
+    """Read guide rows tolerantly: :class:`GuideRow` values or plain mapping rows.
+
+    The written order is preserved exactly - card order - and rows are never re-sorted or
+    index-sorted, because guide order is part of the schedule.
+    """
+    rows = []
+    for row in value or ():
+        if isinstance(row, GuideRow):
+            rows.append(row)
+        elif isinstance(row, Mapping):
+            rows.append(
+                GuideRow(
+                    guide_id=_text(row.get("guide_id")),
+                    frame_asset=_text(row.get("frame_asset")),
+                    frame_idx=_int_value(row.get("frame_idx")),
+                    timing_mode=_text(row.get("timing_mode")),
+                )
+            )
+    return tuple(rows)
+
+
 def clip_fingerprint_inputs(
     clip: Mapping,
     *,
     picture_keys: Sequence[str | None],
     video_keys: Sequence[str | None],
     audio_slots: Sequence[int],
+    fl2va: Mapping | None = None,
 ) -> dict:
     """The per-clip part of the base fingerprint.
 
@@ -308,9 +385,16 @@ def clip_fingerprint_inputs(
     content identities, and the fixed selected standalone-audio slot list.  The card
     prompt text, lock state, seeds and transient render fields are excluded by
     construction.
+
+    ``fl2va`` is the FL2VA-only opt-in.  Omitted - every existing caller - the returned
+    mapping is exactly the six Ref2VA terms, so no Ref2VA base fingerprint, proposal
+    identity or live approval can move.  Supplied (a mapping carrying ``frame_count`` and
+    the ordered ``guides`` rows), the aligned integer frame count and the guide rows in card
+    order are added, so a timing-only change or a guide reordering moves the FL2VA
+    fingerprint while the Ref2VA ``duration`` float stays the Ref2VA term.
     """
     data = clip if isinstance(clip, Mapping) else {}
-    return {
+    inputs = {
         "id": str(data.get("id") or ""),
         "name": str(data.get("name", "")),
         "duration": _effective_duration(data),
@@ -318,6 +402,14 @@ def clip_fingerprint_inputs(
         "videos": _slot_pairs(video_keys),
         "audio_slots": _audio_selection(audio_slots),
     }
+    if fl2va is not None:
+        terms = fl2va if isinstance(fl2va, Mapping) else {}
+        inputs["frame_count"] = _int_value(terms.get("frame_count"))
+        inputs["guides"] = [
+            [row.guide_id, row.frame_asset, row.frame_idx, row.timing_mode]
+            for row in _guide_rows(terms.get("guides"))
+        ]
+    return inputs
 
 
 def base_fingerprint(*, brief, system_prompt, model, refresh_revision, clips) -> str:
@@ -1279,7 +1371,8 @@ def _clip_fields(clip) -> dict:
 
     The mapping form exists for callers that have not converted yet and is also the only
     way a lock state (``validated``) can reach validation, because ``RequestClip``
-    deliberately carries no lock field.
+    deliberately carries no lock field.  ``frame_count``/``guides`` are the FL2VA terms and
+    default to a zero count and no rows, which the Ref2VA line never reads.
     """
     if isinstance(clip, Mapping):
         return {
@@ -1290,6 +1383,8 @@ def _clip_fields(clip) -> dict:
             "picture_assets": tuple(clip.get("picture_assets") or ()),
             "videos": tuple(clip.get("video_slots") or ()),
             "audio": tuple(clip.get("audio_slots") or ()),
+            "frame_count": clip.get("frame_count", 0),
+            "guides": tuple(clip.get("guides") or ()),
             "validated": bool(clip.get("validated", False)),
         }
     return {
@@ -1300,6 +1395,8 @@ def _clip_fields(clip) -> dict:
         "picture_assets": tuple(getattr(clip, "picture_assets", ()) or ()),
         "videos": tuple(getattr(clip, "video_slots", ()) or ()),
         "audio": tuple(getattr(clip, "audio_slots", ()) or ()),
+        "frame_count": getattr(clip, "frame_count", 0),
+        "guides": tuple(getattr(clip, "guides", ()) or ()),
         "validated": bool(getattr(clip, "validated", False)),
     }
 
@@ -1332,6 +1429,48 @@ def _manifest_line(clip, labels) -> str:
         f" picture_images={pictures or 'none'}"
         f" video_slots={_slot_list(fields['videos'])}"
         f" audio_slots_fixed={_slot_list(fields['audio'])}"
+    )
+
+
+def _fl2va_guide_terms(value) -> str:
+    """``id=<guide_id> token=[G<n>] mode=<timing_mode>`` rows in card order, or ``none``.
+
+    The beat token is positional (``[G1]``, ``[G2]``, ... in card order), so it is derived
+    from the row order and never from the row's authored frame index.  No guide frame value
+    is transmitted for either timing mode: a Fixed row's authored index is local-only, and a
+    movable row's value is the model's to propose, so only the stable id, the declared token
+    and the timing mode travel.
+    """
+    rows = _guide_rows(value)
+    if not rows:
+        return "none"
+    return "; ".join(
+        f"id={row.guide_id} token=[G{position}] mode={row.timing_mode}"
+        for position, row in enumerate(rows, start=1)
+    )
+
+
+def _fl2va_manifest_line(clip, labels) -> str:
+    """One FL2VA clip line: the aligned integer timing rails and the declared guide beats."""
+    fields = _clip_fields(clip)
+    pictures = ", ".join(
+        f"Picture {slot}={labels.get(asset) or _UNATTACHED_IMAGE_LABEL}"
+        for slot, asset in _picture_pairs(fields)
+    )
+    frame_count = _int_value(fields["frame_count"])
+    return (
+        f"- clip_id={fields['clip_id']}"
+        f" label={_display_label(fields['label'] or fields['clip_id'])}"
+        f" frames={frame_count}"
+        f" fps={FPS}"
+        f" first_index=0"
+        f" last_index={frame_count - 1}"
+        f" playback_seconds={frame_count / FPS:.2f}"
+        f" last_frame_seconds={(frame_count - 1) / FPS:.2f}"
+        f" picture_slots={_slot_list(fields['pictures'])}"
+        f" picture_images={pictures or 'none'}"
+        f" audio_slots_fixed={_slot_list(fields['audio'])}"
+        f" guides={_fl2va_guide_terms(fields['guides'])}"
     )
 
 
@@ -1383,6 +1522,78 @@ def _request_text(scene, clips, requested, labelled_images) -> str:
             '{"prompts": [{"clip_id": "<requested clip id>", "prompt": "<prompt text>"}]}',
         ]
     )
+    return "\n".join(lines)
+
+
+def _fl2va_request_text(scene, clips, requested, labelled_images) -> str:
+    """The FL2VA user message: declared schema, request marker, integer timing, guide beats.
+
+    Every clip line carries the aligned integer frame count and the declared guide beats -
+    stable id, declared beat token and timing mode - and never a guide frame value.  The
+    declared answer shape is the single closed ``fl2va-enhancement/1`` object this request's
+    response path accepts, and it is stated here so the text and the contract cannot drift
+    apart.
+    """
+    labels = _label_map(labelled_images)
+    lines = [
+        "Prepare one timed prompt entry per requested clip for a synthetic FL2VA video renderer.",
+        "",
+        f"Schema: {FL2VA_SCHEMA_ID}",
+        f"Request marker: request_id={_text(getattr(scene, 'request_id', ''))}",
+        "",
+        "Scene brief:",
+        normalize_brief(getattr(scene, "brief", "")) or "(no brief provided)",
+        "",
+        "Scene clips (stable clip ids, aligned integer timing and the declared guide beats):",
+    ]
+    lines.extend(_fl2va_manifest_line(clip, labels) for clip in clips)
+    lines.extend(
+        [
+            "",
+            "Requested clip ids (exactly one entry for each, in this order): "
+            + (", ".join(requested) if requested else "(none)"),
+            "",
+            "Timing is integer and fixed: each clip's timing is its frames value at fps=24, with",
+            "clip-local first_index=0 and last_index=frames-1. Never restate a duration in",
+            "seconds, never assert a time or a frame number inside a prompt, and never author a",
+            "second schedule.",
+            "",
+            "Tags are fixed conditioning, never free choices: <Picture N> may only name one of",
+            "the clip's picture_slots, <Video N> only one of its video_slots, and <Audio N> only",
+            "one of its audio_slots_fixed. A clip's picture_images entry names the attached image",
+            "that its picture slot conditions on.",
+            "",
+            f"Guide beats are declared, not invented: at most {MAX_GUIDES_PER_CLIP} guide rows are",
+            "declared per clip, and every declared beat token ([G1], [G2], ... in card order)",
+            "appears exactly once, in card order, inside that clip's",
+            "integrated_multimodal_description. Use no other bracket token, no explicit",
+            "timestamp or frame assertion, no \"cuts\" key and no second schedule. A row declared",
+            "with mode=pe is the model's to place; a row declared with mode=fixed already has its",
+            "own local time and must not be restated.",
+            "",
+            f"Every integrated_multimodal_description must be a non-empty string of at most "
+            f"{MAX_OUTPUT_PROMPT_CHARS} characters.",
+            "Answer with exactly one JSON object and nothing else, in this shape:",
+            '{"schema": "'
+            + FL2VA_SCHEMA_ID
+            + '", "status": "ok", "request_id": "<the request marker>", "entries": [{"clip_id":'
+            ' "<requested clip id>", "prompt": {"integrated_multimodal_description": "<prompt'
+            ' text>", "overall_soundscape": "<soundscape, or an empty string>",'
+            ' "non_diegetic_music": "<music, or an empty string>"}, "guide_frames": {"<movable'
+            ' guide id>": <integer frame index>}}]}',
+            "Each entry carries guide_frames with one integer index per movable guide id of that",
+            "clip, and {} exactly when the clip declares no movable guide; a fixed or unknown",
+            "guide id in guide_frames is invalid.",
+        ]
+    )
+    if labelled_images:
+        lines.append("")
+        lines.append(
+            f"Attached images: {len(labelled_images)} (one per distinct picture reference, in"
+            " this order): "
+            + ", ".join(label for label, _image in labelled_images)
+            + ". Each label appears immediately before its image."
+        )
     return "\n".join(lines)
 
 
@@ -1452,6 +1663,10 @@ def build_request_body(scene, requested_ids) -> bytes:
     identities or digests, local names and paths, project keys and the credential are never
     serialized.  Both request bounds (image count, byte size) are enforced here, before any
     call; nothing is ever silently truncated.
+
+    A scene declaring ``schema_id == FL2VA_SCHEMA_ID`` selects the FL2VA text (aligned
+    integer timing plus the declared guide beats); every other scene keeps the Ref2VA text
+    byte for byte, with the same byte budget, dedup, image-count limit and error messages.
     """
     clips = tuple(getattr(scene, "clips", ()) or ())
     requested = [_text(item) for item in (requested_ids or ())]
@@ -1464,7 +1679,10 @@ def build_request_body(scene, requested_ids) -> bytes:
             f"most {limit} ({MAX_IMAGES_PER_GENERATION} per clip for {len(clips)} clips).",
         )
     labelled = _labelled_images(images)
-    text = _request_text(scene, clips, requested, labelled)
+    if _text(getattr(scene, "schema_id", "")) == FL2VA_SCHEMA_ID:
+        text = _fl2va_request_text(scene, clips, requested, labelled)
+    else:
+        text = _request_text(scene, clips, requested, labelled)
     parts = [{"type": "text", "text": text}]
     total = len(text.encode("utf-8")) + _REQUEST_TEXT_OVERHEAD
     if total > MAX_REQUEST_BYTES:

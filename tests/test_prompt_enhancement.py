@@ -5,6 +5,8 @@ plain environment mapping that raises on access.  The module under test is impor
 directly with the repository root on ``sys.path`` so the standard library only
 requirement of the module is exercised.
 """
+import ast
+import base64
 import copy
 import dataclasses
 import io
@@ -226,9 +228,19 @@ def test_data_model_is_frozen_with_the_contract_fields():
             "video_slots",
             "audio_slots",
             "picture_assets",
+            "frame_count",
+            "guides",
         ),
         pe.RequestImage: ("asset_id", "display_name", "mime", "data"),
-        pe.SceneRequest: ("system_prompt", "brief", "model", "clips", "images"),
+        pe.SceneRequest: (
+            "system_prompt",
+            "brief",
+            "model",
+            "clips",
+            "images",
+            "schema_id",
+            "request_id",
+        ),
         pe.ProposalEntry: ("clip_id", "prompt"),
         pe.Proposal: ("schema_version", "base_fingerprint", "entries", "identity", "components"),
     }
@@ -2811,3 +2823,510 @@ def test_applied_entries_for_ui_is_ordered_with_sanitized_labels():
     assert "\x07" not in label
     assert label
     assert len(label) <= 64
+
+
+# --------------------------------------------------------------------------------------
+# step 01: FL2VA request timing and guide rows
+#
+# Aligned integer timing is the only authority, the guide rows declare only stable ids,
+# beat tokens and timing modes, and every Ref2VA byte stays exactly where it was.
+# --------------------------------------------------------------------------------------
+FL2VA_FPS = 24
+
+
+def _aligned_frames(seconds):
+    """The node's own alignment (``extender.py:126,241-254,7162``): round to fps, up-align."""
+    frames = max(5, int(round(float(seconds) * FL2VA_FPS)))
+    while frames % 17 != 5:
+        frames += 1
+    return frames
+
+
+def _guide_row(guide_id, frame_asset, frame_idx, timing_mode):
+    return pe.GuideRow(
+        guide_id=guide_id,
+        frame_asset=frame_asset,
+        frame_idx=frame_idx,
+        timing_mode=timing_mode,
+    )
+
+
+def _fl2va_guides():
+    """One Fixed row and two movable rows, in card order (stable ids, never row indices)."""
+    return (
+        _guide_row("g1", "asset-guide-fixed", 114, "fixed"),
+        _guide_row("g2", "asset-guide-movable-two", 131, "pe"),
+        _guide_row("g3", "asset-guide-movable-three", 264, "pe"),
+    )
+
+
+def _fl2va_clip(
+    clip_id,
+    *,
+    label="Synthetic",
+    duration=15.0,
+    pictures=(1, 3),
+    assets=(),
+    video_slots=(),
+    audio=(1,),
+    frame_count=None,
+    guides=(),
+):
+    return pe.RequestClip(
+        clip_id=clip_id,
+        label=label,
+        duration_seconds=duration,
+        picture_slots=tuple(pictures),
+        video_slots=tuple(video_slots),
+        audio_slots=tuple(audio),
+        picture_assets=tuple(assets),
+        frame_count=_aligned_frames(duration) if frame_count is None else frame_count,
+        guides=tuple(guides),
+    )
+
+
+def _fl2va_scene(*, clips=None, images=(), request_id="pe-fl2va-0001"):
+    if clips is None:
+        clips = (
+            _fl2va_clip(
+                "clip_1",
+                label="Opening",
+                duration=15.0,
+                assets=("asset-picture-one", "asset-picture-three"),
+                guides=_fl2va_guides(),
+            ),
+            _fl2va_clip(
+                "clip_2",
+                label="Closing",
+                duration=8.0,
+                pictures=(1,),
+                assets=("asset-picture-two",),
+                guides=(_guide_row("g4", "asset-guide-closing", 120, "fixed"),),
+            ),
+        )
+    return pe.SceneRequest(
+        system_prompt="Synthetic FL2VA system prompt for the contract suite.",
+        brief="A synthetic brief about a harbour at dawn.",
+        model="synthetic/model-a",
+        clips=tuple(clips),
+        images=tuple(images),
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        request_id=request_id,
+    )
+
+
+def _fl2va_text(body):
+    """The main text part of one FL2VA request body."""
+    return next(part["text"] for part in _parts(body) if part.get("type") == "text")
+
+
+def _manifest_value(line, name):
+    """One scalar ``name=value`` field of a manifest line."""
+    marker = " " + name + "="
+    if marker not in line:
+        return ""
+    return line.split(marker, 1)[1].split(" ", 1)[0]
+
+
+def _guides_value(line):
+    marker = " guides="
+    return line.split(marker, 1)[1] if marker in line else ""
+
+
+def _guide_entries(line):
+    value = _guides_value(line)
+    return [] if value in ("", "none") else value.split("; ")
+
+
+def _fl2va_base(clip, *, frame_count, guides):
+    inputs = pe.clip_fingerprint_inputs(
+        clip,
+        picture_keys=[],
+        video_keys=[],
+        audio_slots=(),
+        fl2va={"frame_count": frame_count, "guides": guides},
+    )
+    return pe.base_fingerprint(
+        brief="synthetic brief",
+        system_prompt="synthetic system",
+        model="synthetic/model",
+        refresh_revision=0,
+        clips=[inputs],
+    )
+
+
+def test_fl2va_aligned_integer_timing_is_the_only_authority():
+    for seconds, expected in (
+        (15.0, 362),
+        (15.01, 362),
+        (8.0, 192),
+        (5.0, 124),
+        (4.75, 124),
+        (11.0, 277),
+        (0.9375, 22),
+    ):
+        assert _aligned_frames(seconds) == expected
+
+    # Two different namespaces: 4.75 s aligns to 124 frames, while 114 is a guide frame
+    # INDEX inside the 362-frame clip whose timestamp is 114/24 = 4.75 s.  A duration ->
+    # frame test that expects 114 for 4.75 s is exactly the confusion this forbids.
+    assert 114 != _aligned_frames(4.75)
+    assert int(round(4.75 * FL2VA_FPS)) == 114
+    assert round(114 / FL2VA_FPS, 2) == 4.75
+    assert 0 < 114 < 362 - 1
+
+    scene = _fl2va_scene(
+        clips=(_fl2va_clip("clip_1", duration=15.0), _fl2va_clip("clip_2", duration=8.0))
+    )
+    lines = _manifest_clip_lines(pe.build_request_body(scene, ("clip_1", "clip_2")))
+    assert set(lines) == {"clip_1", "clip_2"}
+    for clip_id, frames, playback, last_frame in (
+        ("clip_1", 362, "15.08", "15.04"),
+        ("clip_2", 192, "8.00", "7.96"),
+    ):
+        line = lines[clip_id]
+        assert _manifest_value(line, "frames") == str(frames)
+        assert _manifest_value(line, "fps") == "24"
+        assert _manifest_value(line, "first_index") == "0"
+        assert _manifest_value(line, "last_index") == str(frames - 1)
+        assert _manifest_value(line, "playback_seconds") == playback
+        assert _manifest_value(line, "last_frame_seconds") == last_frame
+        assert "duration_seconds" not in line
+
+    # Equal-aligned negative control: the 15.00/15.01 boundary does not move any rail, so a
+    # raw-seconds or fallback display (15.00/15.01) would be exposed as a differing line.
+    boundary = _fl2va_scene(
+        clips=(_fl2va_clip("clip_1", duration=15.01), _fl2va_clip("clip_2", duration=8.0))
+    )
+    boundary_lines = _manifest_clip_lines(pe.build_request_body(boundary, ("clip_1", "clip_2")))
+    assert boundary_lines["clip_1"] == lines["clip_1"]
+    assert "15.01" not in boundary_lines["clip_1"]
+    assert "15.00" not in boundary_lines["clip_1"]
+
+
+def test_fl2va_request_declares_schema_marker_and_ordered_guides():
+    scene = _fl2va_scene()
+    text = _fl2va_text(pe.build_request_body(scene, ("clip_1", "clip_2")))
+    assert pe.FL2VA_SCHEMA_ID == "fl2va-enhancement/1"
+    assert "fl2va-enhancement/1" in text
+    assert scene.request_id
+    assert "request_id=" + scene.request_id in text
+    assert '"request_id": "<the request marker>"' in text
+    assert "clip_1, clip_2" in text
+    for member in (
+        "integrated_multimodal_description",
+        "overall_soundscape",
+        "non_diegetic_music",
+        "guide_frames",
+    ):
+        assert member in text
+
+    lines = _manifest_clip_lines(pe.build_request_body(scene, ("clip_1", "clip_2")))
+    assert list(lines) == ["clip_1", "clip_2"]
+    # beat tokens are positional and follow card order, never the row's authored index
+    assert _guide_entries(lines["clip_1"]) == [
+        "id=g1 token=[G1] mode=fixed",
+        "id=g2 token=[G2] mode=pe",
+        "id=g3 token=[G3] mode=pe",
+    ]
+    assert _guide_entries(lines["clip_2"]) == ["id=g4 token=[G1] mode=fixed"]
+
+    reversed_text = _fl2va_text(pe.build_request_body(scene, ("clip_2", "clip_1")))
+    assert "clip_2, clip_1" in reversed_text
+
+
+def test_fl2va_request_transmits_no_guide_frame_value():
+    scene = _fl2va_scene()
+    body = pe.build_request_body(scene, ("clip_1", "clip_2"))
+    text = _fl2va_text(body)
+    # the Fixed row's id, declared token and timing mode still travel ...
+    assert "id=g1 token=[G1] mode=fixed" in text
+    assert "id=g2 token=[G2] mode=pe" in text
+    assert "frames=362" in text
+    # ... but no guide frame value is ever transmitted, for either timing mode
+    declared = [
+        (name, int(value))
+        for name, value in re.findall(
+            r"\b(frames|first_index|last_index|frame_idx|frame_index|guide_frame"
+            r"|guide_frame_idx|authored_frame)=(-?\d+)",
+            text,
+        )
+    ]
+    assert declared
+    values = {value for _name, value in declared}
+    assert values == {0, 191, 192, 361, 362}
+    assert "frame_idx=" not in text
+    for authored in (114, 131, 264, 120):
+        assert authored not in values
+        assert str(authored) not in text
+
+
+def test_fl2va_request_handles_guide_free_clips_and_no_images():
+    clip = _fl2va_clip("clip_1", pictures=(1,), assets=("asset-picture-one",), guides=())
+    scene = _fl2va_scene(clips=(clip,), images=())
+    body = pe.build_request_body(scene, ("clip_1",))
+    line = _manifest_clip_lines(body)["clip_1"]
+    assert _guides_value(line) == "none"
+    assert _manifest_value(line, "picture_slots") == "1"
+    assert "picture_images=Picture 1=unattached" in line
+    assert _manifest_value(line, "audio_slots_fixed") == "1"
+
+    parts = _parts(body)
+    assert [part for part in parts if part["type"] == "image_url"] == []
+    assert len(parts) == 1
+    text = parts[0]["text"]
+    # the tag rules still name every declared slot set, and no beat token is declared
+    for declared in ("picture_slots", "video_slots", "audio_slots_fixed"):
+        assert declared in text
+    assert "token=" not in text
+
+
+def test_ref2va_request_body_is_byte_identical_without_an_fl2va_schema():
+    scene = _request_scene(
+        clips=(
+            _request_clip(
+                "clip_1",
+                label="Opening",
+                duration=4.0,
+                pictures=(1, 3),
+                assets=("asset-one", "asset-two"),
+                videos=(1,),
+                audio=(1,),
+            ),
+        ),
+        images=(_request_image("asset-one", data=b"synthetic-image-one"),),
+    )
+    assert scene.schema_id == ""
+    assert scene.request_id == ""
+    body = pe.build_request_body(scene, ("clip_1",))
+
+    # The expected body is assembled from the documented Ref2VA line format, never by
+    # re-calling the FL2VA path: this is the pre-change output, byte for byte.
+    expected_text = "\n".join(
+        [
+            "Prepare one prompt per requested clip for a synthetic video-sequence renderer.",
+            "",
+            "Scene brief:",
+            "A synthetic brief about geometry.",
+            "",
+            "Scene clips (stable clip ids and the fixed conditioning slots of each clip):",
+            "- clip_id=clip_1 label=Opening duration_seconds=4 picture_slots=1,3"
+            " picture_images=Picture 1=image_1, Picture 3=unattached video_slots=1"
+            " audio_slots_fixed=1",
+            "",
+            "Requested clip ids (exactly one prompt entry for each, in this order): clip_1",
+            "",
+            "Tags are fixed conditioning, never free choices: <Picture N> may only name one of",
+            "the clip's picture_slots, <Video N> only one of its video_slots, and <Audio N> only",
+            "one of its audio_slots_fixed. The audio selection is fixed: generated text can never",
+            "add, remove or renumber audio tags beyond those slots.",
+            "A clip's picture_images entry names the attached image that its picture slot",
+            "conditions on: <Picture N> in a clip's prompt refers to exactly that image and to",
+            "no other clip's image, even when two clips share the same logical slot number.",
+            "",
+            "Attached images: 1 (one per distinct picture reference, in this order): image_1."
+            " Each label appears immediately before its image.",
+            "",
+            "Every prompt must be a non-empty string of at most 8000 characters.",
+            "Answer with exactly one JSON object and nothing else, in this shape:",
+            '{"prompts": [{"clip_id": "<requested clip id>", "prompt": "<prompt text>"}]}',
+        ]
+    )
+    expected_payload = {
+        "model": scene.model,
+        "messages": [
+            {"role": "system", "content": scene.system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": expected_text},
+                    {"type": "text", "text": "Attached image image_1:"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,"
+                            + base64.b64encode(b"synthetic-image-one").decode("ascii")
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+    expected = json.dumps(
+        expected_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    assert body == expected
+
+
+def test_fl2va_fingerprint_terms_are_additive_and_ordered():
+    clip = {"id": "clip_1", "name": "Opening", "duration": 15.0}
+    picture_keys = [None, "asset-picture-one", "asset-picture-two"]
+    common = {"picture_keys": picture_keys, "video_keys": (), "audio_slots": (1,)}
+    ref2va = pe.clip_fingerprint_inputs(clip, **common)
+    assert list(ref2va) == ["id", "name", "duration", "pictures", "videos", "audio_slots"]
+
+    guides = _fl2va_guides()
+    fl2va = pe.clip_fingerprint_inputs(
+        clip, fl2va={"frame_count": 362, "guides": guides}, **common
+    )
+    assert list(fl2va) == [
+        "id",
+        "name",
+        "duration",
+        "pictures",
+        "videos",
+        "audio_slots",
+        "frame_count",
+        "guides",
+    ]
+    assert fl2va["frame_count"] == 362
+    # card order preserved exactly: never re-sorted, never index-sorted
+    assert fl2va["guides"] == [
+        ["g1", "asset-guide-fixed", 114, "fixed"],
+        ["g2", "asset-guide-movable-two", 131, "pe"],
+        ["g3", "asset-guide-movable-three", 264, "pe"],
+    ]
+    for key in ("id", "name", "duration", "pictures", "videos", "audio_slots"):
+        assert fl2va[key] == ref2va[key]
+
+    # a clip that already carries rows and a frame count still yields today's six keys
+    carrying = dict(clip, frame_count=362, guides=guides)
+    assert pe.clip_fingerprint_inputs(carrying, **common) == ref2va
+
+
+def test_fl2va_fingerprint_moves_with_timing_and_guide_order():
+    clip = {"id": "clip_1", "name": "Opening", "duration": 15.0}
+    guides = _fl2va_guides()
+    reference = _fl2va_base(clip, frame_count=362, guides=guides)
+    assert reference == _fl2va_base(clip, frame_count=362, guides=_fl2va_guides())
+    assert reference != _fl2va_base(clip, frame_count=114, guides=guides)
+    assert reference != _fl2va_base(clip, frame_count=362, guides=tuple(reversed(guides)))
+
+    # the Ref2VA terms never move: without ``fl2va`` none of that changes any fingerprint
+    ref2va = [
+        pe.base_fingerprint(
+            brief="synthetic brief",
+            system_prompt="synthetic system",
+            model="synthetic/model",
+            refresh_revision=0,
+            clips=[
+                pe.clip_fingerprint_inputs(
+                    clip, picture_keys=[], video_keys=[], audio_slots=()
+                )
+            ],
+        )
+        for _ordering in (guides, tuple(reversed(guides)))
+    ]
+    assert ref2va[0] == ref2va[1]
+
+
+def test_fl2va_contract_fields_are_frozen_and_complete():
+    assert pe.FL2VA_SCHEMA_ID == "fl2va-enhancement/1"
+    assert pe.GUIDE_TIMING_MODES == ("fixed", "pe")
+    assert pe.GUIDE_SCHEMA_VERSION == 2
+    assert pe.MAX_GUIDES_PER_CLIP == 3
+    assert pe.FPS == 24
+
+    # the field set and the field order the positional constructors rely on
+    assert tuple(field.name for field in dataclasses.fields(pe.GuideRow)) == (
+        "guide_id",
+        "frame_asset",
+        "frame_idx",
+        "timing_mode",
+    )
+    assert tuple(field.name for field in dataclasses.fields(pe.RequestClip)) == (
+        "clip_id",
+        "label",
+        "duration_seconds",
+        "picture_slots",
+        "video_slots",
+        "audio_slots",
+        "picture_assets",
+        "frame_count",
+        "guides",
+    )
+    assert tuple(field.name for field in dataclasses.fields(pe.SceneRequest)) == (
+        "system_prompt",
+        "brief",
+        "model",
+        "clips",
+        "images",
+        "schema_id",
+        "request_id",
+    )
+
+    row = pe.GuideRow(
+        guide_id="g1",
+        frame_asset="asset-guide-fixed",
+        frame_idx=114,
+        timing_mode="fixed",
+    )
+    # positional construction follows the declared order, with the additive defaults
+    clip = pe.RequestClip("clip_1", "Opening", 15.0, (1, 3), (1,), (1,), (), 362, (row,))
+    assert clip.frame_count == 362
+    assert clip.guides == (row,)
+    bare = pe.RequestClip("clip_2", "Closing", 8.0, (1,), (), ())
+    assert bare.picture_assets == ()
+    assert bare.frame_count == 0
+    assert bare.guides == ()
+    scene = pe.SceneRequest("synthetic system", "synthetic brief", "synthetic/model", (clip,), ())
+    assert scene.schema_id == ""
+    assert scene.request_id == ""
+
+    # frame_asset is a content identity: the convention carries no path, URL or filename form
+    for value in (
+        row,
+        _guide_row("g2", "asset-guide-movable-two", 131, "pe"),
+        _guide_row("g3", "asset-guide-movable-three", -17, "pe"),
+    ):
+        assert isinstance(value.frame_idx, int)
+        assert not isinstance(value.frame_idx, bool)
+        assert value.timing_mode in pe.GUIDE_TIMING_MODES
+        assert not any(character in value.frame_asset for character in "/\\:")
+    for path_shaped in ("pictures/alpha.png", "C:\\synthetic\\alpha.png", "https://x.invalid/a.png"):
+        assert any(character in path_shaped for character in "/\\:")
+
+    for value in (row, clip, bare, scene):
+        first_field = dataclasses.fields(value)[0].name
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(value, first_field, getattr(value, first_field))
+
+
+def test_fl2va_surface_reads_no_environment_and_creates_no_file(tmp_path):
+    assert list(tmp_path.iterdir()) == []
+    original_environ = os.environ
+    os.environ = _RaisingMapping()
+    try:
+        scene = _fl2va_scene()
+        body = pe.build_request_body(scene, ("clip_1", "clip_2"))
+        inputs = pe.clip_fingerprint_inputs(
+            {"id": "clip_1", "name": "Opening", "duration": 15.0},
+            picture_keys=[],
+            video_keys=[],
+            audio_slots=(),
+            fl2va={"frame_count": 362, "guides": _fl2va_guides()},
+        )
+        pe.base_fingerprint(
+            brief="synthetic brief",
+            system_prompt="synthetic system",
+            model="synthetic/model",
+            refresh_revision=0,
+            clips=[inputs],
+        )
+    finally:
+        os.environ = original_environ
+    assert body
+    assert inputs["frame_count"] == 362
+    assert list(tmp_path.iterdir()) == []
+    assert not pe.proposal_root(tmp_path).exists()
+
+    # the module still imports with the repository root on sys.path and no host: its own
+    # imports are the standard library only.
+    tree = ast.parse(Path(pe.__file__).read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not ({"extender", "comfy", "torch", "fl2va_engine", "node_helpers"} & imported)
