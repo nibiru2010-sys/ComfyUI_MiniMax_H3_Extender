@@ -299,3 +299,14 @@ The spec (still `09654CE3…1A3A6CF`), all production files, tests, workflows, o
 ### Identity
 
 The Round-2 review header value `9b3ccedb…56fb2` describes the pre-amendment bytes. The caller must recompute the plan-set identity with the authoritative tool; no value is estimated or invented here.
+
+## Round 2 closure — APPROVED — 66cee0684172eb3ed2d76bac29fb3c5e6af7faabff3718ab1fb1d860465b60ac
+
+**Blocking-only re-check of the amended text at commit `d50efe7`; no other surface re-reviewed, and no further criticism is added.**
+
+1. **R2-B1 — no concrete failure.** `CA-step-16…:9` now reads `Depends on: steps 04, 09, 12, 13, 14`, `:10` names step 13's `tests/browser-lane/fl2va_host_shim.mjs` as the producer edge, and the index carries `depends_on: [4, 9, 12, 13, 14]`; wave 4's levels `[[14],[13],[16]]` now agree with the graph. No out-of-order dispatch remains.
+2. **R2-B2 — no concrete failure.** `CA-step-06…:38-43` fixes the exact 37-keyword adapter signature (the 9 call-site keywords plus the 28 `render_inputs` keys at `extender.py:7585-7614`), the 32-parameter forwarding list matching `_extend_fl2va` after its three-keyword extension, `fl2va_model=kwargs.get("fl2va_model")`, and the six accepted-but-not-forwarded members; 37 − 6 = 31 forwarded + the derived `fl2va_model` = 32, every forwarded name is a declared target parameter, and no `**kwargs` remains, so the first dispatch cannot raise `TypeError`.
+3. **R2-B3 — no concrete failure.** `CA-step-07…:35, 41, 47-63` makes `fl2va_plan_reusable(...)` the single pure boolean gate, called only from the branch at `extender.py:7105-7133`; `cache_full_batch_fl2va_plan` no longer compares provenance, takes no `expected_digest`, and keeps only its existing missing-plan `ValueError`; `True` runs today's body, `False` skips the branch and falls through to the sampler (`:7135+`), and the post-sample call at `:7300` is explicitly not a decision. A miss cannot abort or reuse, and a reuse cannot sample.
+4. R2-N1…R2-N7 remain recorded as plan hygiene only; none blocks implementation.
+
+**The plan may be implemented** from step 01 at identity `66cee068…465b60ac` (commit `d50efe7`). This closure certifies only the three blocking answers above, at the cited lines; it re-opens nothing else and adds no findings.
