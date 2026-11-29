@@ -28,10 +28,22 @@ import inspect
 import json
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The FL2VA step-06 oracles use step 04's stand-in host, its synthetic fixtures and the
+# stdlib-only prompt-enhancement module - imported exactly like every sibling FL2VA test
+# module does (no ComfyUI host, no torch, no network).
+for _entry in (str(ROOT), str(ROOT / "tests")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import fl2va_fixtures as fx  # noqa: E402
+import fl2va_host_standin as host_standin  # noqa: E402
+import prompt_enhancement as pe  # noqa: E402
 
 # Host constants the seam helpers must receive from their caller
 # (extender.py:110-119).  They are duplicated here on purpose: the standalone
@@ -2780,6 +2792,596 @@ class RunSeamTests(unittest.TestCase):
             ),
             1,
         )
+
+
+# ======================================================================================
+# CA-03 step 06 - the FL2VA enablement dispatch and the enhanced render
+# ======================================================================================
+FL2VA_ADAPTER_NAME = "_render_fl2va_enhanced"
+FL2VA_TARGET = ("MiniMaxH3Extender", "_extend_fl2va")
+
+#: The six handoff members the adapter accepts but deliberately never forwards (R2-B2).
+#: Each has a named reason in the adapter's docstring; ``bulk_randomize_seeds`` is the one
+#: the target's own AST pin forbids inside ``_extend_fl2va``.
+NOT_FORWARDED = (
+    "resolved_refs",       # the Ref2VA ref-image list; FL2VA resolves First/Last per clip
+    "ref_image_size",      # Ref2VA request-image plumbing
+    "refs_json",           # Ref2VA request-image plumbing
+    "ref_pack",            # Ref2VA request-image plumbing
+    "kwargs",              # read only, for ``fl2va_model``
+    "bulk_randomize_seeds",  # a Ref2VA sampling behaviour: FL2VA seeds are authored per clip
+)
+
+#: A tail marker so the "approved text arrives byte-identically" claim is measurable.
+APPROVED_TAIL = "\u27eaCA03-STEP06-APPROVED-TAIL\u27eb"
+
+
+def host_tree():
+    """The parsed ``extender.py``; its host imports never execute."""
+    return ast.parse((ROOT / "extender.py").read_text(encoding="utf-8"))
+
+
+def host_function_node(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"extender.py does not define the module-level {name}()")
+
+
+def keyword_names(call):
+    """The explicit keyword names of one call (a ``**mapping`` entry yields ``None``)."""
+    return [keyword.arg for keyword in call.keywords]
+
+
+def call_nodes(node, name):
+    return [
+        child
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and called_name(child) == name
+    ]
+
+
+def enhanced_render_branch(tree):
+    """The ``_extend_enhanced`` AST node that holds the FL2VA render dispatch."""
+    enhanced = host_function_node(tree, "_extend_enhanced")
+    branches = [
+        node
+        for node in ast.walk(enhanced)
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(test, ast.Name) and test.id == "fl2va_request"
+            for test in ast.walk(node.test)
+        )
+        and any(
+            isinstance(statement, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "renderer"
+                for target in statement.targets
+            )
+            for statement in node.body
+        )
+    ]
+    if len(branches) != 1:
+        raise AssertionError(
+            "extender.py must declare exactly one FL2VA render dispatch inside "
+            f"_extend_enhanced(); found {len(branches)}"
+        )
+    return branches[0]
+
+
+def fl2va_handoff_keys(tree):
+    """The members the FL2VA dispatch adds to the one ``**render_inputs`` expansion."""
+    return sorted(
+        keyword.arg
+        for call in call_nodes(enhanced_render_branch(tree), "dict")
+        for keyword in call.keywords
+        if keyword.arg
+    )
+
+
+def fl2va_render_calls(tree):
+    """Every ``renderer(...)`` call the enabled orchestrator makes."""
+    return call_nodes(host_function_node(tree, "_extend_enhanced"), "renderer")
+
+
+def render_inputs_keys(tree):
+    """The keys ``extend()`` builds in the ``render_inputs`` mapping."""
+    extend = method_node(tree, "MiniMaxH3Extender", "extend")
+    calls = call_nodes(extend, "_extend_enhanced")
+    if len(calls) != 1:
+        raise AssertionError("extend() must call _extend_enhanced() exactly once")
+    literal = next(
+        keyword.value for keyword in calls[0].keywords if keyword.arg == "render_inputs"
+    )
+    if not isinstance(literal, ast.Dict):
+        raise AssertionError("extend() must pass render_inputs as a dict literal")
+    return [key.value for key in literal.keys]
+
+
+def adapter_parameters(tree):
+    return [argument.arg for argument in host_function_node(tree, FL2VA_ADAPTER_NAME).args.kwonlyargs]
+
+
+def target_parameters(tree):
+    return [argument.arg for argument in method_node(tree, *FL2VA_TARGET).args.kwonlyargs]
+
+
+def forwarded_call(tree):
+    """The adapter's one call to ``extender_instance._extend_fl2va(...)``."""
+    calls = call_nodes(host_function_node(tree, FL2VA_ADAPTER_NAME), "_extend_fl2va")
+    if len(calls) != 1:
+        raise AssertionError(
+            f"the adapter must forward with exactly one _extend_fl2va(...) call; found {len(calls)}"
+        )
+    return calls[0]
+
+
+class RecordingAdapter:
+    """Records the render call's keyword names, then calls the real adapter through.
+
+    R1-B7: the renderer stays real.  This wrapper adds no adaptation - it is the check that
+    the dispatch call site hands the adapter every member it declares, so the FL2VA renderer
+    receives them unchanged.
+    """
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.records = []
+
+    def __call__(self, extender_instance, **kwargs):
+        self.records.append({"keywords": tuple(sorted(kwargs)), "call_through": True})
+        return self.adapter(extender_instance, **kwargs)
+
+
+class TamperingRenderer:
+    """Calls the real adapter through with one handoff member removed at the boundary."""
+
+    def __init__(self, adapter, *, drop_prompt_for=None, drop_guide_for=None):
+        self.adapter = adapter
+        self.drop_prompt_for = drop_prompt_for
+        self.drop_guide_for = drop_guide_for
+        self.records = []
+
+    def __call__(self, extender_instance, **kwargs):
+        self.records.append({"call_through": True})
+        if self.drop_prompt_for is not None:
+            kwargs["applied_prompts"].pop(self.drop_prompt_for, None)
+        if self.drop_guide_for is not None:
+            clip_id, guide_id = self.drop_guide_for
+            kwargs["applied_guide_frames"].get(clip_id, {}).pop(guide_id, None)
+        return self.adapter(extender_instance, **kwargs)
+
+
+def approved_text(clip_id):
+    return f"Approved synthetic enhancement for {clip_id}. {APPROVED_TAIL}"
+
+
+def seed_fl2va_record(
+    host,
+    *,
+    omit_prompts=(),
+    omit_guide_rows=(),
+    prompts=None,
+    coverage=None,
+):
+    """Publish the stand-in's FL2VA head through step 05's record writer.
+
+    The record carries exactly what an admitted review covers: the approved text per clip
+    and the resolved guide indices for each movable (``timing_mode == "pe"``) row.
+    """
+    overrides = dict(prompts or {})
+    omitted_rows = {tuple(item) for item in omit_guide_rows}
+    entries = []
+    for clip in host.clips:
+        clip_id = str(clip["id"])
+        guides = []
+        resolved = []
+        for row in clip.get("guides") or ():
+            guide_id = str(row.get("guide_id") or "")
+            timing_mode = str(row.get("timing_mode") or "")
+            guides.append(
+                pe.Fl2vaGuideEntry(
+                    guide_id=guide_id,
+                    frame_asset=str((row.get("frame") or {}).get("id") or ""),
+                    authored_frame_idx=int(row.get("frame_idx") or 0),
+                    timing_mode=timing_mode,
+                )
+            )
+            if timing_mode == "pe" and (clip_id, guide_id) not in omitted_rows:
+                resolved.append((guide_id, int(row.get("frame_idx") or 0)))
+        entries.append(
+            pe.Fl2vaEntry(
+                clip_id=clip_id,
+                prompt=overrides.get(clip_id, "" if clip_id in omit_prompts else approved_text(clip_id)),
+                guides=tuple(guides),
+                frame_count=int(fx.EXPECTED_FRAME_COUNTS[clip_id]),
+                guide_frames=tuple(resolved),
+            )
+        )
+    published = pe.fl2va_record_published(
+        None,
+        mode="fl2va",
+        schema_id=pe.FL2VA_SCHEMA_ID,
+        fingerprint=hashlib.sha256(b"ca03-step06-authoring").hexdigest(),
+        coverage=tuple(coverage if coverage is not None else (clip["id"] for clip in host.clips)),
+        action_state="ready",
+        entries=tuple(entries),
+        request_id="ca03-step06-publication",
+    )
+    return pe.write_fl2va_record(host.cache_root, host.owner, published)
+
+
+def write_ref2va_proposal(host, text="A reviewed Ref2VA synthetic text."):
+    """Publish a Ref2VA proposal through the Ref2VA store (the cross-mode control)."""
+    clips = [
+        {"id": str(clip["id"]), "name": str(clip.get("name") or ""), "duration": float(clip.get("duration") or 0.0)}
+        for clip in host.clips
+    ]
+    facts = [
+        pe.clip_fingerprint_inputs(
+            clip, picture_keys=(), video_keys=(), audio_slots=()
+        )
+        for clip in clips
+    ]
+    base = pe.base_fingerprint(
+        brief=host.brief,
+        system_prompt=host.system_prompt,
+        model=host.model,
+        refresh_revision=0,
+        clips=facts,
+    )
+    components = pe.component_digests(
+        brief=host.brief,
+        system_prompt=host.system_prompt,
+        model=host.model,
+        clips=facts,
+        refresh_revision=0,
+    )
+    proposal = pe.build_proposal(
+        base_fingerprint=base,
+        entries=[pe.ProposalEntry(clip_id=str(clip["id"]), prompt=text) for clip in clips],
+        components=components,
+    )
+    pe.write_proposal(host.cache_root, host.owner, proposal)
+    return proposal
+
+
+class Fl2vaHandoffStaticTests(unittest.TestCase):
+    """R2-B2: the handoff's accepted set equals the call site and its forwarded set the target."""
+
+    def test_fl2va_renderer_adapter_signature_matches_call_site_and_target(self):
+        tree = host_tree()
+        adapter = host_function_node(tree, FL2VA_ADAPTER_NAME)
+        # No ``**kwargs`` passthrough: an unexpected member is a TypeError at the adapter.
+        self.assertIsNone(adapter.args.kwarg, "the adapter must not accept **kwargs")
+        accepted = adapter_parameters(tree)
+        self.assertEqual(len(accepted), 37, accepted)
+        self.assertEqual(len(set(accepted)), 37, "the adapter declares a duplicate parameter")
+
+        # The call site is the single pinned ``renderer(...)`` call: its explicit keywords,
+        # plus ``extend()``'s 28 ``render_inputs`` keys, plus the one member the FL2VA dispatch
+        # adds to that expansion.
+        calls = fl2va_render_calls(tree)
+        self.assertEqual(len(calls), 1, "the enabled path keeps its one pinned renderer call")
+        call = calls[0]
+        self.assertIn(None, keyword_names(call), "the render handoff must splat render_inputs")
+        explicit = [name for name in keyword_names(call) if name]
+        handoff = fl2va_handoff_keys(tree)
+        self.assertEqual(handoff, ["applied_guide_frames"])
+        call_site = set(explicit) | set(render_inputs_keys(tree)) | set(handoff)
+        self.assertEqual(len(call_site), 37, sorted(call_site))
+        self.assertEqual(call_site, set(accepted))
+
+        target = target_parameters(tree)
+        self.assertEqual(len(target), 32, target)
+        forwarded = [name for name in keyword_names(forwarded_call(tree)) if name]
+        self.assertEqual(len(forwarded), 32, forwarded)
+        self.assertEqual(set(forwarded), set(target))
+        self.assertEqual(len(set(forwarded)), len(forwarded), "the adapter forwards a duplicate")
+
+        # ``fl2va_model`` is derived from the kwargs bundle, never accepted as a keyword.
+        self.assertNotIn("fl2va_model", accepted)
+        fl2va_model = next(
+            keyword for keyword in forwarded_call(tree).keywords if keyword.arg == "fl2va_model"
+        )
+        self.assertIsInstance(fl2va_model.value, ast.Call)
+        self.assertEqual(called_name(fl2va_model.value), "get")
+        self.assertIsInstance(fl2va_model.value.func, ast.Attribute)
+        self.assertIsInstance(fl2va_model.value.func.value, ast.Name)
+        self.assertEqual(
+            fl2va_model.value.func.value.id,
+            "kwargs",
+            "fl2va_model must be read from the kwargs bundle, exactly as the Off dispatch does",
+        )
+        self.assertEqual(len(fl2va_model.value.args), 1)
+        self.assertIsInstance(fl2va_model.value.args[0], ast.Constant)
+        self.assertEqual(fl2va_model.value.args[0].value, "fl2va_model")
+
+        # The subtraction is exact: 37 accepted - 6 deliberately not forwarded = 31 + the
+        # derived fl2va_model = the target's 32 parameters.
+        self.assertEqual(set(accepted) - set(forwarded), set(NOT_FORWARDED))
+        self.assertIn("bulk_randomize_seeds", accepted)
+        self.assertNotIn("bulk_randomize_seeds", forwarded)
+
+    def test_the_ref2va_render_handoff_is_unchanged(self):
+        """The pinned Ref2VA call shape must not gain the FL2VA-only member."""
+        tree = host_tree()
+        call = fl2va_render_calls(tree)[0]
+        # The FL2VA-only member never appears as an explicit keyword of the shared call.
+        self.assertNotIn("applied_guide_frames", keyword_names(call))
+        # It is injected in exactly one place: the FL2VA dispatch's ``dict(render_inputs, ...)``.
+        self.assertEqual(fl2va_handoff_keys(tree), ["applied_guide_frames"])
+
+
+class Fl2vaDispatchTests(unittest.TestCase):
+    """A7.a / A7.b / A1 and the fail-closed handoff, through the real renderer."""
+
+    def _standin(self, generation_mode="fl2va", **kwargs):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        host = host_standin.standin_host(directory.name, generation_mode=generation_mode, **kwargs)
+        self.addCleanup(host.close)
+        # The adapter reaches the renderer through the instance, exactly as the node class does;
+        # the extracted ``_extend_fl2va`` is a plain function, so the instance supplies ``self``.
+        host.instance._extend_fl2va = lambda **kwargs: host.fl2va_renderer(host.instance, **kwargs)
+        return host
+
+    def _observe_adapter(self, host, boundary=None):
+        """Replace the dispatched FL2VA adapter symbol with a recorder that calls it through.
+
+        The orchestrator dispatches the FL2VA boundary selected from the mode value, so the
+        recorded call is the real dispatch; ``boundary`` may substitute a tampering wrapper,
+        which is still the only wrapper - the real ``_extend_fl2va`` receives the call.
+        """
+        adapter = host.enhancement[FL2VA_ADAPTER_NAME]
+        recorder = RecordingAdapter(adapter) if boundary is None else boundary
+        host.enhancement[FL2VA_ADAPTER_NAME] = recorder
+        return recorder
+
+    # -- scenario 7 ----------------------------------------------------------------
+    def test_the_dispatch_is_a_pure_function_of_the_generation_mode(self):
+        # The manifest half: one lazy two-outcome conditional at the enabled call site, so an
+        # FL2VA pass reads only the FL2VA cache state and every other value keeps the
+        # existing Ref2VA read.
+        tree = host_tree()
+        extend = method_node(tree, "MiniMaxH3Extender", "extend")
+        call = call_nodes(extend, "_extend_enhanced")[0]
+        manifest = next(
+            keyword.value for keyword in call.keywords if keyword.arg == "manifest"
+        )
+        self.assertIsInstance(manifest, ast.IfExp, "the manifest choice must be one conditional")
+        self.assertIsInstance(manifest.test, ast.Compare)
+        self.assertIsInstance(manifest.test.left, ast.Name)
+        self.assertEqual(manifest.test.left.id, "generation_mode")
+        self.assertIsInstance(manifest.test.comparators[0], ast.Constant)
+        self.assertEqual(manifest.test.comparators[0].value, "fl2va")
+
+        def state_reads(node):
+            return {
+                called_name(child)
+                for child in ast.walk(node)
+                if isinstance(child, ast.Call)
+            }
+
+        self.assertIn("fl2va_cache_state", state_reads(manifest.body))
+        self.assertNotIn("_ref2va_cache_state", state_reads(manifest.body))
+        self.assertIn("_ref2va_cache_state", state_reads(manifest.orelse))
+        self.assertNotIn("fl2va_cache_state", state_reads(manifest.orelse))
+
+        # The renderer half: one pure selector with exactly two outcomes, and an unknown or
+        # blank value can only behave as Ref2VA (today's behaviour), never as FL2VA.
+        host = self._standin()
+        namespace = host.enhancement
+        namespace["_run_ref2va_independent"] = host.ref2va_renderer
+        mode = namespace["_enhanced_mode"]
+        renderer = namespace["_enhanced_mode_renderer"]
+        for value in ("fl2va", "FL2VA", " fl2va "):
+            self.assertEqual(mode(value), "fl2va")
+        for value in ("ref2va", "", "   ", None, "unknown", "FL2VA2"):
+            self.assertEqual(mode(value), "ref2va", f"{value!r} must behave as Ref2VA")
+        self.assertIs(renderer("fl2va"), namespace[FL2VA_ADAPTER_NAME])
+        self.assertIs(renderer("ref2va"), host.ref2va_renderer)
+        self.assertIs(renderer(mode("unexpected")), host.ref2va_renderer)
+
+    # -- scenario 1 / A7.a ---------------------------------------------------------
+    def test_fl2va_dispatch_uses_fl2va_renderer_with_dormant_motion(self):
+        host = self._standin()
+        renderer = self._observe_adapter(host)
+        host.seed_cached_clip("clip_2")
+        record = seed_fl2va_record(host)
+
+        # A dormant Motion Context flag is admitted by the FL2VA scope gate, never refused.
+        self.assertIsNone(
+            host.scope_error(
+                mode="review_first",
+                generation_mode="fl2va",
+                motion_context=True,
+                run_mode="full_batch",
+                prompt_pack_connected=False,
+                first_source=False,
+                continue_existing_video=False,
+                latent_refine=False,
+            )
+        )
+
+        outcome = host.run(
+            approval=fx.approval_carrier(record.record_identity),
+            generation_mode="fl2va",
+            motion_context=True,
+            renderer=renderer,
+        )
+
+        self.assertTrue(outcome.rendered, outcome.error)
+        self.assertEqual(outcome.error, "")
+        self.assertEqual(outcome.conditioner_calls, 1, "clip 2's cached peer was resampled")
+        self.assertEqual(outcome.sampler_calls, 1)
+        self.assertEqual(host.ref2va_renderer.calls, [], "the Ref2VA renderer was invoked")
+
+        # The dispatch call site handed the adapter every declared member, unadapted.
+        self.assertEqual(len(renderer.records), 1)
+        self.assertEqual(
+            set(renderer.records[0]["keywords"]),
+            set(adapter_parameters(host_tree())),
+        )
+
+        # The real FL2VA conditioning seam received the approved text and the merged indices.
+        conditioned = host.conditioner.calls[0]
+        self.assertEqual(conditioned.prompt, approved_text("clip_1"))
+        self.assertEqual(conditioned.frame_count, fx.EXPECTED_FRAME_COUNTS["clip_1"])
+        self.assertEqual(conditioned.frame_count, 362)
+        self.assertEqual(conditioned.guide_indices, (114, 131, 264))
+        self.assertTrue(conditioned.first_present and conditioned.last_present)
+
+        # Clip 2 stays cached: it is not conditioned and not sampled in this control.
+        self.assertEqual([call.prompt for call in host.conditioner.calls], [approved_text("clip_1")])
+
+        # The FL2VA manifest was the store under the render; its shape was observed.
+        self.assertEqual(host.fl2va_store.manifest["build"], host_standin.FL2VA_MANIFEST_BUILD)
+        self.assertEqual(set(host.fl2va_store.segment_ids()), {"clip_1", "clip_2"})
+
+    # -- scenario 3 / A1 -----------------------------------------------------------
+    def test_the_a1_roster_keeps_its_ordinals_through_the_fl2va_dispatch(self):
+        host = self._standin()
+        renderer = self._observe_adapter(host)
+        record = seed_fl2va_record(host)
+        outcome = host.run(
+            approval=fx.approval_carrier(record.record_identity),
+            generation_mode="fl2va",
+            motion_context=False,
+            renderer=renderer,
+        )
+
+        self.assertTrue(outcome.rendered, outcome.error)
+        self.assertEqual(outcome.sampler_calls, 2)
+        self.assertEqual(
+            [call.prompt for call in host.conditioner.calls],
+            [approved_text("clip_1"), approved_text("clip_2")],
+        )
+        first, second = host.conditioner.calls
+        # Card order is the conditioning order; each clip keeps its own First/Last ordinal.
+        self.assertTrue(first.first_present)
+        self.assertTrue(first.last_present)
+        self.assertFalse(second.first_present)
+        self.assertTrue(second.last_present)
+        self.assertEqual(first.guide_indices, (114, 131, 264))
+        self.assertEqual(second.guide_indices, (60, 96))
+        # The shared image is never re-read by the render itself: no reference byte load.
+        self.assertEqual(outcome.image_loads, ())
+
+    # -- scenario 2: the withdrawn fallback ----------------------------------------
+    def test_the_enhanced_handoff_is_fail_closed(self):
+        cases = (
+            ("missing approved prompt", {"drop_prompt_for": "clip_1"}, "clip_1"),
+            ("missing applied guide index", {"drop_guide_for": ("clip_1", "g3")}, "g3"),
+        )
+        for label, tamper, named in cases:
+            with self.subTest(label):
+                host = self._standin()
+                host.seed_cached_clip("clip_2")
+                record = seed_fl2va_record(host)
+                renderer = TamperingRenderer(
+                    host.enhancement[FL2VA_ADAPTER_NAME], **tamper
+                )
+                self._observe_adapter(host, renderer)
+                record_path = pe.fl2va_record_path(host.cache_root, host.owner)
+                before = record_path.read_bytes()
+
+                outcome = host.run(
+                    approval=fx.approval_carrier(record.record_identity),
+                    generation_mode="fl2va",
+                )
+
+                self.assertEqual(outcome.kind, "error", outcome.kind)
+                self.assertIn(named, outcome.error)
+                self.assertEqual(outcome.conditioner_calls, 0, "conditioning ran before the refusal")
+                self.assertEqual(outcome.sampler_calls, 0, "sampling ran before the refusal")
+                self.assertEqual(host.fl2va_store.writes, [], "the refusal wrote a cache manifest")
+                self.assertEqual(host.fl2va_store.syncs, 0, "the refusal touched the cache")
+                self.assertEqual(record_path.read_bytes(), before)
+
+    # -- scenario 4 / A7.b ---------------------------------------------------------
+    def test_cross_mode_approval_replay_is_refused(self):
+        # (a) An FL2VA approval presented on the Ref2VA path.
+        host = self._standin()
+        record = seed_fl2va_record(host)
+        record_path = pe.fl2va_record_path(host.cache_root, host.owner)
+        before = record_path.read_bytes()
+        revision = pe.read_fl2va_record(host.cache_root, host.owner).head_revision
+
+        outcome = host.run(
+            approval=fx.approval_carrier(record.record_identity), generation_mode="ref2va"
+        )
+
+        self.assertEqual(outcome.kind, "error", outcome.kind)
+        self.assertIn("other generation mode", outcome.error)
+        self.assertEqual(outcome.transport_calls, 0)
+        self.assertEqual(outcome.renderer_records, ())
+        self.assertEqual(outcome.conditioner_calls, 0)
+        self.assertEqual(outcome.sampler_calls, 0)
+        self.assertIsNone(outcome.record_identity, "the refusal wrote a Ref2VA proposal")
+        self.assertEqual(record_path.read_bytes(), before, "the FL2VA record was rewritten")
+        self.assertEqual(
+            pe.read_fl2va_record(host.cache_root, host.owner).head_revision, revision
+        )
+
+        # (b) A Ref2VA approval presented on the FL2VA path (the mirror).
+        mirror = self._standin()
+        proposal = write_ref2va_proposal(mirror)
+        ref2va_path = pe.proposal_root(mirror.cache_root) / (
+            pe.record_stem(mirror.owner) + ".json"
+        )
+        ref2va_bytes = ref2va_path.read_bytes()
+        outcome = mirror.run(
+            approval=fx.approval_carrier(proposal.identity), generation_mode="fl2va"
+        )
+
+        self.assertEqual(outcome.kind, "error", outcome.kind)
+        self.assertIn("other generation mode", outcome.error)
+        self.assertEqual(outcome.transport_calls, 0)
+        self.assertEqual(outcome.conditioner_calls, 0)
+        self.assertEqual(outcome.sampler_calls, 0)
+        self.assertEqual(ref2va_path.read_bytes(), ref2va_bytes, "the refusal wrote a proposal")
+        self.assertFalse(
+            pe.fl2va_record_path(mirror.cache_root, mirror.owner).exists(),
+            "the refused replay created an FL2VA record",
+        )
+
+        # (c) The positive control: a matching same-mode identity is admitted and renders.
+        admitted = seed_fl2va_record(mirror)
+        renderer = self._observe_adapter(mirror)
+        outcome = mirror.run(
+            approval=fx.approval_carrier(admitted.record_identity),
+            generation_mode="fl2va",
+            renderer=renderer,
+        )
+        self.assertTrue(outcome.rendered, outcome.error)
+        self.assertEqual(outcome.sampler_calls, len(mirror.clips))
+
+    # -- scenario 6: the blocked pass carries the FL2VA cache sets -----------------
+    def test_a_blocked_fl2va_pass_reports_the_fl2va_cache_sets(self):
+        host = self._standin()
+        manifest = {
+            "build": host_standin.FL2VA_MANIFEST_BUILD,
+            "segments": [
+                {"clip_id": "clip_1", "computed": True, "validated": False},
+                {"clip_id": "clip_2", "computed": False, "validated": True},
+                {"clip_id": "clip_3", "computed": False, "validated": False},
+            ],
+        }
+        before = json.dumps(manifest, sort_keys=True)
+
+        fields = host.enhancement["_enhancement_cache_fields"](manifest)
+        self.assertEqual(fields["cached_clip_ids"], ["clip_1", "clip_2", "clip_3"])
+        self.assertEqual(fields["validated_clip_ids"], ["clip_2"])
+        self.assertEqual(fields["computed_clip_ids"], ["clip_1"])
+        self.assertEqual(fields["computed_indices"], [])
+
+        state = host.enhancement["_enhancement_base_state"](
+            clips=host.clips, manifest=manifest, cached_count=3, validated_count=1
+        )
+        self.assertEqual(state["computed_clip_ids"], ["clip_1"])
+        self.assertEqual(state["validated_clip_ids"], ["clip_2"])
+        self.assertEqual(json.dumps(manifest, sort_keys=True), before)
 
 
 if __name__ == "__main__":

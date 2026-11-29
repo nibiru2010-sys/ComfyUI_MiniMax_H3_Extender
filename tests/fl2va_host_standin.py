@@ -119,6 +119,9 @@ ENHANCEMENT_FUNCTIONS = (
     "_build_standalone_audio_clip_plan",
     "_enhancement_mode",
     "_enhancement_generation_is_fl2va",
+    "_enhanced_mode",
+    "_enhanced_mode_renderer",
+    "_render_fl2va_enhanced",
     "_enhancement_scope_error",
     "_enhancement_submitted_link",
     "_enhancement_ref_identity",
@@ -165,6 +168,9 @@ ENHANCEMENT_ASSIGNMENTS = (
 
 #: The real module-level definitions the FL2VA renderer itself uses for timing.
 FL2VA_TIMING_FUNCTIONS = ("_align_frame_count", "_duration_to_frames")
+
+#: The real module-level definitions the FL2VA renderer itself uses for the enhanced handoff.
+FL2VA_RENDER_FUNCTIONS = ("_fl2va_applied_guide_key", "_fl2va_enhanced_bundle")
 
 #: Host constants the extracted definitions receive from their caller (mirrored here
 #: because the standalone suite must never import the host module).
@@ -1011,6 +1017,7 @@ class HostStandin:
         tree = _extender_tree()
         method = _class_method_node(tree, FL2VA_RENDERER_CLASS, FL2VA_RENDERER_NAME)
         timing = _module_function_nodes(tree, FL2VA_TIMING_FUNCTIONS)
+        handoff = _module_function_nodes(tree, FL2VA_RENDER_FUNCTIONS)
         store = self.fl2va_store
         namespace = self._base_namespace()
         namespace.update(
@@ -1091,8 +1098,9 @@ class HostStandin:
             }
         )
         _exec_nodes(timing, namespace)
+        _exec_nodes(handoff, namespace)
         _exec_nodes([method], namespace)
-        _bind_unavailable(namespace, [method])
+        _bind_unavailable(namespace, [method] + handoff)
         return namespace
 
     # -- inert collaborators ----------------------------------------------------------

@@ -5201,6 +5201,21 @@ def _enhancement_generation_is_fl2va(value):
     return str(value or "").strip().lower() == "fl2va"
 
 
+def _enhanced_mode(generation_mode):
+    """The enabled path's mode: ``"fl2va"`` iff the value is FL2VA, everything else ``"ref2va"``.
+
+    It is computed once per enabled execution from the same value the Off dispatch reads, so
+    the manifest provider and the renderer are two outcomes of one pure function: an unknown,
+    blank or missing value can only behave as Ref2VA (today's behaviour), never as FL2VA.
+    """
+    return "fl2va" if _enhancement_generation_is_fl2va(generation_mode) else "ref2va"
+
+
+def _enhanced_mode_renderer(enhanced_mode):
+    """The enhanced render boundary for that mode: FL2VA's adapter, or the Ref2VA renderer."""
+    return _render_fl2va_enhanced if str(enhanced_mode) == "fl2va" else _run_ref2va_independent
+
+
 def _enhancement_submitted_link(prompt, owner, name):
     """Whether the submitted node wires one named input as a link (pure, no host import).
 
@@ -5816,9 +5831,16 @@ def _enhancement_render_result(render_result, payload):
     return merged
 
 
-def _enhancement_render_decision(*, mode, clips, proposal, applied, message, request_id=""):
-    """One ``render`` decision carrying the execution-copy prompt map."""
-    return {
+def _enhancement_render_decision(
+    *, mode, clips, proposal, applied, message, request_id="", applied_guide_frames=None
+):
+    """One ``render`` decision carrying the execution-copy prompt map.
+
+    ``applied_guide_frames`` is the FL2VA half of the immutable bundle (``clip_id ->
+    {guide_id -> resolved_index}``); the Ref2VA path passes nothing and its decision shape is
+    byte-identical to before.
+    """
+    decision = {
         "kind": "render",
         "payload": _enhancement_payload(
             mode=mode,
@@ -5831,6 +5853,12 @@ def _enhancement_render_decision(*, mode, clips, proposal, applied, message, req
         "proposal": proposal,
         "applied_prompts": dict(applied or {}),
     }
+    if applied_guide_frames is not None:
+        decision["applied_guide_frames"] = {
+            str(clip_id): {str(key): int(value) for key, value in (rows or {}).items()}
+            for clip_id, rows in dict(applied_guide_frames).items()
+        }
+    return decision
 
 
 # Process-lifetime admission bookkeeping for the Automatic Run token.  It is deliberately
@@ -5891,6 +5919,7 @@ def _resolve_enhancement_execution(
     env=None,
     carrier=None,
     request_id="",
+    cross_store_probe=None,
 ):
     """The proposal lifecycle as one decision (record I/O plus at most one provider call).
 
@@ -5905,7 +5934,27 @@ def _resolve_enhancement_execution(
     credential or record read) and passes it here so an approval, an Automatic Run and a
     Manual prompt-only action all route from one value.  A direct call without a carrier
     parses ``approval`` with the same grammar.
+
+    ``cross_store_probe`` returns the *other* mode's stored record identity (or ``None`` /
+    ``""`` when it has none).  It is consulted only after this store's own record failed to
+    match an approval, and a match there is a cross-mode replay refusal (A7.b) rather than an
+    ordinary stale approval.  The probe is ``None`` for every caller that has no other store.
     """
+
+    class _ProbeIdentity:
+        """A duck-typed ``identity`` for the constant-form ``pe.approval_matches`` comparison."""
+
+        __slots__ = ("identity",)
+
+        def __init__(self, identity):
+            self.identity = identity
+
+    def other_mode_replay(carried):
+        """Whether ``carried`` is the other mode's stored record identity (A7.b)."""
+        if cross_store_probe is None:
+            return False
+        return bool(pe.approval_matches(_ProbeIdentity(cross_store_probe()), carried))
+
     resolved_mode = _enhancement_mode(mode)
     if resolved_mode == pe.MODE_OFF:
         return {"kind": "off"}
@@ -6286,6 +6335,15 @@ def _resolve_enhancement_execution(
                 ),
                 message=f"Prompt enhancement applied: {len(record.entries or ())} reviewed prompt(s).",
             )
+        if other_mode_replay(approval_text):
+            # A7.b: an approval issued by the other mode's review is never an ordinary stale
+            # approval - it can never be admitted here, and naming the boundary keeps the
+            # refusal diagnostic instead of spending a second review.
+            raise pe.ConfigurationError(
+                "replay",
+                "MiniMax H3 Extender: this approval was issued for the other generation "
+                "mode's review. Approve the current Ref2VA review instead.",
+            )
         categories = change_categories_of(record)
         message = (
             "Approval is out of date: "
@@ -6395,6 +6453,7 @@ def _resolve_fl2va_enhancement_execution(
     scene_factory,
     transport=None,
     env=None,
+    cross_store_probe=None,
 ):
     """The FL2VA proposal lifecycle: authored pass, exactly one request, one publication.
 
@@ -6412,9 +6471,12 @@ def _resolve_fl2va_enhancement_execution(
     the head exactly once; a head that moved while the request was in flight makes that
     publication stale, and then nothing is written and nothing is published.
 
-    It returns the same decision shape the Ref2VA path returns.  No FL2VA renderer is wired
-    by this step: an accepted proposal is returned as a ready (blocked) pass, and admission
-    and the enhanced render are the later steps' contract.
+    It returns the same decision shape the Ref2VA path returns.  An approval carrier takes
+    the zero-call, zero-write admission path above and returns the ``render`` decision whose
+    immutable bundle is the head record's accepted entries - the composed text and the
+    resolved guide indices per clip - so the renderer receives exactly what approval covered
+    and never re-derives an authored value.  ``cross_store_probe`` is the other store's
+    record identity (``None`` disables the cross-mode replay refusal for this caller).
     """
     resolved_mode = _enhancement_mode(mode)
     carrier_view = dict(carrier or {})
@@ -6454,6 +6516,65 @@ def _resolve_fl2va_enhancement_execution(
 
     def error(message):
         return {"kind": "error", "payload": payload("error", message)}
+
+    class _ProbeIdentity:
+        """A duck-typed ``identity`` for the constant-form ``pe.approval_matches`` comparison."""
+
+        __slots__ = ("identity",)
+
+        def __init__(self, identity):
+            self.identity = identity
+
+    # (0) An approval is resolved with zero network access and zero writes: it either matches
+    # the current FL2VA head and renders exactly the reviewed entries (the composed text plus
+    # the resolved guide indices the review accepted), or it is stale.  An approval issued by
+    # the *other* mode's review is refused as a cross-mode replay, before any renderer or
+    # sampler call and without touching either record (A7.b).  It is resolved here, before the
+    # authored-schedule pass and the typed head claim, because an approval is bound to the head
+    # it was minted for, not to a re-derivation of the authored inputs.
+    if carrier_kind == "approval":
+        carried = str(carrier_view.get("identity") or "")
+        record = pe.read_fl2va_record(cache_root, owner)
+        current = "" if record is None else str(record.record_identity or "")
+        if pe.approval_matches(_ProbeIdentity(current), carried):
+            eligible = set(pe.eligible_clip_ids(clips))
+            covered = set(str(item) for item in (record.coverage or ()))
+            if record.entries and eligible <= covered:
+                return {
+                    "kind": "render",
+                    "payload": payload(
+                        "done",
+                        f"Prompt enhancement applied: {len(record.entries)} reviewed prompt(s).",
+                        proposal=record,
+                    ),
+                    "proposal": record,
+                    "applied_prompts": {
+                        str(entry.clip_id): str(entry.prompt)
+                        for entry in record.entries
+                    },
+                    "applied_guide_frames": {
+                        str(entry.clip_id): {
+                            str(guide_id): int(resolved_index)
+                            for guide_id, resolved_index in (entry.guide_frames or ())
+                        }
+                        for entry in record.entries
+                    },
+                }
+            return stale(
+                "The FL2VA review is incomplete for the current timeline: prepare the scene "
+                "again."
+            )
+        if cross_store_probe is not None and pe.approval_matches(
+            _ProbeIdentity(cross_store_probe()), carried
+        ):
+            raise pe.ConfigurationError(
+                "replay",
+                "MiniMax H3 Extender: this approval was issued for the other generation "
+                "mode's review. Approve the current FL2VA review instead.",
+            )
+        return stale(
+            "Approval is out of date: the FL2VA review changed. Prepare the scene again."
+        )
 
     # (1) the pre-request authored pass: zero online requests on an infeasible schedule.
     try:
@@ -6648,6 +6769,86 @@ def _resolve_fl2va_enhancement_execution(
             proposal=published,
         ),
     }
+
+
+def _fl2va_applied_guide_key(row, position):
+    """The identity one applied guide index is keyed by: the row's guide id, else its ordinal.
+
+    The FL2VA review persists its resolved indices per guide id (``{guide_id: resolved_index}``
+    - the same key ``fl2va_engine`` commits into a descriptor's ``guide_frames``).  A legacy
+    row that carries no id yet is keyed by its authored card position (1-based), so the
+    producer and the renderer can never disagree about which row an index belongs to.
+    """
+    guide_id = str((row or {}).get("guide_id") or "").strip()
+    if guide_id:
+        return guide_id
+    return f"guide_{int(position) + 1}"
+
+
+def _fl2va_enhanced_bundle(*, clips, applied_prompts, applied_guide_frames):
+    """Validate the immutable enhanced handoff and return the per-clip render values.
+
+    ``{clip_id: {"prompt": <approved text>, "guides": {<guide key>: <resolved index>}}}`` in
+    card order.  It is a refusal - never a fallback - when an admitted clip the render must
+    condition on has no approved prompt, when a declared movable guide row has no applied
+    index, or when two rows of one clip resolve to the same guide key (an ambiguous bundle
+    could silently render a different schedule).  A Validated clip is a hard reuse, so it is
+    never conditioned and needs no entry.  The authored prompt, guide rows and saved workflow
+    are only read here, never written.
+    """
+    prompts = applied_prompts if isinstance(applied_prompts, Mapping) else {}
+    frames = applied_guide_frames if isinstance(applied_guide_frames, Mapping) else {}
+    bundle = {}
+    for index, clip in enumerate(clips or ()):
+        if not isinstance(clip, Mapping):
+            continue
+        clip_id = str(clip.get("id") or f"clip_{index + 1}")
+        if bool(clip.get("validated", False)):
+            continue
+        prompt = prompts.get(clip_id)
+        if not isinstance(prompt, str):
+            raise pe.ConfigurationError(
+                "configuration",
+                "MiniMax H3 Extender: the approved FL2VA enhancement carries no prompt for "
+                f"clip '{clip_id}', so this render would fall back to the authored card text.",
+            )
+        applied_rows = frames.get(clip_id)
+        applied_rows = applied_rows if isinstance(applied_rows, Mapping) else {}
+        resolved = {}
+        for position, row in enumerate(clip.get("guides") or ()):
+            if not isinstance(row, Mapping) or row.get("frame") is None:
+                continue
+            key = _fl2va_applied_guide_key(row, position)
+            if key in resolved:
+                raise pe.ConfigurationError(
+                    "configuration",
+                    "MiniMax H3 Extender: two guide rows of FL2VA clip "
+                    f"'{clip_id}' share the guide identity '{key}', so the approved indices "
+                    "cannot be attributed; refusing to render an ambiguous schedule.",
+                )
+            fixed = str(row.get("timing_mode") or "").strip() == "fixed"
+            value = applied_rows.get(key)
+            if value is None:
+                if fixed:
+                    # A Fixed row is pinned to its authored index by construction, so the
+                    # approved schedule and the card agree; only a movable row is refused.
+                    resolved[key] = int(row.get("frame_idx", 0) or 0)
+                    continue
+                raise pe.ConfigurationError(
+                    "configuration",
+                    "MiniMax H3 Extender: the approved FL2VA enhancement carries no applied "
+                    f"frame index for guide '{key}' of clip '{clip_id}', so this render would "
+                    "fall back to the authored frame index.",
+                )
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise pe.ConfigurationError(
+                    "configuration",
+                    "MiniMax H3 Extender: the approved FL2VA enhancement carries a non-integer "
+                    f"applied frame index for guide '{key}' of clip '{clip_id}'.",
+                )
+            resolved[key] = int(value)
+        bundle[clip_id] = {"prompt": prompt, "guides": resolved}
+    return bundle
 
 
 def _extend_enhanced(
@@ -6867,6 +7068,11 @@ def _extend_enhanced(
             scene_factory=scene_factory,
             transport=transport,
             env=env,
+            # A7.b: an approval issued by the Ref2VA review is refused here, before any
+            # renderer or sampler call, and neither record is touched.
+            cross_store_probe=lambda: str(
+                getattr(pe.read_proposal(cache_root, owner), "identity", "") or ""
+            ),
         )
     else:
         decision = _resolve_enhancement_execution(
@@ -6888,10 +7094,24 @@ def _extend_enhanced(
             env=env,
             carrier=carrier,
             request_id=request_id,
+            # The mirror of the FL2VA probe: an FL2VA approval can never render here.
+            cross_store_probe=lambda: str(
+                getattr(pe.read_fl2va_record(cache_root, owner), "record_identity", "") or ""
+            ),
         )
     payload = decision.get("payload") or {}
 
     if decision.get("kind") == "render":
+        if fl2va_request:
+            # The FL2VA dispatch: its renderer adapter replaces the injected Ref2VA renderer,
+            # and the resolved guide indices travel inside the one ``**render_inputs``
+            # expansion, so the pinned Ref2VA call shape below is byte-identical to before and
+            # a Ref2VA render never receives the FL2VA-only member.
+            renderer = _enhanced_mode_renderer(_enhanced_mode(generation_mode))
+            render_inputs = dict(
+                render_inputs,
+                applied_guide_frames=decision.get("applied_guide_frames"),
+            )
         render_result = renderer(
             extender_instance,
             owner=owner,
@@ -6919,6 +7139,109 @@ def _extend_enhanced(
         status=str(payload.get("status") or ""),
     )
     return _blocked_result(_enhancement_ui_state(base_state, payload), blocker=blocker)
+
+
+def _render_fl2va_enhanced(
+    extender_instance,
+    *,
+    owner,
+    clips,
+    active_prompt_pack_signature,
+    prompt_pack_imported,
+    external_prompt_pack,
+    applied_prompts,
+    applied_guide_frames,
+    enhancement_active,
+    resolved_refs,
+    model,
+    clip,
+    vae,
+    audio_vae,
+    run_mode,
+    width,
+    height,
+    ref_image_size,
+    steps,
+    sampler_name,
+    scheduler,
+    denoise,
+    resolution_mode,
+    megapixels,
+    refs_json,
+    ref_pack,
+    export_profile,
+    kwargs,
+    context_length,
+    audio_context_length,
+    continue_existing_video,
+    continue_video_resize,
+    sigmas,
+    refine_enabled,
+    refine_scale,
+    refine_steps,
+    refine_denoise,
+    bulk_randomize_seeds,
+):
+    """The enabled FL2VA render boundary: the one handoff between the two call sites (R2-B2).
+
+    It accepts **exactly** the 37 keyword members the enabled render branch passes
+    (``_extend_enhanced``'s 9 handoff members plus ``extend()``'s 28 ``render_inputs``) and
+    forwards the 32 parameters ``MiniMaxH3Extender._extend_fl2va`` declares - explicitly, by
+    name.  There is deliberately no ``**kwargs`` passthrough: an unexpected member is a
+    ``TypeError`` here, so a renamed or removed render input can never be silently dropped
+    on the way to the FL2VA renderer.
+
+    Six accepted members are **not** forwarded, each because it has no FL2VA consumer:
+
+    * ``resolved_refs`` - the Ref2VA ref-image list; FL2VA resolves First/Last from the clip
+      card's own ``first_frame``/``last_frame`` descriptors.
+    * ``ref_image_size``, ``refs_json``, ``ref_pack`` - Ref2VA request-image plumbing; the
+      FL2VA conditioning seam takes no reference slot at all.
+    * ``kwargs`` - read only, for ``fl2va_model`` (below).
+    * ``bulk_randomize_seeds`` - a Ref2VA sampling behaviour; FL2VA seeds are authored per
+      clip (``cfg["seed"]``), and the name must not appear inside ``_extend_fl2va`` (the AST
+      pin in ``tests/test_prompt_enhancement_render.py``).
+
+    ``fl2va_model`` is **derived**, never accepted: it is read from the optional kwargs bundle
+    exactly as the Off FL2VA dispatch reads it, and a ``None`` reaches ``_extend_fl2va``, whose
+    own ``ValueError`` names the missing input.  The subtraction is exact: 37 accepted
+    keywords - the 6 above = 31 forwarded from the call site, plus the derived
+    ``fl2va_model`` = the target's 32 parameters.
+    """
+    return extender_instance._extend_fl2va(
+        owner=owner,
+        clips=clips,
+        active_prompt_pack_signature=active_prompt_pack_signature,
+        prompt_pack_imported=prompt_pack_imported,
+        external_prompt_pack=external_prompt_pack,
+        model=model,
+        fl2va_model=kwargs.get("fl2va_model"),
+        clip=clip,
+        vae=vae,
+        audio_vae=audio_vae,
+        run_mode=run_mode,
+        width=width,
+        height=height,
+        steps=steps,
+        sampler_name=sampler_name,
+        scheduler=scheduler,
+        denoise=denoise,
+        resolution_mode=resolution_mode,
+        megapixels=megapixels,
+        export_profile=export_profile,
+        context_length=context_length,
+        audio_context_length=audio_context_length,
+        continue_existing_video=continue_existing_video,
+        continue_video_resize=continue_video_resize,
+        sigmas=sigmas,
+        refine_enabled=refine_enabled,
+        refine_scale=refine_scale,
+        refine_steps=refine_steps,
+        refine_denoise=refine_denoise,
+        applied_prompts=applied_prompts,
+        applied_guide_frames=applied_guide_frames,
+        enhancement_active=enhancement_active,
+    )
 
 
 class MiniMaxH3Extender:
@@ -7365,11 +7688,28 @@ class MiniMaxH3Extender:
         refine_scale=1.5,
         refine_steps=4,
         refine_denoise=0.30,
+        applied_prompts=None,
+        applied_guide_frames=None,
+        enhancement_active=False,
     ):
         if fl2va_model is None:
             raise ValueError(
                 "MiniMax H3 Extender: FL2VA mode requires the fl2va_model input."
             )
+
+        # The enabled handoff is validated once, before any manifest sync, conditioning or
+        # sampling: there is no authored fallback, so an incomplete approved bundle refuses
+        # the whole render instead of quietly conditioning on the card text or the authored
+        # guide index (R1-B7).
+        applied_bundle = (
+            _fl2va_enhanced_bundle(
+                clips=clips,
+                applied_prompts=applied_prompts,
+                applied_guide_frames=applied_guide_frames,
+            )
+            if enhancement_active
+            else None
+        )
 
         sample_sigmas = _resolve_sample_sigmas(sigmas, denoise)
 
@@ -7656,6 +7996,11 @@ class MiniMaxH3Extender:
             frame_count = _duration_to_frames(cfg["duration"])
             first_desc = cfg.get("first_frame")
             last_desc = cfg.get("last_frame")
+            # The approved execution copy for this clip: the composed text the review accepted
+            # and the resolved guide indices its schedule validated.  The card's own prompt and
+            # guide rows are never mutated - only this render's conditioning values are.
+            applied = applied_bundle.get(clip_id) if applied_bundle is not None else None
+            clip_prompt = applied["prompt"] if applied is not None else cfg.get("prompt", "")
             if i == 0 and source_meta is not None:
                 # Clip 0 already defines the complete beginning of the first
                 # FL2VA plan through a multi-frame head guide. A manual First
@@ -7666,15 +8011,22 @@ class MiniMaxH3Extender:
                 first_frame = _load_reference_tensor(first_desc) if first_desc is not None else None
             last_frame = _load_reference_tensor(last_desc) if last_desc is not None else None
             guide_frames = []
-            for guide_cfg in cfg.get("guides") or []:
+            for guide_position, guide_cfg in enumerate(cfg.get("guides") or []):
                 if not isinstance(guide_cfg, dict):
                     continue
                 guide_desc = guide_cfg.get("frame")
                 if guide_desc is None:
                     continue
+                guide_frame_idx = int(guide_cfg.get("frame_idx", 0) or 0)
+                if applied is not None:
+                    # The applied integer becomes this row's frame_idx; the frame tensor stays
+                    # the authored one, so the roster and the card order are unchanged.
+                    guide_frame_idx = int(
+                        applied["guides"][_fl2va_applied_guide_key(guide_cfg, guide_position)]
+                    )
                 guide_frames.append({
                     "frame": _load_reference_tensor(guide_desc),
-                    "frame_idx": int(guide_cfg.get("frame_idx", 0) or 0),
+                    "frame_idx": guide_frame_idx,
                 })
 
             clip_model, clip_text_encoder = _apply_per_clip_loras(
@@ -7683,7 +8035,7 @@ class MiniMaxH3Extender:
             positive, latent = make_fl2va_conditioning(
                 clip_text_encoder,
                 vae,
-                cfg.get("prompt", ""),
+                clip_prompt,
                 resolved_width,
                 resolved_height,
                 frame_count,
@@ -7741,7 +8093,7 @@ class MiniMaxH3Extender:
                 sampled, _refine_w, _refine_h = _refine_fl2va_sample(
                     owner=owner, clip_index=i, clip_count=len(clips), sampled=first_pass,
                     clip_model=clip_model, clip_text_encoder=clip_text_encoder, vae=vae,
-                    prompt=cfg.get("prompt", ""), frame_count=frame_count,
+                    prompt=clip_prompt, frame_count=frame_count,
                     first_frame=first_frame, last_frame=last_frame, guide_frames=guide_frames,
                     seed=cfg["seed"], sampler_name=str(sampler_name), scheduler=str(scheduler),
                     refine_scale=refine_scale, refine_steps=refine_steps, refine_denoise=refine_denoise,
@@ -8078,7 +8430,15 @@ class MiniMaxH3Extender:
                 # lazy Prepare pass leaves it None and the link check covers that case.
                 continue_existing_video=continue_existing_video,
                 cache_root=_ensure_cache_root(),
-                manifest=(_ref2va_cache_state(owner) or {}).get("manifest") or {},
+                # The enabled path's one mode selector: an FL2VA execution carries the FL2VA
+                # cache manifest, every other value keeps today's read-only Ref2VA read.  The
+                # branch is evaluated lazily, so neither mode ever reads the other's cache
+                # state.  ``generation_mode`` is already normalised above.
+                manifest=(
+                    (fl2va_cache_state(owner) or {}).get("manifest") or {}
+                    if generation_mode == "fl2va"
+                    else (_ref2va_cache_state(owner) or {}).get("manifest") or {}
+                ),
                 render_inputs={
                     "model": model,
                     "clip": clip,
