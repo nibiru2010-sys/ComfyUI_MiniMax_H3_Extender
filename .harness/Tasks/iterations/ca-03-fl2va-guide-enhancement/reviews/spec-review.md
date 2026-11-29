@@ -319,3 +319,101 @@ transitions); every `plan_transitions` endpoint is a member of the closed `planS
 are pipe-consistent (escaped `\|` inside cells); no stale premise (`P1`–`P14`) or report-row (`G15`)
 references remain; the report and sketch links resolve. This repository defines no `doc_contract` marker or
 guard (`pytest.ini`, `tests/`), so no document lane applied and no test was run.
+
+## Round 3 — APPROVED-WITH-MINOR — 327D3CE629D5FEDC0CA9F59DBC4CE923A78BB786EEA93607CC597482F7C9634E
+
+Reviewer: `ca03-spec-reviewer`, stable second reviewer (delegated session; author of Rounds 1–2, not the spec, the sketch, the mechanism advice or either amendment).
+Independence: unchanged — separate reviewer session and context from every authoring and amending session, no participation in the decisions under review.
+Model/route: DeepSeek Harness subagent, deepseek-v4.1-flash route; no substitution.
+
+### Reviewer verdict
+
+**Planning may start.** All six Round 2 blockers are resolved in substance, the trim removed no requirement, the trimmed document is internally consistent apart from one summary-rule overreach, and the code-anchored inventory verifies against the cited source. Four non-blocking findings remain; they ride the next substantive edit and gate nothing. **APPROVED-WITH-MINOR** is the hash-bound approval for `327D3CE6…F7C9634E`; the artifact must not be re-cut for the minors alone.
+
+### 1. Round 2 blockers
+
+| finding | verdict | evidence in the amended text |
+|---|---|---|
+| R2-B1 dormant Motion | **resolved** | One rule in three places: `## Outcome and scope` line 25 (a dormant `motion_context`, true or false, selects neither the Ref2VA Motion path nor a refusal), §Load line 111 (not an unsupported input; no check may reject it), A7.a (admitted, one sample) and A7.c (not in the refusal list). Ref2VA Motion On stays refused for Ref2VA PE. No contradiction remains. |
+| R2-B2 head and arrival | **resolved** | Revision persisted as `head_revision` in the same atomic record write (line 94); advance events and total arrival order (96); an explicit FE→BE working-state declaration restricted to the owning session, validated and atomic, with an unchanged fingerprint writing nothing (97); content-plus-revision admission, so Prepare → edit → Prepare is admitted and spends its one call, a behind revision is refused only when the fingerprint differs, and a replayed token is separate (98); strictly revision-bound approval and exact-triple terminal results (99); reload/Previous/reactivation (100); A3 asserts the declaration, the edit→Prepare flow and the superseded/ahead cases (180). The residual is the declaration's transport vehicle (R3-N2), not the semantics. |
+| R2-B3 A5(i) | **resolved** | (i) now holds the conditioner-visible text `T` and indices 131/264 byte-identical and varies one non-text input per variant (guide bytes, effective seed, role-bound image), asserting a prompt-only digest would pass and the versioned digest must miss; (i.b) is a declared non-flow synthetic pair proving the index term against a prompt-only stored digest; (ii) holds the template and is the only case asserting emitted text changed (182). Constructible and consistent with the substitution rule. |
+| R2-B4 unlock refusal | **resolved** | One rule: unlocking keeps a covered approval valid and admittable (1 admission, cache reuse, 0 samples) and only an uncovered clip refuses it as incomplete (0 admissions, 0 calls) — in §Atomic review (101), the action-plan paragraph (103) and A3's both branches with counters (180). |
+| R2-B5 stale-approval no-load | **resolved** | No-load is promised only for Prepare/Regenerate carriers citing `extender.py:6806-6810` (107); every other carrier including an approval resolves render inputs and a stale approval guarantees no call/sample/write/admission/render, "**not** no load" (108); A3 states the same and that it is not a no-load case (180). |
+| R2-B6 anchored precedence | **resolved** | Rows 1–6 put anchored refusal (row 3) above truncation (4) and structural invalidity (5), with the note explaining that row 3 cannot rescue an invalid answer object (89–90); A4 names the fixtures — plain non-JSON anchored reply refused, mid-sentence phrase invalid, description-start phrase refused, `length` incomplete above invalidity, anchored plain reply above `length` (181). Decidable in one pass. |
+
+### 2. Trim preservation
+
+Checked by diffing the pre-trim artifact against this one and testing every removed normative statement for a surviving home. **No requirement was silently deleted.** The 15-row action table became the inherited-action-plan paragraph plus A3 counters; the 27 transitions became five new/changed transitions plus the inherited-cycle sentence; the premise table became the register reference plus inline anchors; the wire example, ceilings, labels/ordinals, lazy-hook and guide-coercion prose became citations plus A1/A4 assertions; the benefit table became the classified paragraph. Three explicit statements lost their sentence but are implied by retained rules I checked: "neither seeds nor validation alone rewrite a proposal" (seeds and Validated are absent from the fingerprint in line 96 and Validated is handled in line 101), "load-time normalization never repairs an enhanced schedule" (line 54 validates after decode before credentials), and "if the proposal is globally stale, require Prepare" (implied by the one-clip requirement). `## Not in this increment` declares only genuine scope exclusions, and the refusals it touches stay in force via A7.c (224–227).
+
+### 3. Coherence of the trimmed document
+
+- Eight invariants: 1, 4, 5, 6, 7, 8 agree with their sections. Two summary-wordings are over-broad and are reported as R3-N1 (invariant 3) and R3-N4 (invariant 2).
+- Closed set: `planState` (159) and every `plan_transitions` endpoint (145–147) are members; Automatic's nine prefixed members with no `automatic-ready` (150, 159) match A6 (183). No compound state survives.
+- Wire grammar and precedence convert precedence into a decision procedure (structured signals → anchored branch → truncation → invalidity → ok) and the A4 fixtures name each branch; Ref2VA's `prompts` shape is preserved (59) and no FL2VA-only member is imposed on it.
+- Frontend inventory (24 elements) covers every control A6 hit-tests including the PE mode dropdown (183), and region dependencies and build order are stated (166).
+- Acceptance criteria remain decidable offline: A1–A7 need synthetic clips, fake transport/loader/conditioner/sampler, the isolated headless browser and the stand-in host only; no criterion needs a paid call, GPU render, real weights or user media; the real-weights check stays optional and non-gating (184, 241).
+
+### 4. Code-anchored gap inventory
+
+Verified the report's citations against the worktree: the code files are byte-identical from `8c0fe69` through `753d03d` (`git diff` clean), so every cited line holds at this revision. **The four "already implemented" claims are honest:** guide-list conditioning with integer indices (`fl2va_engine.py:1247-1259,1296-1336`), First/Last-then-guides ordering and no guide ordinal (`1275-1336`), request ceilings (`prompt_enhancement.py:992-997,1020-1037,1444-1500`), and the lazy hook's prepare/regenerate rule (`extender.py:6806-6810`). **The ten gap claims spot-check true:** no `frame_count` on the wire (`prompt_enhancement.py:152-158,313-320`; `extender.py:5370`); no `guide_id`/`timing_mode`/`guide_schema` (`3014-3037`; `web/extender.js:1096-1109`); the reuse branch compares no input (`extender.py:7105-7133`); dispatch hard-codes the Ref2VA renderer and manifest (`7615`, `7584`) while the Off FL2VA branch is already `generation_mode`-selected (`7632-7661`) with the Motion fall-through at `7663`; the scope gate's exact parameters (`5192-5212`, FL2VA at `5203-5204`); the Ref2VA-slot request model and lazy scene factory (`5386-5405`) with preflight (`5408-5418`); the prose-tolerant parser (`1625,1575-1603,1506-1537`); and the guide-strip controls (`web/extender.js:6344-6349,6370-6390,6422-6430,6446-6465,6474-6499,6501-6517`). The four-vs-ten split is defensible: no "already implemented" row carries work, and no "needs code" row is in fact already done. One precision note only: the basis line's "(tree `422e7cc`)" is loose — the commit is `ec48520`, spec-only, and it is the byte-identical *code* that the citations rely on.
+
+### Findings
+
+- **R3-N1 — Invariant 3 is broader than the pinning rule it summarizes.** `## Resolved invariants` 3 (line 35) states "No provider value ever becomes a Fixed value", while §Timing Fixed pinning (55) and A2 (179) pin "the last authoritative applied frame" — for a PE-chosen row that applied frame was the model's accepted index. §Fixed pinning's exclusion list is exhaustive and does not exclude a provider-derived applied frame, so the two binding statements disagree on exactly the case A2 exercises. Why it matters: an implementer obeying the invariant literally must refuse the A2 pin unless the fixture's applied frame is arranged to come from a Fixed render; the fixture and the invariant cannot both be read as general rules. Smallest fix: "No **proposed** value ever becomes a Fixed value; only the authored value or the last **applied** frame may." — label: non-blocking; operative_surface: yes.
+- **R3-N2 — The working-state declaration has no named vehicle, and the retained "no new public endpoint" line reads as forbidding one.** `## Approval, revision, and arrival` (97) requires an FE→BE declaration after a browser-side edit; `## Alternatives` (247) keeps "Use the existing prompt-only host seam, not a new public endpoint", and the host seam is the submission carrier, which an unapproved Queue would spend a Prepare call through. Why it matters: the plan must pick a transport, and the only unambiguously permitted one (the node carrier) defeats the declaration's zero-spend intent. Smallest fix: name the vehicle — reuse an existing internal `/h3_extender` state route — or scope the Alternatives sentence to the provider request/response. — label: non-blocking; operative_surface: yes.
+- **R3-N3 — Two premise-register pointers are wrong or dangling.** The action-plan paragraph (103) attributes the inherited Ref2VA action plan to "(G14 note; …)", but G14 is the guide-persistence/project-format row and the register has no action-plan row, so a reader following the pointer finds nothing (the inline `prompt_enhancement.py:381-389,583-609,702-773` is correct and carries the claim). `## Premises` (44) also says rows are "all source-reproduced except where marked *reviewer-verified*", while no G row carries that mark. Smallest fix: cite the inline lines only (or add the action-plan row to the report), and drop the "except where marked" clause. — label: non-blocking; operative_surface: no.
+- **R3-N4 — Invariant 2 contradicts the request declaration it summarizes.** Invariant 2 (34) says "Fixed rows are neither transmitted nor requested", but the request declares "per clip its guide ids with their declared beat tokens and timing modes" (59) — the wire example declares the Fixed guide `g1` and its `[G1]` token — and only `guide_frames` is movable-only (75). The true rule is that no Fixed *frame value* is transmitted or requested. Why it matters: a literal reading would drop the Fixed beat token the cue grammar requires. Smallest fix: "No Fixed frame value is transmitted or requested; only its id, beat token and timing mode are declared." — label: non-blocking; operative_surface: yes.
+
+### certification_scope
+
+Verified the requested sha256 `327D3CE6…F7C9634E` and its 247-line body at commit `753d03d`; `git diff 8c0fe69 753d03d` is empty for `extender.py`, `prompt_enhancement.py`, `fl2va_engine.py`, `web/extender.js`, `tests/` and `pytest.ini`, so every cited code line is at an unchanged revision. Read the whole trimmed spec, both amendment sections and `reports/code-anchored-gap.md`. Source-verified for this round: `extender.py:126,159,166-167,241-254,5192-5212,5257,5305-5345,5364-5372,5386-5418,6757-6822,6806-6810,7088-7133,7162,7555-7620,7632-7664,8975,8992`; `prompt_enhancement.py:143-180,313-320,381-389,583-609,630,702-773,992-997,1020-1037,1330,1389-1445,1444-1500,1506-1537,1575-1648`; `fl2va_engine.py:1247-1338,1341-1364,1438-1499`; `web/extender.js:42,1096-1109,5614-5660,6305-6519,7404,8292-8306,8479-8524,9438`; the cited test ranges. Confirmed each R2-B1…R2-B6 fix at its named section and A-criterion, and confirmed the trim's removed-line set against the retained text.
+
+### explicit_non_claims
+
+- No implementation, passing test, gate receipt, browser/host execution, provider behaviour, GPU output or installed configuration is certified; no test was run.
+- The report's four-vs-ten split is verified for every no-change claim and a majority of the gap claims by direct reading; the remaining gap claims (G8's exact change sites, G13's 33 px constant) were checked at their cited lines, not re-derived end to end.
+- No re-litigation of recorded user decisions (Full Batch only, manual First only, the five refusals, three guides at 17-frame spacing, one provider pass, Off unchanged); the findings address internal consistency and register pointers only.
+- The `.excalidraw` sketch was not re-rendered, so sketch-to-manifest layout parity is not certified; P3-style recorded evidence and the mechanism advice remain recorded, not re-verified.
+- No claim about the plan, which does not exist yet.
+
+## Amendment change/no-change — after Round 3 minor
+
+Amender: `ca03-trim-r3` (the same delegated document amender that performed the Round 3 trim).
+Artifact amended: `.harness/Tasks/iterations/ca-03-fl2va-guide-enhancement/specs/CA-03-specs.md`.
+Previous sha256: `327D3CE629D5FEDC0CA9F59DBC4CE923A78BB786EEA93607CC597482F7C9634E` (247 lines — the
+Round 3 approved bytes).
+New sha256: `9DFEC66DEF4260A58B3AED1BC726672E131E9C3BD69F0FE62370C24AEA9E1262` (247 lines — the four
+minor fixes are in-line wording and citation changes; no line was added or removed).
+The four Round 3 minor findings are applied exactly; no other text was touched. Reviewer-owned text above,
+including the Round 3 verdict and findings, was not edited. This section is the amender's attribution only:
+it changes no verdict, no status, no fix-attempt count and no resolved decision's substance, and nothing was
+committed. No code, test, workflow, plan or other report file was edited.
+Hash note: the Round 3 approval is hash-bound to `327D3CE6…F7C9634E`. These fixes are the edit the minors
+were to ride, so the artifact now hashes to `9DFEC66D…`; a hash-bound re-confirmation of the new bytes is the
+reviewer's to give, and this section claims no approval of them.
+
+| finding | where it lands | amended wording | effect on resolved decisions |
+|---|---|---|---|
+| R3-N1 | `## Resolved invariants` 3 | "...A row switched to Fixed keeps the value the user authored, or pins the last authoritative applied frame under the full Fixed constraints. No proposed value ever becomes a Fixed value: a provider value is never adopted as a Fixed authored index, and pinning takes only the committed applied frame for that row and image, while it still satisfies the Fixed constraints." — replaces "No provider value ever becomes a Fixed value." | None. The invariant now agrees with §Fixed pinning and A2: a provider-derived *applied* frame may be pinned; a proposed or raw provider index can never become a Fixed value. |
+| R3-N2 | `## Approval, revision, and arrival` (Arrival) and `## Alternatives and implementation order` | Arrival now names the vehicle: "The declaration travels on an existing internal `/h3_extender` state route (`extender.py:8697-9114`) — never on the queue submission carrier, which would spend a Prepare call, and never on a new public endpoint — so a browser-side edit reaches the head with zero provider calls." The retained Alternatives sentence is scoped: "Every action still uses the existing prompt-only host seam; the working-state declaration uses an existing internal `/h3_extender` state route (`extender.py:8697-9114`). The provider request/response and the renderer integration are unchanged, and this delivery adds no new public endpoint." | None. The head and arrival semantics are unchanged; the declaration gains a named, zero-spend vehicle (the existing internal route family — fifteen routes at `extender.py:8697-9114`), and "no new public endpoint" now scopes to the provider request/response instead of reading as forbidding the declaration's transport. |
+| R3-N3 | `## Premises`; `## Approval, revision, and arrival` (Action plan) | The register sentence now reads "all *source-reproduced* at `ec48520`" — the "except where marked *reviewer-verified*" clause is dropped, since no G row carries that mark. The action plan cites its correct anchors: "unchanged (`prompt_enhancement.py:381-389,583-609,702-773`; `extender.py:5983-6207`)" in place of "(G14 note; …)". | None. The inherited action-plan content is untouched; only its citation and the register qualifier changed. |
+| R3-N4 | `## Resolved invariants` 2 | "`guide_frames` maps each PE-chosen `guide_id` to a JSON integer. No Fixed frame value is transmitted or requested: a Fixed row's ID, beat token and timing mode are still declared, so exactly-once beat tokens and card ordering can be validated." — replaces "; Fixed rows are neither transmitted nor requested." | None. This matches the `[G1]` example and the request-declarations sentence, and keeps the cue-grammar requirement visible: only the Fixed *value* is withheld, not its identity or beat token. |
+
+**No resolved decision changed.** All four edits are wording and citation fixes: they remove two internal
+contradictions (invariants 2 and 3), name a zero-spend transport the arrival rule already required while
+scoping the retained "no new public endpoint" line to the provider request/response, and correct one anchor
+and one qualifier. No Round 1, Round 2 or Round 3 outcome, constraint, acceptance criterion, test-migration
+disposition or environmental declaration was altered, and the eight invariants keep their substance and
+their home sections.
+
+Mechanical checks on the amended spec: 247 lines before and after; the manifest YAML block still parses
+(4 regions, 24 elements, 5 plan transitions); `extender.py:8697-9114` is the node's existing internal
+`/h3_extender` route block (fifteen routes, verified); `parse_carrier` remains at
+`prompt_enhancement.py:630` but is no longer named as the declaration's vehicle; no `G14 note`, no
+`reviewer-verified` phrase and no queue-carrier wording for the declaration remains. No test was run: this
+repository defines no `doc_contract` marker or guard (`pytest.ini`, `tests/`), so no document lane applies.
+
+## Round 3 confirmation — CONFIRMED — 9DFEC66DEF4260A58B3AED1BC726672E131E9C3BD69F0FE62370C24AEA9E1262
+
+Byte delta against the approved `327D3CE6…F7C9634E` (`git diff 753d03d -- specs/CA-03-specs.md`): six single-line replacements in four hunks — invariants 2 and 3, the Premises qualifier, the Arrival vehicle, the action-plan anchors and the Alternatives scoping — exactly R3-N1…R3-N4 and nothing else; 247 lines before and after, no line added or removed.
+Each replacement matches the recorded finding (R3-N2 names an existing internal `/h3_extender` state route, `extender.py:8697-9114`, and scopes the retained Alternatives sentence rather than routing the declaration through the submission carrier), the sections that govern the details (§Fixed pinning, A2, the request declarations and the arrival semantics) are byte-identical, and no resolved decision, acceptance criterion, test-migration row or environmental declaration was altered. **CONFIRMED** as the hash-bound approval for `9DFEC66D…AEA9E1262`; planning may proceed on these bytes.
